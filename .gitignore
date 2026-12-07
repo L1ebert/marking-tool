@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.log
+.venv/
+venv/
+.env
+.DS_Store
+Thumbs.db
+Старые версии проги/
+Удаленка/
+Фото для скана/
+*.pdf
+*.xml
+*.docx
+агр.txt
+Тест.txt
+Python Script.py
