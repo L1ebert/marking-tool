@@ -553,11 +553,11 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.5"
+APP_VERSION = "4.9.6"
 WHATS_NEW = (
-    "«Вывод из оборота»: код, у которого до конца срока годности больше 3 месяцев, в документ не попадает. "
-    "В проверке написано, до какой даты он годен.",
-    "«Сроки годности» → «Остатки»: сколько штук и упаковок каждой позиции сейчас на балансе в ЧЗ.",
+    "«Вывод из оборота»: в окне сверки сверху — сколько позиций, упаковок и штук уйдёт в списание. "
+    "Этот список сохраняется в PDF и в Excel.",
+    "Код, у которого до конца срока годности больше 3 месяцев, в документ не попадает.",
 )
 
 if IS_FROZEN:
@@ -25338,6 +25338,127 @@ def write_withdrawal_check_xlsx(path: str, check: WdCheck) -> None:
     wb.save(path)
 
 
+def _wd_reason_text(p: WdParams) -> str:
+    text = dict(WD_REASONS).get(p.reason, p.reason)
+    return text + (f" ({p.reason_other})" if p.reason == "OTHER" and p.reason_other else "")
+
+
+def write_withdrawal_positions_xlsx(path: str, check: WdCheck, p: WdParams) -> None:
+    """Позиции, которые пойдут в документ: товар, упаковки и штуки — отдельным файлом."""
+    openpyxl = lazy_module("openpyxl")
+    if openpyxl is None:
+        raise ImportError(missing_library_text("openpyxl", "Excel"))
+    rows = wd_positions(check.items)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Позиции"
+    ws.append(["Товар", "GTIN", "Упаковок", "Штук", "Кодов"])
+    for row in rows:
+        ws.append([row["product"], row["gtin"], row["packs"], row["units"], row["codes"]])
+    ws.append(["Итого", "", sum(r["packs"] for r in rows), sum(r["units"] for r in rows),
+               sum(r["codes"] for r in rows)])
+    _xlsx_safe(ws)
+    _xlsx_header(ws, (54, 16, 14, 12, 12))
+    info = wb.create_sheet("Сведения")
+    info.append(["Параметр", "Значение"])
+    for line in (
+            ["Причина", _wd_reason_text(p)],
+            ["Дата вывода", _ru_date(p.action_date)],
+            ["Первичный документ", p.doc_name],
+            ["Номер", str(p.number)],
+            ["Дата документа", _ru_date(p.doc_date)],
+            ["Позиций", str(len(rows))],
+            ["Упаковок", str(sum(r["packs"] for r in rows))],
+            ["Штук", str(sum(r["units"] for r in rows))],
+            ["Сформировано", datetime.now().strftime("%d.%m.%Y %H:%M")]):
+        info.append(line)
+    _xlsx_header(info, (24, 60))
+    wb.save(path)
+
+
+def write_withdrawal_positions_pdf(path: str, check: WdCheck, p: WdParams) -> None:
+    """Лист A4: какие позиции выводятся из оборота и сколько в них упаковок и штук."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+    font, bold = label_fonts()
+    rows = wd_positions(check.items)
+    page_w, page_h = A4
+    c = canvas.Canvas(path, pagesize=A4)
+    c.setTitle("Позиции к выводу из оборота")
+    c.setCreator(f"{APP_TITLE} {APP_VERSION}")
+    left, right, bottom = 36, page_w - 36, 42
+    gtin_w, num_w = 96, 58
+    prod_w = (right - left) - gtin_w - num_w * 3
+    xs = [left, left + prod_w, left + prod_w + gtin_w, left + prod_w + gtin_w + num_w,
+          left + prod_w + gtin_w + num_w * 2]
+    headers = ["Товар", "GTIN", "Упаковок", "Штук", "Кодов"]
+    widths = [prod_w, gtin_w, num_w, num_w, num_w]
+    packs = sum(r["packs"] for r in rows)
+    units = sum(r["units"] for r in rows)
+    codes_n = sum(r["codes"] for r in rows)
+    y = page_h - 46
+
+    def header_row() -> None:
+        nonlocal y
+        c.setFillColorRGB(0.91, 0.93, 0.96)
+        c.rect(left, y - 5, right - left, 18, fill=1, stroke=0)
+        c.setFillColorRGB(0, 0, 0)
+        c.setFont(bold, 9)
+        for x, title, width, numeric in zip(xs, headers, widths, (False, False, True, True, True)):
+            if numeric:
+                c.drawRightString(x + width - 6, y, title)
+            else:
+                c.drawString(x + 3, y, title)
+        y -= 20
+
+    def new_page() -> None:
+        nonlocal y
+        c.showPage()
+        y = page_h - 46
+        c.setFillColorRGB(0, 0, 0)
+        header_row()
+
+    def need(height: float) -> None:
+        if y - height < bottom:
+            new_page()
+
+    c.setFillColorRGB(0, 0, 0)
+    c.setFont(bold, 15)
+    c.drawString(left, y, "Позиции к выводу из оборота")
+    y -= 20
+    c.setFont(font, 10)
+    intro = (f"Причина: {_wd_reason_text(p)}. Дата вывода: {_ru_date(p.action_date)}. "
+             f"Документ «{p.doc_name}» №{p.number} от {_ru_date(p.doc_date)}.")
+    for part in _wrap_text(intro, font, 10, right - left):
+        c.drawString(left, y, part)
+        y -= 14
+    c.setFont(bold, 11)
+    c.drawString(left, y, f"Позиций: {len(rows)}. Упаковок: {packs}. Штук: {units}. Кодов: {codes_n}.")
+    y -= 20
+    header_row()
+    for i, row in enumerate(rows):
+        name_lines = _wrap_text(row["product"] or "—", font, 8, prod_w - 8) or ["—"]
+        height = 12 * len(name_lines) + 6
+        need(height)
+        if i % 2:
+            c.setFillColorRGB(0.96, 0.97, 0.98)
+            c.rect(left, y - 4 - 12 * (len(name_lines) - 1), right - left, height, fill=1, stroke=0)
+            c.setFillColorRGB(0, 0, 0)
+        c.setFont(font, 8)
+        for n, part in enumerate(name_lines):
+            c.drawString(xs[0] + 3, y - 12 * n, part)
+        c.drawString(xs[1] + 3, y, row["gtin"] or "—")
+        c.drawRightString(xs[2] + num_w - 6, y, str(row["packs"]))
+        c.drawRightString(xs[3] + num_w - 6, y, str(row["units"]))
+        c.drawRightString(xs[4] + num_w - 6, y, str(row["codes"]))
+        y -= height
+    need(20)
+    y -= 6
+    c.setFont(bold, 11)
+    c.drawString(left, y, f"Итого: упаковок {packs}, штук {units}.")
+    c.save()
+
+
 class WithdrawTab(ttk.Frame):
     """Операция «Вывод из оборота»: причина, первичный документ (номер — по порядку), коды → проверка → сверка →
     подпись и отправка в ЧЗ, журнал документов."""
@@ -25854,14 +25975,24 @@ class WithdrawTab(ttk.Frame):
         docs = "; ".join(f"«{dict(CHZ_PRODUCT_GROUPS).get(pg, pg)}» — №{p.number + i}, кодов {len(items)}, "
                          f"штук {sum(max(0, it.units) for it in items)}"
                          for i, (pg, items) in enumerate(groups.items()))
+        positions = wd_positions(check.items)
+        packs_n = sum(r["packs"] for r in positions)
+        units_n = sum(r["units"] for r in positions)
+        lead = ttk.Frame(frm)
+        lead.pack(fill="x")
+        ttk.Label(lead, text=f"К списанию: {len(positions)} позиций, {packs_n} упаковок, {units_n} штук.",
+                  font=self.app.bold).pack(side="left")
+        ttk.Button(lead, text="Позиции в PDF…",
+                   command=lambda: self.save_positions_file("pdf", p, win)).pack(side="right")
+        ttk.Button(lead, text="Позиции в Excel…",
+                   command=lambda: self.save_positions_file("xlsx", p, win)).pack(side="right", padx=(0, 6))
         head = (f"Причина: {reason}. Дата вывода: {_ru_date(p.action_date)}.\n"
                 f"Первичный документ: Прочее «{p.doc_name}» от {_ru_date(p.doc_date)}; номер(а): "
                 f"{', '.join(str(p.number + i) for i in range(len(groups)))}.\n"
                 f"Место вывода: ФИАС {p.fias}" + (f", КПП {p.kpp}" if p.kpp else "") + ".\n"
                 f"Документы: {docs}.")
-        ttk.Label(frm, text=head, justify="left", font=self.app.bold).pack(fill="x")
+        ttk.Label(frm, text=head, justify="left").pack(fill="x", pady=(8, 0))
         ttk.Label(frm, text=self._check_summary(check), justify="left").pack(fill="x", pady=(8, 0))
-        positions = wd_positions(check.items)
         if positions:
             ttk.Label(frm, text="Позиции, которые попадут в списание:", font=self.app.bold).pack(
                 anchor="w", pady=(8, 0))
@@ -25978,6 +26109,45 @@ class WithdrawTab(ttk.Frame):
         BackgroundTask(self, lambda progress: write_withdrawal_check_xlsx(path, check),
                        lambda _r: self.status.configure(text=f"Сохранено → {path}"),
                        lambda exc: show_error(APP_TITLE, f"Не удалось сохранить:\n{exc}", parent=self.root))
+
+    def save_positions_file(self, kind: str, params: WdParams, parent=None):
+        """Позиции к списанию — в PDF или Excel, без полного списка кодов."""
+        if self.check is None or not wd_positions(self.check.items):
+            self.status.configure(text="Нет позиций, которые пойдут в документ.")
+            return
+        owner = parent or self.root
+        try:
+            owner.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            if kind == "pdf":
+                path = filedialog.asksaveasfilename(
+                    parent=owner, defaultextension=".pdf", filetypes=[("PDF", "*.pdf")],
+                    initialfile=f"позиции_вывода_{datetime.now():%Y-%m-%d_%H%M}.pdf",
+                    initialdir=self.last_dir or None)
+            else:
+                path = filedialog.asksaveasfilename(
+                    parent=owner, defaultextension=".xlsx", filetypes=[("Excel", "*.xlsx")],
+                    initialfile=f"позиции_вывода_{datetime.now():%Y-%m-%d_%H%M}.xlsx",
+                    initialdir=self.last_dir or None)
+        finally:
+            try:
+                if parent is not None:
+                    parent.grab_set()
+            except tk.TclError:
+                pass
+        if not path:
+            return
+        self.last_dir = os.path.dirname(path)
+        check = self.check
+        work = (write_withdrawal_positions_pdf if kind == "pdf" else write_withdrawal_positions_xlsx)
+
+        def failed(exc):
+            show_error(APP_TITLE, f"Не удалось сохранить:\n{exc}", parent=owner)
+
+        BackgroundTask(self, lambda progress: work(path, check, params),
+                       lambda _r: self.status.configure(text=f"Позиции сохранены → {path}"), failed)
 
     # ── журнал ──
     def refresh_journal(self):
@@ -27829,6 +27999,19 @@ def run_selftest(args: List[str]) -> int:
         if [(d["document_number"], len(d["products"]), d["action"], d["document_type"]) for d in created] != \
                 [("5", 1, "UTILIZATION", "OTHER")]:
             raise RuntimeError(f"документ вывода собран неверно: {created}")
+        pdf_path = os.path.join(tmp, "positions.pdf")
+        xlsx_path = os.path.join(tmp, "positions.xlsx")
+        write_withdrawal_positions_pdf(pdf_path, check, p)
+        write_withdrawal_positions_xlsx(xlsx_path, check, p)
+        if open(pdf_path, "rb").read(5) != b"%PDF-":
+            raise RuntimeError("PDF позиций не записан")
+        book = lazy_module("openpyxl").load_workbook(xlsx_path, read_only=True)
+        try:
+            sheet_rows = list(book.active.iter_rows(values_only=True))
+        finally:
+            book.close()
+        if sheet_rows[0] != ("Товар", "GTIN", "Упаковок", "Штук", "Кодов") or sheet_rows[-1][3] != 6:
+            raise RuntimeError(f"Excel позиций неверен: {sheet_rows}")
         return ("отсеяны чужой, выбывший, в отгрузке, другая группа, вложенный и повтор; короб — 6 шт.; "
                 "номер — свой счётчик группы")
 
