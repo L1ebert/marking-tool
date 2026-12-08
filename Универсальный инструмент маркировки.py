@@ -34,6 +34,9 @@
                       и срок годности каждого из Честного знака: меньше 3 месяцев — красным, меньше 6 —
                       жёлтым; отбор, Excel со сводкой по товару и сроку, число в боковом меню;
                       из файла ЛК пункт «Показать» → «выведены из оборота» (списанные и выбывшие);
+                      кнопка «Вывести из оборота…» передаёт коды на страницу вывода;
+  • Вывод из оборота — документ «Вывод из оборота» (LK_RECEIPT): причина, номер по порядку,
+                      проверка кодов в ЧЗ, сверка, подпись УКЭП и отправка; журнал документов;
   • Проверка кодов  — исправление русской раскладки, разделителей GS, скобок (01)…(21)…,
                       проверка контрольных цифр GTIN / SSCC и структуры кода; срок годности
                       и дата ввода в оборот из Честного знака (сами, если вход выполнен),
@@ -42,8 +45,8 @@
                       по коду идентификации (КИ): что совпало, чего не хватает, дубли;
   • Печать DataMatrix — перепечатка кодов (GS1 DataMatrix) под размер этикеток: термопринтер
                       или лист A4; размер «как у поставщика» — страница 20×20 мм, символ 13×13 мм
-                      и номер 1/N под кодом; каждый символ в PDF проверяется на чтение, отпечатки —
-                      сканером; повторная печать видна по журналу;
+                      и номер 1/N под кодом; в таблице — тот же порядок печати; каждый символ
+                      в PDF проверяется на чтение, отпечатки — сканером; повторная печать видна по журналу;
   • Файлы для ЛК    — файлы для загрузки в ЛК Честного знака по образцу (CSV, TXT, Excel, XML),
                       разбивка по GTIN и на части; простые списки кодов;
   • Журнал          — история каждого кода (скан, печать, УПД, проверки в ЧЗ) и повторы:
@@ -547,10 +550,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.8.7"
+APP_VERSION = "4.9.0"
 WHATS_NEW = (
-    "«Сроки годности»: загрузка файла при входе в Честный знак заново берёт статус каждого кода.",
-    "«Все коды» показывает и выведенные из оборота — в колонке «Доп. статус» актуальное состояние.",
+    "Новая страница «Вывод из оборота»: документ LK_RECEIPT — проверка кодов, сверка, подпись и отправка в ЧЗ.",
+    "Со «Сроков годности» можно передать выделенные коды или весь отбор на вывод.",
 )
 
 if IS_FROZEN:
@@ -3550,6 +3553,11 @@ def _icon_image(name: str, size: int, color: str):
         line((8, 3), (8, 7))
         line((16, 3), (16, 7))
         line((12, 12.6), (12, 15.6), (14.6, 17.2))
+    elif name == "outbox":         # вывод из оборота: коробка и стрелка наружу
+        rect(4, 10.4, 20, 20.4, r=2)
+        line((4, 14.4), (9, 14.4), (10.4, 16.4), (13.6, 16.4), (15, 14.4), (20, 14.4))
+        line((12, 12.2), (12, 3.4))
+        line((8.6, 6.6), (12, 3.4), (15.4, 6.6))
     elif name == "send":           # Telegram: бумажный самолётик
         line((3, 11.2), (21, 3.6), (16.6, 20.4), (11.2, 14.6), (3, 11.2))
         line((11.2, 14.6), (21, 3.6))
@@ -8533,6 +8541,35 @@ class ChzClient:
             last = f"HTTP {status}: {self._error_text(payload)}"
             if status not in (404, 405, 410):
                 break
+        raise ChzError(f"Честный знак не отдал список документов ({last}).")
+
+    def document_list_typed(self, pg: str, doc_type: str, limit: int = 20,
+                            days: int = 1095) -> Tuple[List[Dict[str, Any]], bool]:
+        """Последние документы одного типа в одной товарной группе — отбор делает сам ЧЗ (documentType),
+        новые сверху. → (документы, понял ли ЧЗ отбор по типу: если в ответе есть чужие типы — не понял)."""
+        import urllib.parse
+        now = datetime.now()
+        base = {"dateFrom": _iso_utc(now - timedelta(days=days)), "dateTo": _iso_utc(now + timedelta(days=1)),
+                "pg": pg, "documentType": doc_type, "limit": str(limit)}
+        templates = sorted(CHZ_DOC_LIST, key=lambda t: t != getattr(self, "_doc_list_template", ""))
+        last = ""
+        for template in templates:
+            for extra in ({"order": "DESC", "orderColumn": "docDate"}, {}):
+                params = urllib.parse.urlencode({**base, **extra})
+                status, payload = self._call("GET", f"{template}?{params}")
+                if status == 200:
+                    self._doc_list_template = template
+                    items = _doc_list_items(payload)
+                    types = {_doc_brief(d)["type"].upper() for d in items}
+                    return items, not items or types <= {doc_type.upper()}
+                if status == 403:
+                    raise ChzError(f"Нет прав на список документов (HTTP 403): {self._error_text(payload)}")
+                last = f"HTTP {status}: {self._error_text(payload)}"
+                if status != 400:
+                    break                    # 400 — возможно, не понята сортировка: пробуем без неё
+            if last.startswith("HTTP 404") or last.startswith("HTTP 405") or last.startswith("HTTP 410"):
+                continue
+            break
         raise ChzError(f"Честный знак не отдал список документов ({last}).")
 
     def document_content(self, doc_id: str, pg: str) -> Optional[Dict[str, Any]]:
@@ -18304,9 +18341,9 @@ class AcceptTab(ttk.Frame):
 class CodesInput(ttk.Frame):
     """Поле для кодов с кнопками: вставить, открыть файл, из сканера, очистить."""
 
-    def __init__(self, master, app, status_cb, hint: str = "", height: int = 6):
+    def __init__(self, master, app, status_cb, hint: str = "", height: int = 6, on_change=None):
         super().__init__(master)
-        self.app, self.status_cb = app, status_cb
+        self.app, self.status_cb, self.on_change = app, status_cb, on_change
         self.entries: Optional[List[ListEntry]] = None
         self._hash = None
         self.last_dir = ""
@@ -18337,6 +18374,8 @@ class CodesInput(ttk.Frame):
     def update_count(self):
         n = len(self.get_entries())
         self.lbl.configure(text=f"строк: {n}" if n else "")
+        if self.on_change:
+            self.on_change()
 
     def get_entries(self) -> List[ListEntry]:
         text = self.txt.get("1.0", "end")
@@ -18409,7 +18448,7 @@ class CodesInput(ttk.Frame):
 # Вкладка «Печать DataMatrix»
 # =========================
 class PrintTab(ttk.Frame):
-    COLUMNS = [("n", "№", 52, "e"), ("code", "Код (КИ)", 280, "w"), ("sym", "Символ", 70, "w"),
+    COLUMNS = [("n", "№ печати", 88, "e"), ("code", "Код (КИ)", 280, "w"), ("sym", "Символ", 70, "w"),
                ("pdf", "Проверка PDF", 120, "w"), ("scan", "Сканер", 90, "w"), ("prev", "Раньше", 330, "w"),
                ("notes", "Замечание", 380, "w")]
 
@@ -18426,8 +18465,8 @@ class PrintTab(ttk.Frame):
     def _build(self):
         px = self.app.px
         self.status = ttk.Label(self, anchor="w", padding=(10, 2, 10, 8),
-                                text="Вставьте полные коды (с криптохвостом) — получите PDF с DataMatrix под ваши "
-                                     "этикетки. Каждый символ в PDF сразу проверяется на чтение.")
+                                text="Вставьте полные коды (с криптохвостом) — в таблице сразу виден порядок печати "
+                                     "(тот же номер, что на этикетке 1/N). Затем «Создать PDF и проверить».")
         self.status.pack(side="bottom", fill="x")
         top = ttk.Frame(self, padding=(10, 8, 10, 4))
         top.pack(fill="x")
@@ -18467,6 +18506,7 @@ class PrintTab(ttk.Frame):
         ttk.Spinbox(opts, from_=0, to=60, width=5, textvariable=self.dm_var).grid(row=0, column=7, padx=(6, 0))
         ttk.Label(opts, text="копий:").grid(row=0, column=8, sticky="w", padx=(12, 0))
         ttk.Spinbox(opts, from_=1, to=20, width=4, textvariable=self.copies_var).grid(row=0, column=9, padx=(6, 0))
+        self.copies_var.trace_add("write", lambda *_: self._on_copies())
         ttk.Radiobutton(opts, text="термопринтер (страница = этикетка)", value="label",
                         variable=self.layout_var).grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
         ttk.Radiobutton(opts, text="лист A4 (сетка)", value="a4", variable=self.layout_var).grid(
@@ -18488,11 +18528,12 @@ class PrintTab(ttk.Frame):
         lower = ttk.Frame(pw)
         pw.add(upper, weight=1)
         pw.add(lower, weight=3)
-        self.input = CodesInput(upper, self.app, self.set_status, height=4,
+        self.input = CodesInput(upper, self.app, self.set_status, height=4, on_change=self._on_input,
                                 hint="Нужен полный код с криптохвостом (93…, 91…/92…) — как на этикетке "
                                      "поставщика или в выгрузке ЛК. Без хвоста код не пройдёт проверку на кассе. "
                                      "Повреждённый код можно вставить текстом: разделитель перед 93 программа "
-                                     "восстановит сама. Размер «как у поставщика» — страница 20×20 мм, символ 13 мм.")
+                                     "восстановит сама. Размер «как у поставщика» — страница 20×20 мм, символ 13 мм. "
+                                     "В таблице ниже — порядок печати: его можно сверить со списком до печати.")
         self.input.pack(fill="both", expand=True)
 
         scan = ttk.Frame(lower)
@@ -18535,7 +18576,6 @@ class PrintTab(ttk.Frame):
 
     def receive(self, entries: List[ListEntry]) -> None:
         self.input.set_entries(entries)
-        self.set_status(f"Кодов для печати: {len(entries)}. Настройте этикетку и нажмите «Создать PDF и проверить».")
 
     def handle_drop(self, paths):
         files = [str(p) for p in paths if Path(p).is_file()]
@@ -18563,20 +18603,22 @@ class PrintTab(ttk.Frame):
         if not busy:
             self.progress.configure(value=0)
 
-    # ── печать ──
-    def run(self):
-        if self.busy:
-            return
-        entries = self.input.get_entries()
-        if not entries:
-            self.set_status("Вставьте коды для печати.")
-            return
-        spec = self.spec()
-        self.items = []
+    # ── список и порядок печати ──
+    def _prepare_items(self, entries: List[ListEntry], keep: bool = False) -> List[Dict[str, Any]]:
+        old: Dict[str, Dict[str, Any]] = {}
+        if keep:
+            for it in self.items:
+                key = it["check"].key
+                if key:
+                    old[key] = it
+        items: List[Dict[str, Any]] = []
         seen = set()
         for e in entries:
             chk = check_code(e.raw)
-            item = {"check": chk, "entry": e, "error": "", "pdf": "", "scanned": False, "prev": "", "sym": ""}
+            item: Dict[str, Any] = {
+                "check": chk, "entry": e, "error": "", "pdf": "", "scanned": False, "prev": "", "sym": "",
+                "print_from": 0, "print_to": 0, "print_total": 0,
+            }
             if chk.errors:
                 item["error"] = "; ".join(chk.errors)
             elif chk.kind == "КМ" and not chk.tail:
@@ -18587,13 +18629,91 @@ class PrintTab(ttk.Frame):
                 item["error"] = "повтор в списке — напечатан один раз"
             if not item["error"]:
                 seen.add(chk.key)
-                try:
-                    payload, gs1 = dm_payload(chk)
-                    n = len(datamatrix_matrix(payload, gs1))
-                    item["sym"] = f"{n}×{n}"
-                except ValueError as exc:
-                    item["error"] = str(exc)
-            self.items.append(item)
+                prev = old.get(chk.key)
+                if prev and prev["check"].plain == chk.plain:
+                    item["pdf"] = prev.get("pdf") or ""
+                    item["scanned"] = bool(prev.get("scanned"))
+                    item["prev"] = prev.get("prev") or ""
+                    item["sym"] = prev.get("sym") or ""
+                if not item["sym"]:
+                    try:
+                        payload, gs1 = dm_payload(chk)
+                        n = len(datamatrix_matrix(payload, gs1))
+                        item["sym"] = f"{n}×{n}"
+                    except ValueError as exc:
+                        item["error"] = str(exc)
+            items.append(item)
+        self._assign_print_order(items)
+        return items
+
+    def _assign_print_order(self, items: List[Dict[str, Any]]) -> None:
+        copies = max(1, int(self.spec().copies))
+        n = 0
+        for it in items:
+            if it["error"]:
+                it["print_from"] = it["print_to"] = 0
+                continue
+            n += 1
+            it["print_from"] = (n - 1) * copies + 1
+            it["print_to"] = n * copies
+        total = n * copies
+        for it in items:
+            it["print_total"] = total
+
+    def _order_text(self, it: Dict[str, Any]) -> str:
+        if it["error"] or not it.get("print_from"):
+            return "—"
+        total = it.get("print_total") or 0
+        a, b = it["print_from"], it["print_to"]
+        if a == b:
+            return f"{a}/{total}" if total else str(a)
+        return f"{a}–{b}/{total}" if total else f"{a}–{b}"
+
+    def _on_input(self):
+        if self.busy:
+            return
+        entries = self.input.get_entries()
+        if not entries:
+            self.items = []
+            self.show()
+            self.set_status("Вставьте полные коды (с криптохвостом) — в таблице сразу виден порядок печати "
+                            "(тот же номер, что на этикетке 1/N). Затем «Создать PDF и проверить».")
+            return
+        self.items = self._prepare_items(entries, keep=True)
+        self.show()
+        self._preview_status()
+
+    def _on_copies(self, *_):
+        if self.busy or not self.items:
+            return
+        self._assign_print_order(self.items)
+        self.show()
+        if any(not it["error"] for it in self.items) and not any(it["pdf"] for it in self.items):
+            self._preview_status()
+
+    def _preview_status(self):
+        printable = sum(1 for it in self.items if not it["error"])
+        skipped = len(self.items) - printable
+        copies = max(1, int(self.spec().copies))
+        labels = printable * copies
+        msg = f"К печати: {printable} кодов"
+        if copies > 1:
+            msg += f" × {copies} = {labels} этикеток"
+        if skipped:
+            msg += f", с замечанием: {skipped} (в порядке печати не считаются)"
+        msg += f". В таблице — порядок как на этикетке (1/{labels or 0}). Нажмите «Создать PDF и проверить»."
+        self.set_status(msg)
+
+    # ── печать ──
+    def run(self):
+        if self.busy:
+            return
+        entries = self.input.get_entries()
+        if not entries:
+            self.set_status("Вставьте коды для печати.")
+            return
+        spec = self.spec()
+        self.items = self._prepare_items(entries, keep=False)
         printable = [it for it in self.items if not it["error"]]
         self.show()
         if not printable:
@@ -18670,7 +18790,9 @@ class PrintTab(ttk.Frame):
 
     # ── таблица ──
     def show(self):
-        t = self.tree
+        t = getattr(self, "tree", None)
+        if t is None:
+            return
         children = t.get_children()
         if children:
             t.delete(*children)
@@ -18688,7 +18810,7 @@ class PrintTab(ttk.Frame):
                 tag = ""
             shown = to_display_text(it["entry"].raw) if it["error"] else (chk.ki or to_display_text(chk.code))
             t.insert("", "end", iid=str(i), tags=(tag,) if tag else (),
-                     values=(i + 1, shown, it["sym"], it["pdf"],
+                     values=(self._order_text(it), shown, it["sym"], it["pdf"],
                              "✓ прочитан" if it["scanned"] else "", it["prev"], it["error"]))
         self._scan_summary()
 
@@ -18718,7 +18840,7 @@ class PrintTab(ttk.Frame):
         it["scanned"] = True
         self.show()
         self.tree.see(str(match))
-        self.set_status(f"✓ Этикетка {match + 1} прочитана сканером.")
+        self.set_status(f"✓ Этикетка {self._order_text(it)} прочитана сканером.")
         return "break"
 
     def reset_scans(self):
@@ -23942,6 +24064,7 @@ class ExpiryTab(ttk.Frame):
         ttk.Button(bf, text="Копировать коды", command=self.copy_codes).pack(side="left", padx=6)
         ttk.Button(bf, text="В «Статусы ЧЗ»", command=self.to_gis).pack(side="left")
         ttk.Button(bf, text="Сохранить Excel…", command=self.save_xlsx).pack(side="left", padx=6)
+        ttk.Button(bf, text="Вывести из оборота…", command=self.to_withdraw).pack(side="left", padx=(12, 0))
         tf, self.tree = _make_tree(self, self.app, self.COLUMNS, stretch_key="product")
         tf.pack(fill="both", expand=True, padx=10, pady=(4, 0))
         THEME.tags(self.tree, expired={"background": "row_bad", "foreground": "bad"}, red="row_bad",
@@ -23953,6 +24076,7 @@ class ExpiryTab(ttk.Frame):
         self.menu.add_command(label="Подробно о коде (ответ ЧЗ)…", command=self.details)
         self.menu.add_command(label="Копировать коды", command=self.copy_codes)
         self.menu.add_command(label="В «Статусы ЧЗ»", command=self.to_gis)
+        self.menu.add_command(label="Вывести из оборота…", command=self.to_withdraw)
         self._period_changed(refill=False)
 
     # ── настройки отбора ──
@@ -24356,6 +24480,69 @@ class ExpiryTab(ttk.Frame):
 
         BackgroundTask(self, work, done, failed, lambda fr, tx: self.status.configure(text=tx))
 
+    def _criteria(self, f: Dict[str, Any]) -> WdCriteria:
+        """Текущий отбор окна — для перепроверки на странице «Вывод из оборота»."""
+        parts = [dict(EXPIRY_SHOW).get(f["show"], f["show"])]
+        if f["exp_filter"][0]:
+            parts.append(f"годен до «{self.exp_var.get().strip()}»")
+        if f["date_from"] or f["date_to"]:
+            parts.append(f"ввод в оборот {_ru_date(f['date_from']) or '…'}–{_ru_date(f['date_to']) or '…'}")
+        if f["needle"]:
+            parts.append(f"поиск «{f['needle']}»")
+        if f["hide_ship"]:
+            parts.append("без кодов в отгрузке")
+        parts.append(f"красный — меньше {f['red']} мес., жёлтый — меньше {f['yellow']} мес.")
+        return WdCriteria(", ".join(parts), f["bounds"], f["show"], f["exp_filter"], f["hide_ship"])
+
+    @staticmethod
+    def _main_pg(pgs: Counter) -> Tuple[str, str]:
+        """Группа, которой больше всего, и (если групп несколько) их перечень для предупреждения."""
+        known = Counter({pg: n for pg, n in pgs.items() if pg})
+        if not known:
+            return "", ""
+        main = known.most_common(1)[0][0]
+        mixed = ", ".join(f"{dict(CHZ_PRODUCT_GROUPS).get(pg, pg)} — {n}" for pg, n in known.most_common()) \
+            if len(known) > 1 else ""
+        return main, mixed
+
+    def to_withdraw(self):
+        """Выделенные коды (или все по отбору) → страница «Вывод из оборота» вместе с отбором."""
+        f = self._filters_ok()
+        criteria = self._criteria(f)
+        rows = self._selected()
+        if rows:
+            pg, mixed = self._main_pg(Counter(r.pg for r in rows))
+            self.app.withdraw_tab.receive([r.cis for r in rows], criteria, pg, mixed)
+            self.app.show_page("withdraw")
+            return
+        if self.meta is None or not self.matched:
+            self.status.configure(text="Таблица пуста.")
+            return
+        if not messagebox.askyesno(APP_TITLE, f"Ничего не выделено. Передать на вывод из оборота все коды по отбору "
+                                              f"({self.matched})?\n\nОтбор: {criteria.text}.\n\nНичего не отправится: "
+                                              "сначала будет проверка каждого кода в ЧЗ и окно сверки.",
+                                   parent=self.root):
+            return
+
+        def work(progress):
+            codes, pgs = [], Counter()
+            for r in self.store.iter_rows(f["bounds"], f["show"], f["date_from"], f["date_to"], f["needle"],
+                                          hide_ship=f["hide_ship"], exp_filter=f["exp_filter"]):
+                codes.append(r.cis)
+                pgs[r.pg] += 1
+            return codes, pgs
+
+        def done(res):
+            codes, pgs = res
+            pg, mixed = self._main_pg(pgs)
+            self.app.withdraw_tab.receive(codes, criteria, pg, mixed)
+            self.app.show_page("withdraw")
+
+        def failed(exc):
+            show_error(APP_TITLE, f"Не удалось прочитать список:\n{exc}", parent=self.root)
+
+        BackgroundTask(self, work, done, failed)
+
     def collect_settings(self) -> Dict[str, Any]:
         return {"pgs": self._pgs(), "red": self.red_var.get(), "yellow": self.yellow_var.get(),
                 "hide_ship": bool(self.ship_var.get()), "exp_filter": self.exp_var.get(),
@@ -24383,6 +24570,1109 @@ class ExpiryTab(ttk.Frame):
         self.last_dir = str(s.get("last_dir") or "")
         self._period_changed(refill=False)
         self.refill()
+
+
+# =========================
+# Вывод из оборота (документ LK_RECEIPT)
+# =========================
+# Коды (штуки, групповые упаковки, коробы и паллеты вперемешку) → проверка каждого в ЧЗ (наш, «в обороте», не в
+# отгрузке, наша товарная группа; не вложен ли в другой код из списка) → окно сверки → документ «Вывод из оборота»
+# на каждую товарную группу: {"inn", "action", "action_date", "document_type": "OTHER", "document_number",
+# "document_date", "primary_document_custom_name", "fias_id", "kpp", "products": [{"cis"}]} → подпись УКЭП →
+# lk/documents/create (type LK_RECEIPT) → ожидание статуса. Номер первичного документа — свой счётчик программы
+# по каждой товарной группе (начальный номер задаёт пользователь, после отправки +1). Вывод упаковки выводит и вложения;
+# короб/паллета расформировывается,
+# вложения выбывают. Отменить — в ЛК: документ → «Аннулировать».
+WD_DOC_TYPE = "LK_RECEIPT"
+WD_DOC_TYPES_SEEN = ("LK_RECEIPT", "LK_RECEIPT_XML", "LK_RECEIPT_CSV")
+WD_REASONS = [("UTILIZATION", "Утилизация"), ("DESTRUCTION", "Уничтожение"),
+              ("EXPIRATION", "Истечение срока годности"), ("LOSS", "Утрата"), ("CONFISCATION", "Конфискация"),
+              ("MISMATCH", "Пересортица по кодам"), ("OTHER", "Другое")]
+WD_PRIMARY_TYPE = "OTHER"                    # «Прочее» в ЛК
+WD_DEFAULT_FIAS = "928e1cbf-f04d-41a0-be9a-2dcbd900dc37"   # МОД склада (как в выгрузке ЛК: «ФИАС места деятельности»)
+WD_DEFAULT_KPP = "502401001"
+WD_JOURNAL_FILE = APP_HOME / "withdrawals.jsonl"
+WD_CHECK_CHUNK = 2000                        # кодов на один заход проверки (сведения ЧЗ в памяти — не больше)
+WD_COUNTER_FILE = APP_HOME / "withdraw_numbers.json"   # счётчик номеров по группам: {"beer": {"last": 4, …}}
+WD_KIND_RU = {"UNIT": "штука", "GROUP": "упаковка", "BOX": "короб", "LEVEL1": "упаковка", "LEVEL2": "короб",
+              "LEVEL3": "паллета", "ATK": "АТК", "SET": "набор", "BUNDLE": "комплект"}
+
+
+@dataclass
+class WdItem:
+    """Код из списка на вывод и его проверка в ЧЗ."""
+    source: str                    # как вставлен
+    cis: str = ""                  # как хранит ЧЗ — пойдёт в документ
+    pg: str = ""
+    kind: str = ""                 # UNIT / GROUP / BOX …
+    status: str = ""
+    status_ex: str = ""
+    owner: str = ""
+    gtin: str = ""
+    product: str = ""
+    expiration: str = ""
+    units: int = 0                 # сколько штук выбудет с этим кодом
+    ok: bool = False
+    verdict: str = ""              # «пойдёт в документ» или почему нет
+    covered_by: str = ""           # уже внутри другого кода из списка
+
+    @property
+    def kind_ru(self) -> str:
+        return WD_KIND_RU.get(self.kind, self.kind.lower() or "—")
+
+
+@dataclass
+class WdCriteria:
+    """Отбор со страницы «Сроки годности»: каждый код ещё раз сверяется с ним по свежим данным ЧЗ."""
+    text: str
+    bounds: Tuple[str, str, str]
+    show: str = "all"
+    exp_filter: Tuple[str, str, str] = ("", "", "")
+    hide_ship: bool = False
+
+    def mismatch(self, expiration: str, status_ex: str) -> str:
+        """Пусто — код подходит под отбор; иначе — чем не подходит."""
+        level = expiry_level_fast(expiration, self.bounds)
+        when = _ru_date(expiration) or "не указан"
+        if self.show == "attention" and level not in ("expired", "red", "yellow"):
+            return f"срок в ЧЗ {when} — не красный и не жёлтый"
+        if self.show == "red" and level not in ("expired", "red"):
+            return f"срок в ЧЗ {when} — не красный"
+        if self.show == "none" and level != "none":
+            return f"в ЧЗ срок есть ({when})"
+        if self.show == "ok" and level != "ok":
+            return f"срок в ЧЗ {when} — не «в норме»"
+        kind, a, b = self.exp_filter
+        if kind == "date" and expiration != a:
+            return f"срок в ЧЗ {when}, в отборе {_ru_date(a)}"
+        if kind == "daymonth" and expiration[5:10] != a:
+            return f"срок в ЧЗ {when} — не {a[3:]}.{a[:2]}"
+        if kind == "month" and expiration[:7] != a:
+            return f"срок в ЧЗ {when} — не в месяце {a[5:]}.{a[:4]}"
+        if kind == "range" and not (expiration and a <= expiration <= b):
+            return f"срок в ЧЗ {when} — вне периода {_ru_date(a)}–{_ru_date(b)}"
+        if self.hide_ship and status_ex in EXPIRY_SHIP_STATES:
+            return "в отгрузке — в отборе такие не считались"
+        return ""
+
+
+@dataclass
+class WdCheck:
+    items: List[WdItem] = field(default_factory=list)
+    inn: str = ""
+    not_codes: List[str] = field(default_factory=list)      # строки, которые не похожи на код
+    duplicates: int = 0
+    criteria: Optional[WdCriteria] = None
+    stopped: bool = False
+    pg: str = ""                                            # товарная группа операции
+    number: Optional[int] = None                            # следующий номер документа
+    number_note: str = ""                                   # откуда номер («последний в ЧЗ — №4 от …»)
+
+    @property
+    def to_send(self) -> List[WdItem]:
+        return [i for i in self.items if i.ok]
+
+    def by_pg(self) -> Dict[str, List[WdItem]]:
+        out: Dict[str, List[WdItem]] = {}
+        for item in self.to_send:
+            out.setdefault(item.pg, []).append(item)
+        return dict(sorted(out.items(), key=lambda kv: EXPIRY_PGS.index(kv[0]) if kv[0] in EXPIRY_PGS else 99))
+
+
+def _record_pg(record: Optional[Dict[str, Any]]) -> str:
+    """Товарная группа кода из ответа cises/info («beer» или номер группы)."""
+    if not isinstance(record, dict):
+        return ""
+    ci = record.get("cisInfo") if isinstance(record.get("cisInfo"), dict) else record
+    value = ci.get("productGroup") or ci.get("productGroupCode") or ci.get("productGroupId") or ""
+    text = str(value).strip().lower()
+    if text in CHZ_PG_CODES:
+        return text
+    by_num = {str(v): k for k, v in CHZ_PG_CODES.items()}
+    return by_num.get(text, text)
+
+
+def wd_parse_codes(text: str) -> List[str]:
+    """Текст из поля (по строке, через «;», табуляцию) → строки-коды; пробелы по краям и кавычки убираются
+    дальше разбором кода. Порядок сохраняется."""
+    out = []
+    for line in re.split(r"[\r\n;\t]+", text or ""):
+        line = line.strip()
+        if line:
+            out.append(line)
+    return out
+
+
+def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Optional[WdCriteria] = None,
+                     progress: Optional[Callable[[float, str], None]] = None,
+                     stop: Optional[threading.Event] = None, pg: str = "") -> WdCheck:
+    """Каждый код — в ЧЗ: наш ли, «в обороте» ли, не в отгрузке ли, наша ли группа, подходит ли под отбор;
+    для упаковок, коробов и паллет — сколько штук выбудет и не входит ли в них другой код из списка."""
+    say = progress or (lambda frac, text: None)
+    res = WdCheck(inn=client.inn, criteria=criteria, pg=pg)
+    seen: Dict[str, int] = {}
+    inputs: List[str] = []
+    for raw in raw_codes:
+        chk = check_code(raw, fix_layout=False)
+        cands = chz_candidates(chk)
+        if not cands and not re.fullmatch(r"[\x20-\x7e]{8,}", raw.strip()):
+            res.not_codes.append(raw)
+            continue
+        key = (cands[0] if cands else raw.strip())
+        if key in seen:
+            res.duplicates += 1
+            continue
+        seen[key] = len(inputs)
+        inputs.append(raw.strip())
+    total = len(inputs)
+    infos: Dict[str, ChzInfo] = {}
+    for start in range(0, total, WD_CHECK_CHUNK):
+        if stop is not None and stop.is_set():
+            res.stopped = True
+            return res
+        chunk = inputs[start:start + WD_CHECK_CHUNK]
+        say(start / max(1, total), f"Проверяю коды в Честном знаке: {start} из {total}…")
+        got = chz_lookup_raw(client, chunk, None, stop)
+        for code, info in got.items():
+            info.raw = {"pg": _record_pg(info.raw), "type": _package_type(info.raw),
+                        "exp": _expiry_date((info.raw.get("cisInfo") or info.raw).get("expirationDate")
+                                            if isinstance(info.raw, dict) else "")}
+            infos[code] = info
+    say(1.0, "Сверяю результаты…")
+    groups_ok = {pg} if pg else set(EXPIRY_PGS)
+    pg_name = dict(CHZ_PRODUCT_GROUPS).get(pg, pg)
+    for raw in inputs:
+        info = infos.get(raw)
+        item = WdItem(source=raw)
+        res.items.append(item)
+        if info is None or not info.found:
+            extra = info.error if info is not None and info.error and "Честн" not in info.error else ""
+            item.verdict = "нет в Честном знаке" + (f" ({extra})" if extra else "")
+            continue
+        meta = info.raw
+        item.cis, item.pg, item.kind = info.cis or info.requested, meta.get("pg", ""), meta.get("type", "")
+        item.status, item.status_ex, item.owner = info.status, info.status_ex, info.owner_inn
+        item.gtin, item.product, item.expiration = info.gtin, info.product, meta.get("exp", "") or info.expiration
+        if item.kind == "UNIT":
+            item.units = 1
+        elif item.kind in ("GROUP", "LEVEL1"):
+            item.units = len(info.child_codes) or int(info.children or 0)
+        if client.inn and info.owner_inn and info.owner_inn != client.inn:
+            item.verdict = f"владелец другой (ИНН {info.owner_inn})"
+        elif info.status != "INTRODUCED":
+            item.verdict = f"статус «{info.status_ru}» — не в обороте"
+        elif info.status_ex in EXPIRY_SHIP_STATES:
+            item.verdict = f"в отгрузке ({info.status_ex_ru}) — сначала дождитесь приёмки или отмены УПД"
+        elif item.pg and item.pg not in groups_ok:
+            item.verdict = (f"товарная группа «{dict(CHZ_PRODUCT_GROUPS).get(item.pg, item.pg)}» — "
+                            + (f"в операции выбрана «{pg_name}»" if pg else "не наша"))
+        elif not item.pg:
+            item.verdict = "Честный знак не назвал товарную группу"
+        elif criteria is not None and criteria.mismatch(item.expiration, info.status_ex):
+            item.verdict = "не подходит под отбор: " + criteria.mismatch(item.expiration, info.status_ex)
+        else:
+            item.ok = True
+            item.verdict = "пойдёт в документ"
+        if item.ok and item.kind not in ("UNIT", "GROUP", "LEVEL1"):
+            item.units = -1                    # короб/паллета: посчитаем по вложениям ниже
+    # коробы и паллеты: вложения (сколько штук выбудет; какие коды списка уже внутри)
+    inside_of: Dict[str, str] = {}           # псевдоним кода → код из списка, внутри которого он лежит
+    for item in res.items:
+        if item.ok and item.kind in ("GROUP", "LEVEL1"):
+            for child in infos[item.source].child_codes:
+                inside_of.setdefault(_cis_alias(child), item.cis)
+    boxes = [i for i in res.items if i.ok and i.units == -1]
+    for n, box in enumerate(boxes):
+        if stop is not None and stop.is_set():
+            res.stopped = True
+            return res
+        say(n / max(1, len(boxes)), f"Считаю вложения коробов и паллет: {n} из {len(boxes)}…")
+        units = 0
+        level = list(infos[box.source].child_codes)
+        for _depth in range(4):
+            if not level:
+                break
+            for child in level:
+                inside_of.setdefault(_cis_alias(child), box.cis)
+            got = chz_lookup_raw(client, level, None, stop)
+            nxt: List[str] = []
+            for child_info in got.values():
+                kind = _package_type(child_info.raw)
+                if kind == "UNIT":
+                    units += 1
+                elif kind in ("GROUP", "LEVEL1"):
+                    units += len(child_info.child_codes) or int(child_info.children or 0)
+                    for c in child_info.child_codes:
+                        inside_of.setdefault(_cis_alias(c), box.cis)
+                else:
+                    nxt.extend(child_info.child_codes)
+            level = nxt
+        box.units = units
+    for item in res.items:                   # код уже внутри другого кода из списка — выбудет вместе с ним
+        owner = inside_of.get(_cis_alias(item.cis)) if item.cis else None
+        if item.ok and owner and owner != item.cis:
+            item.ok = False
+            item.covered_by = owner
+            item.verdict = f"уже внутри {owner} из списка — выбудет вместе с ним"
+    log_event("withdrawal_check", {"codes": total, "to_send": len(res.to_send), "duplicates": res.duplicates,
+                                   "not_codes": len(res.not_codes)})
+    return res
+
+
+# ── нумерация: свой счётчик по группам ──
+def _wd_int(number: str) -> Optional[int]:
+    m = re.search(r"(\d{1,9})\s*$", number or "")
+    return int(m.group(1)) if m else None
+
+
+def wd_journal(limit: int = 300) -> List[Dict[str, Any]]:
+    """Журнал отправленных программой документов (новые сверху)."""
+    out: List[Dict[str, Any]] = []
+    try:
+        with open(WD_JOURNAL_FILE, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    continue
+    except OSError:
+        return []
+    last: Dict[str, Dict[str, Any]] = {}
+    for rec in out:                          # обновления статуса — новыми строками с тем же doc_id
+        last[rec.get("doc_id") or json.dumps(rec, sort_keys=True)] = {**last.get(rec.get("doc_id", ""), {}), **rec}
+    rows = sorted(last.values(), key=lambda r: (r.get("sent_at", ""), _wd_int(str(r.get("number", ""))) or 0),
+                  reverse=True)
+    return rows[:limit]
+
+
+def _wd_journal_add(rec: Dict[str, Any]) -> None:
+    try:
+        WD_JOURNAL_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(WD_JOURNAL_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        log_event("withdrawal_journal_error", error=str(exc))
+
+
+_wd_counter_lock = threading.Lock()
+
+
+def _wd_counters() -> Dict[str, Dict[str, Any]]:
+    try:
+        data = json.loads(WD_COUNTER_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def wd_counter_last(pg: str) -> Optional[int]:
+    """Последний использованный номер группы по счётчику (нет счётчика — по журналу программы; нет и его — None)."""
+    rec = _wd_counters().get(pg)
+    if isinstance(rec, dict) and isinstance(rec.get("last"), int):
+        return rec["last"]
+    nums = [_wd_int(str(r.get("number", ""))) for r in wd_journal(1000) if r.get("pg") == pg and r.get("doc_id")]
+    nums = [n for n in nums if n is not None]
+    return max(nums) if nums else None
+
+
+def wd_counter_set(pg: str, last: int, why: str = "") -> None:
+    """Запомнить последний использованный номер группы (файл пишется целиком через временный — не бьётся)."""
+    with _wd_counter_lock:
+        data = _wd_counters()
+        data[pg] = {"last": int(last), "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "why": why}
+        WD_COUNTER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = WD_COUNTER_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, WD_COUNTER_FILE)
+    log_event("withdrawal_counter", {"pg": pg, "last": int(last), "why": why})
+
+
+def wd_next_number(pg: str) -> Tuple[Optional[int], str]:
+    """Следующий номер группы по счётчику программы → (номер или None, пояснение)."""
+    name = dict(CHZ_PRODUCT_GROUPS).get(pg, pg)
+    rec = _wd_counters().get(pg)
+    last = wd_counter_last(pg)
+    if last is None:
+        return None, (f"для «{name}» номер ещё не задан — впишите номер, с которого начать, и нажмите «Запомнить»")
+    when = str(rec.get("updated", ""))[:16] if isinstance(rec, dict) else ""
+    src = f"записан {_ru_date(when[:10])} {when[11:16]}".strip() if when else "по журналу программы"
+    return last + 1, f"последний — №{last} ({src})"
+
+
+# ── документ и отправка ──
+@dataclass
+class WdParams:
+    reason: str = "UTILIZATION"
+    reason_other: str = ""
+    action_date: str = ""            # ГГГГ-ММ-ДД
+    doc_name: str = "Списание"
+    doc_date: str = ""               # ГГГГ-ММ-ДД
+    number: int = 1                  # номер первого документа; следующие группы — +1
+    fias: str = ""
+    kpp: str = ""
+
+
+def wd_document_json(inn: str, p: WdParams, number: str, codes: Sequence[str], fias_key: str = "fias_id") -> bytes:
+    doc: Dict[str, Any] = {"inn": inn, "action": p.reason, "action_date": p.action_date,
+                           "document_type": WD_PRIMARY_TYPE, "document_number": str(number),
+                           "document_date": p.doc_date or p.action_date,
+                           "primary_document_custom_name": p.doc_name}
+    if p.reason == "OTHER":
+        doc["withdrawal_type_other"] = p.reason_other
+    if p.fias:
+        doc[fias_key] = p.fias
+    if p.kpp:
+        doc["kpp"] = p.kpp
+    doc["products"] = [{"cis": c} for c in codes]
+    return json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+@dataclass
+class WdSent:
+    pg: str
+    number: str
+    codes: int
+    units: int
+    doc_id: str = ""
+    result: Optional[DocResult] = None
+    error: str = ""
+
+
+def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
+                    log: Optional[Callable[[str], None]] = None,
+                    progress: Optional[Callable[[float, str], None]] = None,
+                    stop: Optional[threading.Event] = None) -> List[WdSent]:
+    """По документу на каждую товарную группу: подписать, отправить, дождаться статуса, записать в журнал.
+    Ошибка на одной группе не отменяет уже отправленные — итог по каждой."""
+    say = progress or (lambda frac, text: None)
+    out: List[WdSent] = []
+    groups = check.by_pg()
+    fias_key = getattr(client, "_wd_fias_key", "fias_id")      # какое имя поля ФИАС Честный знак принял
+    for i, (pg, items) in enumerate(groups.items()):
+        number = str(p.number + i)
+        sent = WdSent(pg, number, len(items), sum(max(0, it.units) for it in items))
+        out.append(sent)
+        name = dict(CHZ_PRODUCT_GROUPS).get(pg, pg)
+        codes = [it.cis for it in items]
+        try:
+            say(-1.0, f"«{name}»: подписываю документ №{number} ({len(codes)} кодов)…")
+            document = wd_document_json(check.inn, p, number, codes, fias_key=fias_key)
+            try:
+                sent.doc_id, _path = send_signed_document(client, document, WD_DOC_TYPE, pg, "MANUAL", log)
+            except ChzError as exc:
+                if not (p.fias and re.search(r"fias", str(exc), re.I)):
+                    raise
+                fias_key = "fiasId" if fias_key == "fias_id" else "fias_id"
+                if log:
+                    log(f"Честный знак не понял поле ФИАС — отправляю с другим именем поля ({fias_key})…")
+                document = wd_document_json(check.inn, p, number, codes, fias_key=fias_key)
+                sent.doc_id, _path = send_signed_document(client, document, WD_DOC_TYPE, pg, "MANUAL", log)
+            try:
+                setattr(client, "_wd_fias_key", fias_key)
+            except AttributeError:
+                pass
+            n_used = _wd_int(number)
+            if n_used is not None and (wd_counter_last(pg) or 0) < n_used:
+                wd_counter_set(pg, n_used, f"отправлен документ {sent.doc_id}")
+            rec = {"doc_id": sent.doc_id, "number": number, "pg": pg, "codes": len(codes), "units": sent.units,
+                   "reason": p.reason, "doc_name": p.doc_name, "action_date": p.action_date,
+                   "sent_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "status": "SENT"}
+            _wd_journal_add(rec)
+            say(-1.0, f"«{name}»: документ №{number} отправлен, жду обработки в ЧЗ…")
+            sent.result = wait_document(client, sent.doc_id, pg, timeout=180.0, progress=progress, stop=stop)
+            _wd_journal_add({"doc_id": sent.doc_id, "status": sent.result.status or "SENT",
+                             "errors": sent.result.errors[:20]})
+        except Exception as exc:
+            sent.error = str(exc)
+            log_event("withdrawal_send_error", {"pg": pg, "number": number, "error": str(exc)[:500]})
+            if not sent.doc_id:
+                break                        # документ не ушёл — следующие номера не тратим
+    return out
+
+
+def write_withdrawal_check_xlsx(path: str, check: WdCheck) -> None:
+    openpyxl = lazy_module("openpyxl")
+    if openpyxl is None:
+        raise ImportError(missing_library_text("openpyxl", "Excel"))
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Сверка"
+    ws.append(["Код (как вставлен)", "Код в ЧЗ", "Пойдёт", "Итог проверки", "Вид", "Штук выбудет", "Статус",
+               "Доп. статус", "Владелец", "Группа", "GTIN", "Товар", "Срок годности"])
+    for it in check.items:
+        ws.append([it.source, it.cis, "да" if it.ok else "нет", it.verdict, it.kind_ru,
+                   it.units if it.units >= 0 else None, CHZ_STATUS_RU.get(it.status, it.status),
+                   CHZ_STATUS_EX_RU.get(it.status_ex, it.status_ex), it.owner,
+                   dict(CHZ_PRODUCT_GROUPS).get(it.pg, it.pg), it.gtin, it.product, _ru_date(it.expiration)])
+    for raw in check.not_codes:
+        ws.append([raw, "", "нет", "не похоже на код маркировки"])
+    _xlsx_safe(ws)
+    _xlsx_header(ws, (44, 44, 8, 50, 11, 12, 16, 22, 14, 30, 16, 44, 14))
+    wb.save(path)
+
+
+class WithdrawTab(ttk.Frame):
+    """Операция «Вывод из оборота»: причина, первичный документ (номер — по порядку), коды → проверка → сверка →
+    подпись и отправка в ЧЗ, журнал документов."""
+    CHECK_COLUMNS = [("verdict", "Итог проверки", 300, "w"), ("code", "Код", 300, "w"), ("kind", "Вид", 80, "w"),
+                     ("units", "Штук выбудет", 90, "e"), ("status", "Статус в ЧЗ", 120, "w"),
+                     ("statex", "Доп. статус", 140, "w"), ("pg", "Группа", 150, "w"), ("exp", "Годен до", 90, "w"),
+                     ("product", "Товар", 260, "w")]
+    JOURNAL_COLUMNS = [("number", "№", 50, "e"), ("sent", "Отправлен", 130, "w"), ("pg", "Группа", 170, "w"),
+                       ("codes", "Кодов", 70, "e"), ("units", "Штук", 70, "e"), ("reason", "Причина", 150, "w"),
+                       ("status", "Статус в ЧЗ", 190, "w"), ("doc", "Документ ЧЗ", 300, "w")]
+
+    def __init__(self, master, app):
+        super().__init__(master)
+        self.app, self.root = app, app.root
+        self.stop_flag = threading.Event()
+        self.busy = False
+        self.check: Optional[WdCheck] = None
+        self.criteria: Optional[WdCriteria] = None
+        self.last_dir = ""
+        self._build()
+        self.load_number()
+        self.after(1500, self.refresh_journal)
+
+    # ── окно ──
+    def _build(self):
+        px = self.app.px
+        self.login_bar = ChzLoginBar(self, self.app)
+        self.login_bar.pack(fill="x", padx=10, pady=(8, 0))
+        gf = ttk.Frame(self, padding=(10, 8, 10, 0))
+        gf.pack(fill="x")
+        ttk.Label(gf, text="Товарная группа:", font=self.app.bold).pack(side="left")
+        self.pg_var = tk.StringVar(value=dict(CHZ_PRODUCT_GROUPS).get(EXPIRY_PGS[0], EXPIRY_PGS[0]))
+        cmb = ttk.Combobox(gf, textvariable=self.pg_var, state="readonly", width=44,
+                           values=[dict(CHZ_PRODUCT_GROUPS).get(pg, pg) for pg in EXPIRY_PGS])
+        cmb.pack(side="left", padx=(6, 0))
+        cmb.bind("<<ComboboxSelected>>", lambda e: self._pg_changed())
+        ttk.Label(gf, text="документ и номер — только по этой группе; коды других групп не пойдут",
+                  style="Muted.TLabel").pack(side="left", padx=(10, 0))
+        form = ttk.Frame(self, padding=(10, 8, 10, 0))
+        form.pack(fill="x")
+        today = datetime.now().strftime("%d.%m.%Y")
+
+        ttk.Label(form, text="Причина вывода из оборота:").grid(row=0, column=0, sticky="w")
+        self.reason_var = tk.StringVar(value=dict(WD_REASONS)["UTILIZATION"])
+        cmb = ttk.Combobox(form, textvariable=self.reason_var, state="readonly", width=30,
+                           values=[label for _k, label in WD_REASONS])
+        cmb.grid(row=0, column=1, sticky="w", padx=(6, 18))
+        cmb.bind("<<ComboboxSelected>>", lambda e: self._reason_changed())
+        ttk.Label(form, text="Дата вывода:").grid(row=0, column=2, sticky="w")
+        self.action_date_var = tk.StringVar(value=today)
+        ttk.Entry(form, textvariable=self.action_date_var, width=12).grid(row=0, column=3, sticky="w", padx=(6, 0))
+        self.lbl_other = ttk.Label(form, text="Описание причины:")
+        self.other_var = tk.StringVar()
+        self.ent_other = ttk.Entry(form, textvariable=self.other_var, width=50)
+
+        ttk.Label(form, text="Место вывода — ФИАС ID склада:").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        self.fias_var = tk.StringVar(value=WD_DEFAULT_FIAS)
+        ttk.Entry(form, textvariable=self.fias_var, width=40).grid(row=2, column=1, sticky="w", padx=(6, 18),
+                                                                   pady=(6, 0))
+        ttk.Label(form, text="КПП:").grid(row=2, column=2, sticky="w", pady=(6, 0))
+        self.kpp_var = tk.StringVar(value=WD_DEFAULT_KPP)
+        ttk.Entry(form, textvariable=self.kpp_var, width=12).grid(row=2, column=3, sticky="w", padx=(6, 0), pady=(6, 0))
+
+        ttk.Label(form, text="Первичный документ:", font=self.app.bold).grid(row=3, column=0, sticky="w", pady=(10, 0))
+        ttk.Label(form, text="тип — «Прочее»").grid(row=3, column=1, sticky="w", padx=(6, 0), pady=(10, 0))
+        ttk.Label(form, text="Наименование:").grid(row=4, column=0, sticky="w", pady=(4, 0))
+        self.doc_name_var = tk.StringVar(value="Списание")
+        ttk.Entry(form, textvariable=self.doc_name_var, width=40).grid(row=4, column=1, sticky="w", padx=(6, 18),
+                                                                       pady=(4, 0))
+        ttk.Label(form, text="Дата:").grid(row=4, column=2, sticky="w", pady=(4, 0))
+        self.doc_date_var = tk.StringVar(value=today)
+        ttk.Entry(form, textvariable=self.doc_date_var, width=12).grid(row=4, column=3, sticky="w", padx=(6, 0),
+                                                                       pady=(4, 0))
+        ttk.Label(form, text="Номер:").grid(row=5, column=0, sticky="w", pady=(4, 0))
+        nf = ttk.Frame(form)
+        nf.grid(row=5, column=1, columnspan=3, sticky="w", padx=(6, 0), pady=(4, 0))
+        self.number_var = tk.StringVar()
+        ttk.Entry(nf, textvariable=self.number_var, width=8).pack(side="left")
+        ttk.Button(nf, text="Запомнить", command=self.save_number).pack(side="left", padx=(6, 0))
+        Tooltip(nf.winfo_children()[-1], lambda: "Запомнить номер в поле как следующий для выбранной группы "
+                                                  "(например, начальный). После каждой отправки счётчик сам +1.")
+        self.lbl_number = ttk.Label(nf, text="", style="Muted.TLabel")
+        self.lbl_number.pack(side="left", padx=(8, 0))
+
+        codes = ttk.Frame(self, padding=(10, 10, 10, 0))
+        codes.pack(fill="x")
+        head = ttk.Frame(codes)
+        head.pack(fill="x")
+        ttk.Label(head, text="Коды на вывод (штуки, упаковки, коробы и паллеты — по одному в строке):",
+                  font=self.app.bold).pack(side="left")
+        self.lbl_count = ttk.Label(head, text="")
+        self.lbl_count.pack(side="left", padx=(10, 0))
+        ttk.Button(head, text="Очистить", command=self.clear_codes).pack(side="right")
+        ttk.Button(head, text="Загрузить файл…", command=self.load_file).pack(side="right", padx=6)
+        ttk.Button(head, text="Вставить из буфера", command=self.paste_codes).pack(side="right")
+        box, self.txt = _make_text(codes, self.app, height=7)
+        box.pack(fill="x", pady=(4, 0))
+        self.txt.bind("<<Modified>>", self._codes_modified)
+        self.lbl_criteria = ttk.Label(codes, text="", style="Muted.TLabel", justify="left")
+        self.lbl_criteria.pack(fill="x")
+        autowrap(self.lbl_criteria)
+
+        bar = ttk.Frame(self, padding=(10, 6, 10, 0))
+        bar.pack(fill="x")
+        self.btn_check = ttk.Button(bar, text="Проверить коды", command=lambda: self.run_check(send_after=False))
+        self.btn_check.pack(side="left")
+        self.btn_send = ttk.Button(bar, text="Проверить и отправить…", style="Accent.TButton",
+                                   command=lambda: self.run_check(send_after=True))
+        self.btn_send.pack(side="left", padx=6)
+        self.btn_stop = ttk.Button(bar, text="Стоп", style="Danger.TButton", command=self.stop_flag.set,
+                                   state="disabled")
+        self.btn_stop.pack(side="left")
+        ttk.Button(bar, text="Сверку — в Excel…", command=self.save_check).pack(side="left", padx=6)
+        self.progress = ttk.Progressbar(bar, mode="determinate", length=px(160), maximum=1000)
+        self.progress.pack(side="right")
+
+        self.status = ttk.Label(self, anchor="w", padding=(10, 2, 10, 8), text="")
+        self.status.pack(side="bottom", fill="x")
+        nb = ttk.Notebook(self)
+        nb.pack(fill="both", expand=True, padx=10, pady=(6, 0))
+        self.nb = nb
+        f1 = ttk.Frame(nb)
+        nb.add(f1, text="Проверка кодов")
+        self.lbl_summary = ttk.Label(f1, text="Вставьте коды и нажмите «Проверить коды».", justify="left",
+                                     padding=(2, 4))
+        self.lbl_summary.pack(fill="x")
+        autowrap(self.lbl_summary)
+        tf, self.tree = _make_tree(f1, self.app, self.CHECK_COLUMNS, stretch_key="product")
+        tf.pack(fill="both", expand=True)
+        THEME.tags(self.tree, bad="row_bad", covered="row_neutral", ok="")
+        f2 = ttk.Frame(nb)
+        nb.add(f2, text="Отправленные документы")
+        jb = ttk.Frame(f2, padding=(0, 4))
+        jb.pack(fill="x")
+        ttk.Button(jb, text="Обновить статусы из ЧЗ", command=self.update_statuses).pack(side="left")
+        ttk.Button(jb, text="Подробно (ответ ЧЗ)…", command=self.journal_details).pack(side="left", padx=6)
+        ttk.Label(jb, text="Отменить вывод — в ЛК: документ → «Аннулировать».",
+                  style="Muted.TLabel").pack(side="left", padx=(12, 0))
+        jf, self.jtree = _make_tree(f2, self.app, self.JOURNAL_COLUMNS, stretch_key="doc")
+        jf.pack(fill="both", expand=True)
+        THEME.tags(self.jtree, bad="row_bad", wait="row_warn", ok="")
+        self.jtree.bind("<Double-1>", lambda e: self.journal_details())
+        self._journal_rows: List[Dict[str, Any]] = []
+
+    def _reason_changed(self):
+        if self._reason() == "OTHER":
+            self.lbl_other.grid(row=1, column=0, sticky="w", pady=(6, 0))
+            self.ent_other.grid(row=1, column=1, columnspan=3, sticky="w", padx=(6, 0), pady=(6, 0))
+        else:
+            self.lbl_other.grid_remove()
+            self.ent_other.grid_remove()
+
+    def _reason(self) -> str:
+        text = self.reason_var.get()
+        return next((k for k, label in WD_REASONS if label == text), "UTILIZATION")
+
+    def _pg(self) -> str:
+        text = self.pg_var.get()
+        return next((pg for pg in EXPIRY_PGS if dict(CHZ_PRODUCT_GROUPS).get(pg, pg) == text), EXPIRY_PGS[0])
+
+    def _set_pg(self, pg: str) -> None:
+        if pg in EXPIRY_PGS:
+            self.pg_var.set(dict(CHZ_PRODUCT_GROUPS).get(pg, pg))
+
+    def _pg_changed(self):
+        """Другая группа — прежняя проверка не годится; номер — по счётчику этой группы."""
+        self.check = None
+        self.tree.delete(*self.tree.get_children())
+        self.lbl_summary.configure(text="Группа сменилась — проверьте коды заново.")
+        self.load_number()
+
+    def load_number(self):
+        """Номер по счётчику выбранной группы (без запросов в ЧЗ)."""
+        n, note = wd_next_number(self._pg())
+        self.number_var.set(str(n) if n is not None else "")
+        self.lbl_number.configure(text=note)
+
+    def save_number(self):
+        """Номер в поле → следующий номер группы (счётчик запоминает «последний» = номер − 1)."""
+        text = self.number_var.get().strip()
+        if not text.isdigit() or int(text) < 1:
+            self.status.configure(text="Впишите в поле «Номер» целое число — номер следующего документа.")
+            return
+        pg, n = self._pg(), int(text)
+        last = wd_counter_last(pg)
+        if last is not None and n <= last and not messagebox.askyesno(
+                APP_TITLE, f"Для «{self.pg_var.get()}» уже использован №{last}. Начать снова с №{n}?\n\n"
+                           "Номера могут повториться.", parent=self.root):
+            return
+        wd_counter_set(pg, n - 1, "задан вручную")
+        self.load_number()
+        self.status.configure(text=f"Запомнено: следующий документ «{self.pg_var.get()}» — №{n}.")
+
+    def _codes(self) -> List[str]:
+        return wd_parse_codes(self.txt.get("1.0", "end"))
+
+    def _codes_modified(self, _event=None):
+        if not self.txt.edit_modified():
+            return
+        self.txt.edit_modified(False)
+        n = len(self._codes())
+        self.lbl_count.configure(text=f"строк: {n}" if n else "")
+
+    def _set_codes(self, codes: Sequence[str]) -> None:
+        self.txt.delete("1.0", "end")
+        self.txt.insert("1.0", "\n".join(codes))
+        self.txt.edit_modified(True)
+        self._codes_modified()
+
+    def clear_codes(self):
+        self._set_codes([])
+        self.criteria = None
+        self.lbl_criteria.configure(text="")
+        self.check = None
+        self.tree.delete(*self.tree.get_children())
+        self.lbl_summary.configure(text="Вставьте коды и нажмите «Проверить коды».")
+
+    def paste_codes(self):
+        try:
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            text = ""
+        codes = wd_parse_codes(text)
+        if not codes:
+            self.status.configure(text="В буфере обмена нет кодов.")
+            return
+        existing = self._codes()
+        self._set_codes(existing + codes)
+        self.status.configure(text=f"Добавлено строк: {len(codes)}")
+
+    def load_file(self):
+        path = filedialog.askopenfilename(parent=self.root, title="Коды на вывод из оборота",
+                                          filetypes=[("Коды", "*.txt *.csv *.xlsx *.xlsm *.zip"), ("Все файлы", "*.*")],
+                                          initialdir=self.last_dir or None)
+        if not path:
+            return
+        self.last_dir = os.path.dirname(path)
+
+        def work(progress):
+            progress(-1.0, f"Читаю {os.path.basename(path)}…")
+            if path.lower().endswith((".xlsx", ".xlsm", ".csv", ".zip")):
+                rows = _iter_table_file(path)
+                out: List[str] = []
+                col = None
+                for row in rows:
+                    if col is None:
+                        cols = _csv_columns(row)
+                        if "cis" in cols:
+                            col = cols["cis"]
+                            continue
+                        if row and row[0] and check_code(str(row[0]), fix_layout=False).key:
+                            col = 0
+                        else:
+                            continue
+                    if col < len(row) and str(row[col]).strip():
+                        out.append(str(row[col]).strip())
+                return out
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
+                return wd_parse_codes(f.read())
+
+        def done(codes):
+            if not codes:
+                self.status.configure(text="В файле не найдено кодов.")
+                return
+            self._set_codes(self._codes() + codes)
+            self.status.configure(text=f"Из файла добавлено строк: {len(codes)}")
+
+        def failed(exc):
+            show_error(APP_TITLE, f"Не удалось прочитать файл:\n{exc}", parent=self.root)
+
+        BackgroundTask(self, work, done, failed, lambda f, t: self.status.configure(text=t))
+
+    def receive(self, codes: Sequence[str], criteria: Optional[WdCriteria] = None, pg: str = "",
+                mixed: str = "") -> None:
+        """Коды со страницы «Сроки годности» (с отбором — он перепроверяется по ЧЗ) и их товарная группа."""
+        self._set_codes(list(codes))
+        self.criteria = criteria
+        if pg and pg != self._pg():
+            self._set_pg(pg)
+            self.load_number()
+        if mixed:
+            self.status.configure(text=f"В переданном списке коды нескольких групп ({mixed}): выбрана «"
+                                       f"{self.pg_var.get()}», коды остальных групп при проверке отсеются.")
+        self.reason_var.set(dict(WD_REASONS)["UTILIZATION"])
+        self._reason_changed()
+        self.lbl_criteria.configure(text=(f"Коды со страницы «Сроки годности», отбор: {criteria.text}. При проверке "
+                                          "каждый код ещё раз сверяется с этим отбором по данным Честного знака."
+                                          if criteria else ""))
+        self.check = None
+        self.tree.delete(*self.tree.get_children())
+        self.lbl_summary.configure(text=f"Получено кодов: {len(codes)}. Нажмите «Проверить коды» или «Проверить и "
+                                        "отправить…».")
+
+    # ── проверка ──
+    def _set_busy(self, busy: bool) -> None:
+        self.busy = busy
+        for b in (self.btn_check, self.btn_send):
+            b.configure(state="disabled" if busy else "normal")
+        self.btn_stop.configure(state="normal" if busy else "disabled")
+        if not busy:
+            self.progress.stop()
+            self.progress.configure(mode="determinate", value=0)
+
+    def _on_progress(self, frac: float, text: str) -> None:
+        if frac < 0:
+            if str(self.progress.cget("mode")) != "indeterminate":
+                self.progress.configure(mode="indeterminate")
+                self.progress.start(12)
+        else:
+            if str(self.progress.cget("mode")) != "determinate":
+                self.progress.stop()
+                self.progress.configure(mode="determinate")
+            self.progress.configure(value=int(frac * 1000))
+        self.status.configure(text=text)
+
+    @staticmethod
+    def _ru_to_iso(text: str) -> str:
+        m = re.fullmatch(r"\s*(\d{1,2})\.(\d{1,2})\.(\d{4})\s*", text or "")
+        if not m:
+            return ""
+        try:
+            return datetime(int(m.group(3)), int(m.group(2)), int(m.group(1))).strftime("%Y-%m-%d")
+        except ValueError:
+            return ""
+
+    def _params(self) -> Tuple[Optional[WdParams], str]:
+        """Поля формы → параметры документа или текст ошибки."""
+        p = WdParams(reason=self._reason(), reason_other=self.other_var.get().strip(),
+                     doc_name=self.doc_name_var.get().strip(), fias=self.fias_var.get().strip(),
+                     kpp=self.kpp_var.get().strip())
+        p.action_date = self._ru_to_iso(self.action_date_var.get())
+        p.doc_date = self._ru_to_iso(self.doc_date_var.get())
+        if not p.action_date:
+            return None, "Дата вывода — в виде дд.мм.гггг."
+        if p.action_date > datetime.now().strftime("%Y-%m-%d"):
+            return None, "Дата вывода не может быть в будущем."
+        if not p.doc_date:
+            return None, "Дата первичного документа — в виде дд.мм.гггг."
+        if not p.doc_name:
+            return None, "Заполните наименование первичного документа (например, «Списание»)."
+        if p.reason == "OTHER" and not p.reason_other:
+            return None, "Для причины «Другое» опишите причину."
+        if not p.fias:
+            return None, "Укажите ФИАС ID склада (место вывода из оборота)."
+        if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", p.fias):
+            return None, "ФИАС ID — вида 928e1cbf-xxxx-xxxx-xxxx-xxxxxxxxxxxx (скопируйте из ЛК: Профиль → МОД)."
+        if p.kpp and not re.fullmatch(r"\d{9}", p.kpp):
+            return None, "КПП — 9 цифр (или оставьте пустым)."
+        number = self.number_var.get().strip()
+        if number:
+            if not number.isdigit() or int(number) < 1:
+                return None, "Номер документа — целое число."
+            p.number = int(number)
+        else:
+            p.number = 0
+        return p, ""
+
+    def run_check(self, send_after: bool = False):
+        if self.busy:
+            return
+        codes = self._codes()
+        if not codes:
+            self.status.configure(text="Вставьте коды.")
+            return
+        if send_after:
+            p, err = self._params()
+            if p is None:
+                self.status.configure(text=err)
+                show_error(APP_TITLE, err, parent=self.root)
+                return
+        self.stop_flag.clear()
+        criteria = self.criteria
+        pg = self._pg()
+
+        def work(progress):
+            check = withdrawal_check(self.app.chz.client, codes, criteria, progress, self.stop_flag, pg=pg)
+            check.number, check.number_note = wd_next_number(pg)
+            return check
+
+        def done(check: WdCheck):
+            self._set_busy(False)
+            if check.pg != self._pg():       # пока проверяли, группу сменили — результат уже не про неё
+                self.status.configure(text="Группа сменилась во время проверки — проверьте коды заново.")
+                return
+            self.check = check
+            self._show_check(check)
+            if not self.number_var.get().strip() and check.number is not None:
+                self.number_var.set(str(check.number))
+            self.lbl_number.configure(text=check.number_note)
+            if check.stopped:
+                self.status.configure(text="Проверка остановлена.")
+                return
+            if send_after:
+                if not check.to_send:
+                    self.status.configure(text="Отправлять нечего: ни один код не прошёл проверку.")
+                    return
+                self.confirm_and_send()
+
+        def failed(exc):
+            self._set_busy(False)
+            self.status.configure(text=f"Проверка не выполнена: {_short(str(exc), 300)}")
+            show_error(APP_TITLE, str(exc), parent=self.root)
+
+        self._set_busy(True)
+        if not self.app.chz.run(self, work, done, failed, self._on_progress):
+            self._set_busy(False)
+
+    def _check_summary(self, check: WdCheck) -> str:
+        send = check.to_send
+        units = sum(max(0, i.units) for i in send)
+        kinds = Counter(i.kind_ru for i in send)
+        bad = Counter((i.verdict.split(" — ")[0].split(" (")[0] if not i.covered_by else "уже внутри другого кода")
+                      for i in check.items if not i.ok)
+        statuses = Counter(CHZ_STATUS_RU.get(i.status, i.status) or "нет в ЧЗ" for i in check.items)
+        lines = [f"Кодов в списке: {len(check.items) + len(check.not_codes) + check.duplicates}"
+                 + (f" (повторы убраны: {check.duplicates})" if check.duplicates else "")
+                 + (f", не похожи на код: {len(check.not_codes)}" if check.not_codes else "") + ".",
+                 f"Пойдут в документ: {len(send)} — " + ", ".join(f"{k}: {v}" for k, v in kinds.most_common())
+                 + f"; выбудет штук: {units}." if send else "Пойдут в документ: 0.",
+                 "Статусы в ЧЗ: " + ", ".join(f"{k} — {v}" for k, v in statuses.most_common()) + "."]
+        if bad:
+            lines.append("Не пойдут: " + "; ".join(f"{k} — {v}" for k, v in bad.most_common()) + ".")
+        groups = check.by_pg()
+        if groups:
+            lines.append("Документов: " + "; ".join(
+                f"«{dict(CHZ_PRODUCT_GROUPS).get(pg, pg)}» — {len(items)} кодов" for pg, items in groups.items()) + ".")
+        return "\n".join(lines)
+
+    def _show_check(self, check: WdCheck) -> None:
+        tree = self.tree
+        tree.delete(*tree.get_children())
+        order = sorted(range(len(check.items)), key=lambda i: (check.items[i].ok, i))   # проблемные — сверху
+        for n, i in enumerate(order):
+            it = check.items[i]
+            tag = "ok" if it.ok else ("covered" if it.covered_by else "bad")
+            tree.insert("", "end", iid=str(i), tags=(tag,),
+                        values=(it.verdict, it.cis or it.source, it.kind_ru, it.units if it.units >= 0 else "",
+                                CHZ_STATUS_RU.get(it.status, it.status) or "—",
+                                CHZ_STATUS_EX_RU.get(it.status_ex, it.status_ex) or "—",
+                                dict(CHZ_PRODUCT_GROUPS).get(it.pg, it.pg) or "—", _ru_date(it.expiration) or "—",
+                                it.product))
+        for raw in check.not_codes:
+            tree.insert("", 0, tags=("bad",), values=("не похоже на код маркировки", raw, "", "", "", "", "", "", ""))
+        self.lbl_summary.configure(text=self._check_summary(check))
+        self.nb.select(0)
+
+    # ── сверка и отправка ──
+    def confirm_and_send(self):
+        check = self.check
+        p, err = self._params()
+        if check is None or p is None:
+            self.status.configure(text=err or "Сначала проверьте коды.")
+            return
+        if not p.number:
+            self.status.configure(text="Номер документа не задан: впишите номер, с которого начать, и нажмите "
+                                       "«Запомнить».")
+            return
+        expected, _note = wd_next_number(check.pg or self._pg())
+        groups = check.by_pg()
+        win = tk.Toplevel(self.root)
+        win.title("Вывод из оборота — сверка перед отправкой")
+        win.transient(self.root)
+        win.grab_set()
+        frm = ttk.Frame(win, padding=14)
+        frm.pack(fill="both", expand=True)
+        if check.pg and check.pg != self._pg():
+            self.status.configure(text="Группа сменилась после проверки — проверьте коды заново.")
+            win.destroy()
+            return
+        reason = dict(WD_REASONS).get(p.reason, p.reason) + (f" ({p.reason_other})" if p.reason == "OTHER" else "")
+        docs = "; ".join(f"«{dict(CHZ_PRODUCT_GROUPS).get(pg, pg)}» — №{p.number + i}, кодов {len(items)}, "
+                         f"штук {sum(max(0, it.units) for it in items)}"
+                         for i, (pg, items) in enumerate(groups.items()))
+        head = (f"Причина: {reason}. Дата вывода: {_ru_date(p.action_date)}.\n"
+                f"Первичный документ: Прочее «{p.doc_name}» от {_ru_date(p.doc_date)}; номер(а): "
+                f"{', '.join(str(p.number + i) for i in range(len(groups)))}.\n"
+                f"Место вывода: ФИАС {p.fias}" + (f", КПП {p.kpp}" if p.kpp else "") + ".\n"
+                f"Документы: {docs}.")
+        ttk.Label(frm, text=head, justify="left", font=self.app.bold).pack(fill="x")
+        ttk.Label(frm, text=self._check_summary(check), justify="left").pack(fill="x", pady=(8, 0))
+        if check.criteria is not None:
+            ttk.Label(frm, text=f"Отбор со «Сроков годности» перепроверен по ЧЗ: {check.criteria.text}.",
+                      justify="left").pack(fill="x", pady=(4, 0))
+        if expected is not None and expected != p.number:
+            ttk.Label(frm, text=f"Внимание: по счётчику следующий №{expected}, в поле — №{p.number}.",
+                      justify="left", style="Bad.TLabel").pack(fill="x", pady=(4, 0))
+        elif check.number_note:
+            ttk.Label(frm, text=f"Номер по счётчику программы: {check.number_note}.", justify="left").pack(
+                fill="x", pady=(4, 0))
+        cols = [("ok", "Пойдёт", 60, "w"), ("verdict", "Итог проверки", 320, "w"), ("code", "Код", 300, "w"),
+                ("kind", "Вид", 80, "w"), ("units", "Штук", 60, "e"), ("status", "Статус", 110, "w"),
+                ("statex", "Доп. статус", 130, "w"), ("exp", "Годен до", 90, "w")]
+        tf, tree = _make_tree(frm, self.app, cols, stretch_key="code")
+        tf.pack(fill="both", expand=True, pady=(8, 0))
+        THEME.tags(tree, bad="row_bad", covered="row_neutral", ok="")
+        for it in sorted(check.items, key=lambda x: x.ok)[:20000]:
+            tag = "ok" if it.ok else ("covered" if it.covered_by else "bad")
+            tree.insert("", "end", tags=(tag,),
+                        values=("да" if it.ok else "нет", it.verdict, it.cis or it.source, it.kind_ru,
+                                it.units if it.units >= 0 else "", CHZ_STATUS_RU.get(it.status, it.status) or "—",
+                                CHZ_STATUS_EX_RU.get(it.status_ex, it.status_ex) or "—",
+                                _ru_date(it.expiration) or "—"))
+        agree = tk.BooleanVar(value=False)
+        n_send = len(check.to_send)
+        units = sum(max(0, i.units) for i in check.to_send)
+        ttk.Checkbutton(frm, variable=agree,
+                        text=f"Сверку посмотрел: вывести из оборота {n_send} кодов ({units} шт.) по причине "
+                             f"«{reason}». Это необратимо без аннулирования в ЛК.",
+                        command=lambda: btn.configure(state="normal" if agree.get() else "disabled")).pack(
+            anchor="w", pady=(8, 0))
+        bf = ttk.Frame(frm)
+        bf.pack(fill="x", pady=(8, 0))
+        btn = ttk.Button(bf, text="Подписать и отправить", style="Accent.TButton", state="disabled",
+                         command=lambda: (win.destroy(), self.send(p)))
+        btn.pack(side="left")
+        ttk.Button(bf, text="Не отправлять", command=win.destroy).pack(side="left", padx=6)
+        ttk.Button(bf, text="Сверку — в Excel…", command=self.save_check).pack(side="left")
+        win.update_idletasks()
+        w, h = min(1200, self.root.winfo_width() - 40), min(760, self.root.winfo_height() - 40)
+        win.geometry(f"{max(800, w)}x{max(520, h)}+{self.root.winfo_rootx() + 20}+{self.root.winfo_rooty() + 20}")
+        win.focus_set()
+
+    def send(self, p: WdParams):
+        check = self.check
+        if check is None or self.busy:
+            return
+        self.stop_flag.clear()
+        lines: List[str] = []
+
+        def work(progress):
+            return withdrawal_send(self.app.chz.client, check, p, log=lines.append, progress=progress,
+                                   stop=self.stop_flag)
+
+        def done(sent: List[WdSent]):
+            self._set_busy(False)
+            self.refresh_journal()
+            self.nb.select(1)
+            parts, ok_all = [], True
+            for s in sent:
+                name = dict(CHZ_PRODUCT_GROUPS).get(s.pg, s.pg)
+                if s.error and not s.doc_id:
+                    parts.append(f"«{name}» №{s.number}: НЕ ОТПРАВЛЕН — {s.error}")
+                    ok_all = False
+                elif s.error:
+                    parts.append(f"«{name}» №{s.number}: отправлен ({s.doc_id}), статус не получен — {s.error}")
+                    ok_all = False
+                elif s.result is not None:
+                    parts.append(f"«{name}» №{s.number}: {s.result.status_ru} ({s.doc_id})"
+                                 + (": " + "; ".join(s.result.errors[:5]) if s.result.errors else ""))
+                    ok_all = ok_all and s.result.ok
+            sent_n = [s for s in sent if s.doc_id]
+            if sent_n:
+                self.load_number()
+            text = "\n".join(parts) or "Ничего не отправлено."
+            self.status.configure(text=_short(text.replace("\n", " | "), 400))
+            if ok_all and sent_n:
+                self.check = None
+                self._set_codes([])
+                self.criteria = None
+                self.lbl_criteria.configure(text="")
+            _text_dialog(self.app, "Вывод из оборота", text)
+
+        def failed(exc):
+            self._set_busy(False)
+            self.refresh_journal()
+            self.status.configure(text=f"Не отправлено: {_short(str(exc), 300)}")
+            show_error(APP_TITLE, str(exc), parent=self.root)
+
+        self._set_busy(True)
+        if not self.app.chz.run(self, work, done, failed, self._on_progress):
+            self._set_busy(False)
+
+    def save_check(self):
+        if self.check is None:
+            self.status.configure(text="Сначала проверьте коды.")
+            return
+        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".xlsx",
+                                            filetypes=[("Excel", "*.xlsx")],
+                                            initialfile=f"сверка_вывода_{datetime.now():%Y-%m-%d_%H%M}.xlsx",
+                                            initialdir=self.last_dir or None)
+        if not path:
+            return
+        self.last_dir = os.path.dirname(path)
+        check = self.check
+        BackgroundTask(self, lambda progress: write_withdrawal_check_xlsx(path, check),
+                       lambda _r: self.status.configure(text=f"Сохранено → {path}"),
+                       lambda exc: show_error(APP_TITLE, f"Не удалось сохранить:\n{exc}", parent=self.root))
+
+    # ── журнал ──
+    def refresh_journal(self):
+        rows = wd_journal()
+        self._journal_rows = rows
+        tree = self.jtree
+        tree.delete(*tree.get_children())
+        for i, r in enumerate(rows):
+            status = str(r.get("status") or "")
+            tag = "ok" if status in CHZ_DOC_GOOD else ("bad" if status in CHZ_DOC_FINAL else "wait")
+            text = CHZ_DOC_STATUS_RU.get(status, "отправлен, статус ещё не получен" if status == "SENT" else status)
+            tree.insert("", "end", iid=str(i), tags=(tag,),
+                        values=(r.get("number", ""), str(r.get("sent_at", ""))[:16].replace("-", "."),
+                                dict(CHZ_PRODUCT_GROUPS).get(r.get("pg", ""), r.get("pg", "")), r.get("codes", ""),
+                                r.get("units", ""), dict(WD_REASONS).get(r.get("reason", ""), r.get("reason", "")),
+                                text, r.get("doc_id", "")))
+
+    def update_statuses(self):
+        rows = [r for r in self._journal_rows if r.get("doc_id") and r.get("status") not in CHZ_DOC_FINAL]
+        if not rows:
+            self.status.configure(text="Все документы уже обработаны.")
+            return
+
+        def work(progress):
+            for n, r in enumerate(rows):
+                progress(n / len(rows), f"Статус документа №{r.get('number')}…")
+                info = self.app.chz.client.document_info(r["doc_id"], r.get("pg", ""))
+                if info is not None:
+                    res = DocResult.from_info(r["doc_id"], r.get("pg", ""), info)
+                    _wd_journal_add({"doc_id": r["doc_id"], "status": res.status, "errors": res.errors[:20]})
+            return len(rows)
+
+        def done(n):
+            self.refresh_journal()
+            self.status.configure(text=f"Статусы обновлены: {n}")
+
+        def failed(exc):
+            self.status.configure(text=f"Статусы не обновлены: {_short(str(exc), 300)}")
+
+        self.app.chz.run(self, work, done, failed, self._on_progress)
+
+    def journal_details(self):
+        sel = self.jtree.selection()
+        if not sel or not sel[0].isdigit() or int(sel[0]) >= len(self._journal_rows):
+            self.status.configure(text="Выделите документ в журнале.")
+            return
+        r = self._journal_rows[int(sel[0])]
+        lines = [f"Документ ЧЗ: {r.get('doc_id', '')}", f"Номер первичного документа: {r.get('number', '')}",
+                 f"Группа: {dict(CHZ_PRODUCT_GROUPS).get(r.get('pg', ''), r.get('pg', ''))}",
+                 f"Кодов: {r.get('codes', '')}, штук: {r.get('units', '')}",
+                 f"Причина: {dict(WD_REASONS).get(r.get('reason', ''), r.get('reason', ''))}",
+                 f"Отправлен: {r.get('sent_at', '')}",
+                 f"Статус: {CHZ_DOC_STATUS_RU.get(r.get('status', ''), r.get('status', ''))}"]
+        if r.get("errors"):
+            lines += ["", "Ошибки:"] + [f"• {e}" for e in r["errors"]]
+        _text_dialog(self.app, "Вывод из оборота", "\n".join(lines))
+
+    # ── настройки ──
+    def collect_settings(self) -> Dict[str, Any]:
+        return {"reason": self._reason(), "pg": self._pg(), "fias": self.fias_var.get().strip(),
+                "kpp": self.kpp_var.get().strip(),
+                "doc_name": self.doc_name_var.get().strip(), "last_dir": self.last_dir}
+
+    def apply_settings(self, s: Dict[str, Any]) -> None:
+        label = dict(WD_REASONS).get(str(s.get("reason") or ""))
+        if label:
+            self.reason_var.set(label)
+        self._set_pg(str(s.get("pg") or ""))
+        self.load_number()
+        for key, var in (("fias", self.fias_var), ("kpp", self.kpp_var), ("doc_name", self.doc_name_var)):
+            if str(s.get(key) or "").strip():
+                var.set(str(s[key]))
+        self.last_dir = str(s.get("last_dir") or "")
+        self._reason_changed()
+
 
 
 # =========================
@@ -24649,11 +25939,13 @@ PAGES = [
      "Документы в Честном знаке без приёмки (вашей или клиента), с ошибками и застрявшие в обработке"),
     ("expiry", "expiry_tab", "Сроки годности", "calendar",
      "Все коды организации в обороте: срок меньше 3 месяцев — красным, меньше 6 — жёлтым"),
+    ("withdraw", "withdraw_tab", "Вывод из оборота", "outbox",
+     "Документ «Вывод из оборота»: причина, номер по порядку, проверка кодов, подпись и отправка в ЧЗ"),
     ("bot", "bot_tab", "Telegram-бот", "send",
      "Код или фото в Telegram — бот на этом компьютере отвечает статусом из Честного знака"),
 ]
 NAV_GROUPS = [("Работа с кодами", ["scanner", "scan", "check", "reconcile", "journal"]),
-              ("Честный знак", ["gis", "errors", "upd", "accept", "pending", "expiry", "lk"]),
+              ("Честный знак", ["gis", "errors", "upd", "accept", "pending", "expiry", "withdraw", "lk"]),
               ("Печать и упаковка", ["print", "qr", "xml"]),
               ("Автоматически", ["watch", "bot"])]
 NAV_ORDER = [key for _, keys in NAV_GROUPS for key in keys]
@@ -24993,6 +26285,7 @@ class MainApp:
         self.pending_tab = PendingDocsTab(self.notebook, self)
         self.bot_tab = BotTab(self.notebook, self)
         self.expiry_tab = ExpiryTab(self.notebook, self)
+        self.withdraw_tab = WithdrawTab(self.notebook, self)
         self.notebook.add(self.scanner_tab, text="Сканер")
         self.notebook.add(self.gis_tab, text="Статусы ЧЗ")
         self.notebook.add(self.error_tab, text="Разбор ошибки")
@@ -25010,6 +26303,7 @@ class MainApp:
         self.notebook.add(self.pending_tab, text="Зависшие документы")
         self.notebook.add(self.bot_tab, text="Telegram-бот")
         self.notebook.add(self.expiry_tab, text="Сроки годности")      # тоже в конце — номера прежних не меняются
+        self.notebook.add(self.withdraw_tab, text="Вывод из оборота")
         self.sidebar = Sidebar(shell, self)
         self.sidebar.pack(side="left", fill="y")
         self.side_border = tk.Frame(shell, width=1, bg=THEME.color("side_border"))
@@ -25178,7 +26472,7 @@ class MainApp:
                 "reconcile": self.reconcile_tab, "print": self.print_tab, "lk": self.lk_tab,
                 "journal": self.journal_tab, "watch": self.watch_tab, "qr": self.qr_tab, "xml": self.xml_tab,
                 "accept": self.accept_tab, "scan": self.scan_tab, "pending": self.pending_tab, "bot": self.bot_tab,
-                "expiry": self.expiry_tab, "chz": self.chz}
+                "expiry": self.expiry_tab, "withdraw": self.withdraw_tab, "chz": self.chz}
 
     def current_tab(self):
         try:
@@ -25317,7 +26611,7 @@ class MainApp:
     def on_close(self):
         try:
             for tab in (self.scanner_tab, self.gis_tab, self.upd_tab, self.print_tab, self.watch_tab, self.accept_tab,
-                        self.scan_tab, self.pending_tab, self.expiry_tab):
+                        self.scan_tab, self.pending_tab, self.expiry_tab, self.withdraw_tab):
                 tab.stop_flag.set()
             self.bot_tab.shutdown()
             data = dict(self.settings)
@@ -26056,10 +27350,71 @@ def run_selftest(args: List[str]) -> int:
         return ("выгрузка, постраничный путь и файл из ЛК: чужие и в отгрузке отсеяны, выведенные из оборота "
                 "отдельным пунктом, дата по Москве, штук в упаковке по составу, отбор по сроку")
 
+    def withdraw_check():
+        """Вывод из оборота: проверка кодов (чужой, выбывший, в отгрузке, вложенный в короб из списка), штуки
+        в коробе, номер по порядку из ЧЗ, документ LK_RECEIPT по группам — без отправки в настоящий ЧЗ."""
+        ours = "7700000002"
+        gtu = "0465050500012" + gs1_check_digit("0465050500012")
+        gtg = "0465050500013" + gs1_check_digit("0465050500013")
+        records: Dict[str, Dict[str, Any]] = {}
+
+        def rec(cis, kind, child=(), owner=ours, status="INTRODUCED", statex="", pg="beer"):
+            records[cis] = {"cisInfo": {"cis": cis, "status": status, "ownerInn": owner, "generalPackageType": kind,
+                                        "productGroup": pg, "child": list(child), "statusEx": statex,
+                                        "expirationDate": "2026-06-30T00:00:00Z", "gtin": gtu}}
+        units = [f"01{gtu}21u{i:04d}" for i in range(6)]
+        group, box = f"01{gtg}21GRP001", "00146231086900547916"
+        for u in units:
+            rec(u, "UNIT")
+        rec(group, "GROUP", units)
+        rec(box, "BOX", [group])
+        rec(f"01{gtu}21foreig", "UNIT", owner="7700000003")
+        rec(f"01{gtu}21retird", "UNIT", status="RETIRED")
+        rec(f"01{gtu}21shipng", "UNIT", statex="MOVING_BY_UD")
+        rec(f"01{gtu}21water1", "UNIT", pg="water")
+
+        class FakeChz:
+            token, thumb, inn = "selftest", "", ours
+
+            def cises_info(self, codes, progress=None, stop=None):
+                return {c: records[c] for c in codes if c in records}
+
+        check = withdrawal_check(FakeChz(), [box, group, units[0], f"01{gtu}21foreig", f"01{gtu}21retird",
+                                             f"01{gtu}21shipng", f"01{gtu}21water1", units[0]], pg="beer")
+        sendable = sorted(i.source for i in check.to_send)
+        water = next(i for i in check.items if i.source == f"01{gtu}21water1")
+        if sendable != [box] or check.duplicates != 1 or "выбрана" not in water.verdict:
+            raise RuntimeError(f"проверка кодов на вывод неверна: {[(i.source, i.verdict) for i in check.items]}")
+        if next(i for i in check.items if i.source == box).units != 6:
+            raise RuntimeError("штуки в коробе посчитаны неверно")
+        saved = WD_JOURNAL_FILE, WD_COUNTER_FILE
+        globals()["WD_JOURNAL_FILE"] = Path(tmp) / "withdrawals.jsonl"
+        globals()["WD_COUNTER_FILE"] = Path(tmp) / "withdraw_numbers.json"
+        try:
+            empty, _note = wd_next_number("beer")
+            wd_counter_set("beer", 4, "проверка")
+            number, _note = wd_next_number("beer")
+            other, _note = wd_next_number("water")
+        finally:
+            globals()["WD_JOURNAL_FILE"], globals()["WD_COUNTER_FILE"] = saved
+        if (empty, number, other) != (None, 5, None):
+            raise RuntimeError(f"счётчик номеров неверен: {empty}, {number}, {other}")
+        p = WdParams(action_date="2026-12-02", doc_date="2026-12-02", number=number,
+                     fias="928e1cbf-0000-4000-8000-000000000001")
+        created = []
+        for i, (pg, items) in enumerate(check.by_pg().items()):
+            created.append(json.loads(wd_document_json(ours, p, str(number + i), [it.cis for it in items])))
+        if [(d["document_number"], len(d["products"]), d["action"], d["document_type"]) for d in created] != \
+                [("5", 1, "UTILIZATION", "OTHER")]:
+            raise RuntimeError(f"документ вывода собран неверно: {created}")
+        return ("отсеяны чужой, выбывший, в отгрузке, другая группа, вложенный и повтор; короб — 6 шт.; "
+                "номер — свой счётчик группы")
+
     step("приёмка УПД: строка из 1С и подпись покупателя", acceptance_1c)
     step("УПД: цена, НДС, итоги", upd_arith)
     step("зависшие документы и ответ Telegram-бота", pending_and_bot)
     step("сроки годности: коды на балансе (имитация ЧЗ)", expiry_check)
+    step("вывод из оборота: проверка, нумерация, документ (имитация ЧЗ)", withdraw_check)
     step("сканер: снимок с телефона (глубокий поиск)", photo_scan)
     step("битый DataMatrix по фото: восстановление", dm_repair_check)
     step("оформление: светлая и тёмная темы", theme_check, required=False)
