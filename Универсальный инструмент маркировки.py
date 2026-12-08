@@ -553,11 +553,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.6"
+APP_VERSION = "4.9.7"
 WHATS_NEW = (
-    "«Вывод из оборота»: в окне сверки сверху — сколько позиций, упаковок и штук уйдёт в списание. "
-    "Этот список сохраняется в PDF и в Excel.",
-    "Код, у которого до конца срока годности больше 3 месяцев, в документ не попадает.",
+    "Файл выгрузки Честного знака со строкой Filter(...) в начале читается: коды после неё больше не теряются.",
+    "«Вывод из оборота»: сверка сверху показывает позиции, упаковки и штуки; список сохраняется в PDF и Excel.",
 )
 
 if IS_FROZEN:
@@ -2911,6 +2910,11 @@ def _csv_semicolon_is_serial_tail(prev: str, nxt: str) -> bool:
     if not all(ch in GS1_ALLOWED for ch in nxt):
         return False
     if re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", nxt):
+        return False
+    # 14 цифр — это GTIN соседнего столбца, 10–12 — ИНН, а не хвост серийного номера
+    if nxt.isdigit() and len(nxt) >= 8:
+        return False
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}.*", nxt):
         return False
     return True
 
@@ -23130,10 +23134,22 @@ def _iter_table_file(path: str):
     yield from _iter_csv_file(path)
 
 
+_CHZ_FILTER_LINE = re.compile(r"^\s*Filter\s*\(", re.I)
+
+
+def _csv_table_delimiter(lines: Sequence[str]) -> str:
+    """Разделитель таблицы выгрузки. Первая строка Честного знака — Filter(...): в ней запятые перечисления,
+    а коды ниже часто разделены «;». Разделитель берём по строкам таблицы, не по строке фильтра."""
+    body = [ln for ln in lines if ln.strip() and not _CHZ_FILTER_LINE.match(ln)]
+    sample = "\n".join(body[:12]) or "\n".join(lines[:5])
+    return max(";,\t|", key=sample.count) if sample else ";"
+
+
 def _iter_csv_file(path: str):
     """Строки CSV выгрузки (архив ZIP или сам CSV) — по одной, без загрузки файла в память. Первая — заголовок."""
     import csv
     import io
+    import itertools
     import zipfile
     if zipfile.is_zipfile(path):
         zf = zipfile.ZipFile(path)
@@ -23148,13 +23164,19 @@ def _iter_csv_file(path: str):
     for owner, raw in streams:
         try:
             text = io.TextIOWrapper(raw, encoding="utf-8-sig", errors="replace", newline="")
-            first = text.readline()
-            delim = max(";,\t|", key=first.count) if first else ";"
-            first_row = next(csv.reader([first], delimiter=delim)) if first.strip() else []
-            yield _glue_csv_semicolon_row(first_row) if delim == ";" else first_row
-            for row in csv.reader(text, delimiter=delim):
-                if row:
-                    yield _glue_csv_semicolon_row(row) if delim == ";" else row
+            peek = []
+            for _ in range(30):
+                line = text.readline()
+                if not line:
+                    break
+                peek.append(line)
+            delim = _csv_table_delimiter(peek)
+            for row in csv.reader(itertools.chain(peek, text), delimiter=delim):
+                if not row or not any(str(c).strip() for c in row):
+                    continue
+                if delim == ";":
+                    row = _glue_csv_semicolon_row(row)
+                yield row
         finally:
             raw.close()
             if owner is not None:
@@ -23448,8 +23470,14 @@ def _stage_rows(rows, pg: str, inn: str, con, counts: Counter, say: Callable[[fl
             break
     log_event("expiry_file_header", {"label": label, "header": header[:40], "found": sorted(cols)})
     if "cis" not in cols:
+        preview = ", ".join(first[:12]) or "пусто"
+        if any(_CHZ_FILTER_LINE.match(part) for part in first[:3]) or preview.startswith("Filter("):
+            raise ChzError("Это выгрузка Честного знака: в начале строка фильтра, а столбца с кодом дальше нет. "
+                           "Файл без кодов — выгрузка ещё не готова или скачалась не целиком. В личном кабинете "
+                           "дождитесь статуса «Готово» и скачайте файл снова.\n\n"
+                           f"Начало файла: {_short(preview, 300)}")
         raise ChzError("В файле не найден столбец с кодом маркировки (ищу «КИ», «Код идентификации», «Код "
-                       f"маркировки», «cis»…). Первая строка файла: {', '.join(first[:20]) or 'пусто'}")
+                       f"маркировки», «cis»…). Первая строка файла: {_short(preview, 300)}")
     need = 0 if all(k in cols for k in ("expiration", "package", "parent")) else 1
     if need:
         missing = [k for k in ("expiration", "package", "parent") if k not in cols]
