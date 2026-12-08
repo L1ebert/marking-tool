@@ -16,7 +16,8 @@
                       через КриптоПро, статус, владелец, товар, срок годности, вложение
                       в упаковку; что мешает продаже или отгрузке; коды товаров, SSCC и КИТУ
                       коробок, в том числе GS1-128 вида (01)…(11)…(21)… (проверяются целиком);
-                      у паллеты и короба — их содержимое (до 3 уровней вложенности) со статусами;
+                      у паллеты и короба — содержимое по выбранной глубине (только прямые вложения,
+                      два уровня или до товара);
   • УПД             — разбор УПД из 1С (XML формата ФНС 5.01 / 5.03, архив ЭДО): коды
                       по строкам, количество, повторы, GTIN; проверка кодов в Честном знаке
                       (в обороте ли, принадлежат ли продавцу или покупателю);
@@ -550,10 +551,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.0"
+APP_VERSION = "4.9.1"
 WHATS_NEW = (
-    "Новая страница «Вывод из оборота»: документ LK_RECEIPT — проверка кодов, сверка, подпись и отправка в ЧЗ.",
-    "Со «Сроков годности» можно передать выделенные коды или весь отбор на вывод.",
+    "«Статусы ЧЗ»: содержимое упаковок выбирается по глубине — только прямые вложения, два уровня или до товара.",
+    "У паллеты можно увидеть короба и не заходить внутрь коробов.",
 )
 
 if IS_FROZEN:
@@ -16188,6 +16189,12 @@ class GisTab(ttk.Frame):
                ("Не введены в оборот", "notintro"), ("Выбыли / списаны", "retired"),
                ("Ожидают приёмки", "wait"), ("Владелец — другая организация", "owner")]
     VERDICT_RU = {"ok": "OK", "warn": "Внимание", "error": "Ошибка"}
+    CONTENTS_DEPTH = [
+        (0, "не показывать"),
+        (1, "только прямые вложения"),
+        (2, "два уровня"),
+        (3, "все уровни, до товара"),
+    ]
 
     def __init__(self, master, app):
         super().__init__(master)
@@ -16206,7 +16213,7 @@ class GisTab(ttk.Frame):
         self._base_level: Dict[str, str] = {}
         self._rows: Dict[str, Tuple[ListEntry, CodeCheck, Optional[ChzInfo], str, str]] = {}   # строка таблицы
         self._order: List[str] = []                                                            # порядок строк
-        self.contents_var = tk.BooleanVar(value=True)
+        self.contents_var = tk.StringVar(value=self.CONTENTS_DEPTH[1][1])
         self._build()
 
     def _build(self):
@@ -16256,8 +16263,12 @@ class GisTab(ttk.Frame):
         self.cmb.current(0)
         self.cmb.pack(side="left", padx=6)
         self.cmb.bind("<<ComboboxSelected>>", lambda e: self.apply_filter())
-        ttk.Checkbutton(bar, text="содержимое паллет и коробов", variable=self.contents_var).pack(
-            side="right", padx=(12, 0))
+        depth_cmb = ttk.Combobox(bar, textvariable=self.contents_var, state="readonly", width=26,
+                                 values=[label for _n, label in self.CONTENTS_DEPTH])
+        depth_cmb.pack(side="right")
+        ttk.Label(bar, text="Содержимое:").pack(side="right", padx=(12, 6))
+        Tooltip(depth_cmb, lambda: "Прямые вложения — у паллеты видны короба, внутрь коробов программа не заходит. "
+                                   "«Два уровня» — короба и то, что в них сразу. «Все уровни» — до товара, как раньше.")
         self.lbl_summary = ttk.Label(bar, text="", font=self.app.bold, justify="left")
         self.lbl_summary.pack(side="left", padx=8, fill="x", expand=True)
         autowrap(self.lbl_summary)
@@ -16303,6 +16314,10 @@ class GisTab(ttk.Frame):
     def _fmt(self) -> str:
         label = self.fmt_var.get()
         return next((k for k, v in CODE_FORMATS.items() if v == label), "ki")
+
+    def _contents_depth(self) -> int:
+        text = self.contents_var.get()
+        return next((n for n, label in self.CONTENTS_DEPTH if label == text), 1)
 
     def set_entries(self, entries: List[ListEntry], label: str = "") -> None:
         self.txt.delete("1.0", "end")
@@ -16412,7 +16427,8 @@ class GisTab(ttk.Frame):
             return
         self.stop_flag.clear()
         t0 = time.time()
-        want_contents = bool(self.contents_var.get())
+        depth = self._contents_depth()
+        want_contents = depth > 0
 
         def work(progress):
             client = self.app.chz.client
@@ -16421,7 +16437,7 @@ class GisTab(ttk.Frame):
             if want_contents and not self.stop_flag.is_set():
                 roots = [i for i in infos.values() if i.found and i.child_codes]
                 if roots:
-                    contents = chz_package_contents(client, roots, progress, self.stop_flag)
+                    contents = chz_package_contents(client, roots, progress, self.stop_flag, depth=depth)
             return infos, contents
 
         def done(result):
@@ -16448,7 +16464,9 @@ class GisTab(ttk.Frame):
             stopped = " (остановлено)" if self.stop_flag.is_set() else ""
             extra = ""
             if self.contents:
-                extra = " Содержимое паллет и коробов — под ними (стрелка слева от строки)."
+                extra = {1: " Показаны прямые вложения (у паллеты — короба, внутрь коробов не заходили).",
+                         2: " Показаны два уровня вложений.",
+                         }.get(depth, " Содержимое паллет и коробов — под ними (стрелка слева от строки).")
                 if contents is not None and contents.truncated:
                     extra += f" Показаны первые {CHZ_CONTENT_LIMIT} вложений."
             self.status.configure(text=f"Проверено в Честном знаке за {time.time() - t0:.1f} с{stopped}. "
@@ -16544,6 +16562,8 @@ class GisTab(ttk.Frame):
                 level = "warn"
         elif info.children and not info.child_codes and getattr(self, "_contents_wanted", False):
             text += f"; вложено {info.children}, состав Честный знак не показал"
+        elif getattr(self, "_contents_wanted", False) and (info.child_codes or info.children):
+            text += "; внутри не запрашивали (увеличьте глубину содержимого)"
         return (e, c, info, level, text)
 
     def _descendants(self, pkg: str) -> List[Tuple[ListEntry, CodeCheck, Optional[ChzInfo], str, str]]:
@@ -16569,7 +16589,8 @@ class GisTab(ttk.Frame):
                     continue                                   # короб / упаковка — не товар
                 values.append(c.value(fmt) or e.raw)
         if not values:
-            self.status.configure(text="Выделите паллету или короб с содержимым.")
+            self.status.configure(text="Выделите паллету или короб с товарами внутри. "
+                                       "Если видны только короба — выберите «все уровни, до товара» и проверьте снова.")
             return
         self._clipboard(list(dict.fromkeys(values)))
 
@@ -16792,14 +16813,18 @@ class GisTab(ttk.Frame):
                                    + f" → {path}")
 
     def collect_settings(self) -> Dict[str, Any]:
-        return {"format": self._fmt(), "last_dir": self.last_dir, "contents": bool(self.contents_var.get())}
+        depth = self._contents_depth()
+        return {"format": self._fmt(), "last_dir": self.last_dir, "contents_depth": depth, "contents": depth > 0}
 
     def apply_settings(self, s: Dict[str, Any]) -> None:
         if s.get("format") in CODE_FORMATS:
             self.fmt_var.set(CODE_FORMATS[s["format"]])
         self.last_dir = str(s.get("last_dir") or "")
-        if isinstance(s.get("contents"), bool):
-            self.contents_var.set(s["contents"])
+        if isinstance(s.get("contents_depth"), (int, float)):
+            n = max(0, min(3, int(s["contents_depth"])))
+            self.contents_var.set(dict(self.CONTENTS_DEPTH).get(n, self.CONTENTS_DEPTH[1][1]))
+        elif isinstance(s.get("contents"), bool):
+            self.contents_var.set(self.CONTENTS_DEPTH[3 if s["contents"] else 0][1])
 
 
 # =========================
