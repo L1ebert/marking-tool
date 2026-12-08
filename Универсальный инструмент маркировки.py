@@ -551,9 +551,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.2"
+APP_VERSION = "4.9.3"
 WHATS_NEW = (
-    "Код с «;» в серийном номере больше не режется на части (например 0104…WUUY;U — это один КИ).",
+    "«Вывод из оборота»: одна строка — один код. «;», «,» и кавычки в серийном номере не режут КИ "
+    "(например 0104…WUUY;U). TXT/CSV без заголовка «cis» читаются построчно.",
     "«Статусы ЧЗ»: содержимое упаковок выбирается по глубине — только прямые вложения, два уровня или до товара.",
 )
 
@@ -24772,13 +24773,14 @@ def _record_pg(record: Optional[Dict[str, Any]]) -> str:
 
 
 def wd_parse_codes(text: str) -> List[str]:
-    """Текст из поля (по строке и через табуляцию) → коды. «;» в серийном номере не режет код;
-    два кода на одной строке через «;» остаются двумя, если второй начинается как 01/00."""
-    out: List[str] = []
+    """Текст из поля → строки-коды: один код в строке (или через табуляцию — колонка из Excel). «;», «,», кавычки
+    и прочие знаки — часть серийного номера (набор символов GS1 их допускает: 0104623108696805215WUUY;U — один код),
+    поэтому по ним не делим. Пробелы по краям убираются. Порядок сохраняется."""
+    out = []
     for line in re.split(r"[\r\n\t]+", text or ""):
         line = line.strip()
         if line:
-            out.extend(glue_code_semicolon_parts(line.split(";")))
+            out.append(line)
     return out
 
 
@@ -25330,7 +25332,16 @@ class WithdrawTab(ttk.Frame):
 
         def work(progress):
             progress(-1.0, f"Читаю {os.path.basename(path)}…")
-            if path.lower().endswith((".xlsx", ".xlsm", ".csv", ".zip")):
+            low = path.lower()
+            if low.endswith((".csv", ".txt")):
+                # простой список кодов — построчно: «;» и «,» бывают внутри кода; таблица — только если в первой
+                # строке есть заголовок столбца с кодом
+                with open(path, encoding="utf-8-sig", errors="replace") as f:
+                    first = f.readline()
+                    head = re.split(r"[;,\t|]", first)
+                    if "cis" not in _csv_columns(head):
+                        return wd_parse_codes(first + f.read())
+            if low.endswith((".xlsx", ".xlsm", ".csv", ".zip")):
                 rows = _iter_table_file(path)
                 out: List[str] = []
                 col = None
@@ -25751,7 +25762,6 @@ class WithdrawTab(ttk.Frame):
                 var.set(str(s[key]))
         self.last_dir = str(s.get("last_dir") or "")
         self._reason_changed()
-
 
 
 # =========================
