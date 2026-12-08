@@ -551,10 +551,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.1"
+APP_VERSION = "4.9.2"
 WHATS_NEW = (
+    "Код с «;» в серийном номере больше не режется на части (например 0104…WUUY;U — это один КИ).",
     "«Статусы ЧЗ»: содержимое упаковок выбирается по глубине — только прямые вложения, два уровня или до товара.",
-    "У паллеты можно увидеть короба и не заходить внутрь коробов.",
 )
 
 if IS_FROZEN:
@@ -2863,6 +2863,55 @@ def looks_like_code(token: str) -> bool:
     return False
 
 
+def _new_code_after_semicolon(part: str) -> bool:
+    """После «;» начинается новый код, а не продолжение серийного номера."""
+    t = (part or "").strip()
+    if re.match(r"^(?:\(?00|\(?01|\(?02)\d", t):
+        return True
+    return bool(re.fullmatch(r"\d{18}", t) or (t.isdigit() and len(t) == 20 and t.startswith("00")))
+
+
+def glue_code_semicolon_parts(parts: Sequence[str]) -> List[str]:
+    """Куски, разрезанные по «;»: серийный номер КМ может содержать «;» — тогда это один код."""
+    out: List[str] = []
+    for raw in parts:
+        part = (raw or "").strip()
+        if not part:
+            continue
+        if out and not _new_code_after_semicolon(part):
+            out[-1] = f"{out[-1]};{part}"
+        else:
+            out.append(part)
+    return out
+
+
+def _glue_csv_semicolon_row(row: Sequence[str]) -> List[str]:
+    """CSV с разделителем «;»: склеить хвост серийного номера, который csv.reader принял за новый столбец."""
+    out: List[str] = []
+    for cell in row:
+        cell = "" if cell is None else str(cell)
+        if out and _csv_semicolon_is_serial_tail(out[-1], cell):
+            out[-1] = f"{out[-1]};{cell.strip()}"
+        else:
+            out.append(cell)
+    return out
+
+
+def _csv_semicolon_is_serial_tail(prev: str, nxt: str) -> bool:
+    prev, nxt = (prev or "").strip(), (nxt or "").strip()
+    if not prev or not nxt or _new_code_after_semicolon(nxt):
+        return False
+    if not re.match(r"01\d{14}21", prev):
+        return False
+    if len(nxt) > 20 or " " in nxt or _CYR.search(nxt):
+        return False
+    if not all(ch in GS1_ALLOWED for ch in nxt):
+        return False
+    if re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", nxt):
+        return False
+    return True
+
+
 @dataclass
 class ListEntry:
     raw: str
@@ -2928,6 +2977,8 @@ def _entries_from_csv(path: str, codes_only: bool) -> List[ListEntry]:
     sample = text[:20000]
     delimiter = "\t" if "\t" in sample else (";" if sample.count(";") >= sample.count(",") else ",")
     rows = csv.reader(io.StringIO(text), delimiter=delimiter)
+    if delimiter == ";":
+        rows = (_glue_csv_semicolon_row(r) for r in rows)
     return _entries_from_rows(rows, os.path.basename(path), codes_only)
 
 
@@ -12785,6 +12836,8 @@ def _load_lk_text(tpl: LkTemplate) -> None:
             if not any(delim in ln for ln in lines):
                 continue
             rows = list(csv.reader(lines, delimiter=delim))
+            if delim == ";":
+                rows = [_glue_csv_semicolon_row(r) for r in rows]
         hits = [(i, j) for i, r in enumerate(rows) for j, cell in enumerate(r) if _code_cell(cell)]
         if not hits:
             continue
@@ -23094,10 +23147,11 @@ def _iter_csv_file(path: str):
             text = io.TextIOWrapper(raw, encoding="utf-8-sig", errors="replace", newline="")
             first = text.readline()
             delim = max(";,\t|", key=first.count) if first else ";"
-            yield next(csv.reader([first], delimiter=delim)) if first.strip() else []
+            first_row = next(csv.reader([first], delimiter=delim)) if first.strip() else []
+            yield _glue_csv_semicolon_row(first_row) if delim == ";" else first_row
             for row in csv.reader(text, delimiter=delim):
                 if row:
-                    yield row
+                    yield _glue_csv_semicolon_row(row) if delim == ";" else row
         finally:
             raw.close()
             if owner is not None:
@@ -24718,13 +24772,13 @@ def _record_pg(record: Optional[Dict[str, Any]]) -> str:
 
 
 def wd_parse_codes(text: str) -> List[str]:
-    """Текст из поля (по строке, через «;», табуляцию) → строки-коды; пробелы по краям и кавычки убираются
-    дальше разбором кода. Порядок сохраняется."""
-    out = []
-    for line in re.split(r"[\r\n;\t]+", text or ""):
+    """Текст из поля (по строке и через табуляцию) → коды. «;» в серийном номере не режет код;
+    два кода на одной строке через «;» остаются двумя, если второй начинается как 01/00."""
+    out: List[str] = []
+    for line in re.split(r"[\r\n\t]+", text or ""):
         line = line.strip()
         if line:
-            out.append(line)
+            out.extend(glue_code_semicolon_parts(line.split(";")))
     return out
 
 
@@ -27378,6 +27432,9 @@ def run_selftest(args: List[str]) -> int:
     def withdraw_check():
         """Вывод из оборота: проверка кодов (чужой, выбывший, в отгрузке, вложенный в короб из списка), штуки
         в коробе, номер по порядку из ЧЗ, документ LK_RECEIPT по группам — без отправки в настоящий ЧЗ."""
+        sample = "0104623108696805215WUUY;U"
+        if wd_parse_codes(sample) != [sample] or check_code(sample).serial != "5WUUY;U":
+            raise RuntimeError("код с «;» в серийном номере разрезан")
         ours = "7700000002"
         gtu = "0465050500012" + gs1_check_digit("0465050500012")
         gtg = "0465050500013" + gs1_check_digit("0465050500013")
