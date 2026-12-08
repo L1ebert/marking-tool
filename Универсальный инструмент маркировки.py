@@ -553,11 +553,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.8"
+APP_VERSION = "4.9.9"
 WHATS_NEW = (
-    "Выгрузка Честного знака: столбец кода requestedCis узнаётся. Файл на несколько миллионов строк "
-    "больше не отвергается как пустой.",
-    "Строка Filter(...) в начале CSV по-прежнему пропускается.",
+    "«Сроки годности» → «Остатки»: список позиций сохраняется в PDF — товар, GTIN, упаковки и штуки.",
+    "Выгрузка Честного знака со столбцом requestedCis читается, в том числе файл на несколько миллионов строк.",
 )
 
 if IS_FROZEN:
@@ -24088,6 +24087,98 @@ def write_expiry_xlsx(path: str, rows, today, red: int, yellow: int, refreshed: 
     return n
 
 
+def write_stock_pdf(path: str, rows: Sequence[Dict[str, Any]], refreshed: str = "") -> None:
+    """Лист A4 альбомный: остатки по товару — упаковки и штуки, как на вкладке «Остатки»."""
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.pdfgen import canvas
+    font, bold = label_fonts()
+    page_w, page_h = landscape(A4)
+    c = canvas.Canvas(path, pagesize=landscape(A4))
+    c.setTitle("Остатки на балансе")
+    c.setCreator(f"{APP_TITLE} {APP_VERSION}")
+    left, right, bottom = 32, page_w - 32, 36
+    gtin_w, num_w = 100, 78
+    prod_w = (right - left) - gtin_w - num_w * 3
+    xs = [left, left + prod_w, left + prod_w + gtin_w, left + prod_w + gtin_w + num_w,
+          left + prod_w + gtin_w + num_w * 2]
+    headers = ["Товар", "GTIN", "Упаковок", "Штук в упаковках", "Штук (коды)"]
+    widths = [prod_w, gtin_w, num_w, num_w, num_w]
+    numeric = (False, False, True, True, True)
+    packs = sum(int(r.get("packs") or 0) for r in rows)
+    inside = sum(int(r.get("inside") or 0) for r in rows)
+    units = sum(int(r.get("units") or 0) for r in rows)
+    y = page_h - 40
+    page_no = [1]
+
+    def header_row() -> None:
+        nonlocal y
+        c.setFillColorRGB(0.91, 0.93, 0.96)
+        c.rect(left, y - 5, right - left, 18, fill=1, stroke=0)
+        c.setFillColorRGB(0, 0, 0)
+        c.setFont(bold, 9)
+        for x, title, width, is_num in zip(xs, headers, widths, numeric):
+            if is_num:
+                c.drawRightString(x + width - 6, y, title)
+            else:
+                c.drawString(x + 3, y, title)
+        y -= 20
+
+    def footer() -> None:
+        c.setFillColorRGB(0.35, 0.35, 0.35)
+        c.setFont(font, 8)
+        c.drawRightString(right, 18, str(page_no[0]))
+        c.setFillColorRGB(0, 0, 0)
+
+    def new_page() -> None:
+        nonlocal y
+        footer()
+        c.showPage()
+        page_no[0] += 1
+        y = page_h - 40
+        c.setFillColorRGB(0, 0, 0)
+        header_row()
+
+    def need(height: float) -> None:
+        if y - height < bottom:
+            new_page()
+
+    c.setFillColorRGB(0, 0, 0)
+    c.setFont(bold, 15)
+    c.drawString(left, y, "Остатки на балансе")
+    y -= 20
+    c.setFont(font, 10)
+    when = refreshed or "—"
+    intro = (f"Список из Честного знака от {when}. Позиций: {len(rows)}. "
+             f"Упаковок: {packs}. Штук в упаковках: {inside}. Штук отдельными кодами: {units}.")
+    for part in _wrap_text(intro, font, 10, right - left):
+        c.drawString(left, y, part)
+        y -= 14
+    y -= 6
+    header_row()
+    for i, row in enumerate(rows):
+        name_lines = _wrap_text(row.get("product") or "—", font, 8, prod_w - 8) or ["—"]
+        height = 12 * len(name_lines) + 6
+        need(height)
+        if i % 2:
+            c.setFillColorRGB(0.96, 0.97, 0.98)
+            c.rect(left, y - 4 - 12 * (len(name_lines) - 1), right - left, height, fill=1, stroke=0)
+            c.setFillColorRGB(0, 0, 0)
+        c.setFont(font, 8)
+        for n, part in enumerate(name_lines):
+            c.drawString(xs[0] + 3, y - 12 * n, part)
+        c.drawString(xs[1] + 3, y, row.get("gtin") or "—")
+        c.drawRightString(xs[2] + num_w - 6, y, str(int(row.get("packs") or 0)))
+        c.drawRightString(xs[3] + num_w - 6, y, str(int(row.get("inside") or 0)))
+        c.drawRightString(xs[4] + num_w - 6, y, str(int(row.get("units") or 0)))
+        y -= height
+    need(22)
+    y -= 6
+    c.setFont(bold, 11)
+    c.drawString(left, y, f"Итого: упаковок {packs}, штук в упаковках {inside}, штук отдельными кодами {units}.")
+    footer()
+    c.save()
+
+
 class ExpiryTab(ttk.Frame):
     """Коды организации в обороте (штуки и групповые упаковки) со сроком годности: красные и жёлтые — к выводу."""
     COLUMNS = [("exp", "Годен до", 92, "w"), ("left", "Осталось", 120, "w"), ("kind", "Вид", 80, "w"),
@@ -24239,6 +24330,7 @@ class ExpiryTab(ttk.Frame):
         sb = ttk.Frame(f_stock)
         sb.pack(fill="x")
         ttk.Button(sb, text="Остатки в Excel…", command=self.save_stock).pack(side="left", padx=(2, 0), pady=(0, 4))
+        ttk.Button(sb, text="Остатки в PDF…", command=self.save_stock_pdf).pack(side="left", padx=(6, 0), pady=(0, 4))
         ttk.Label(sb, text="Двойной щелчок по строке — коды этой позиции на вкладке «Коды».",
                   style="Muted.TLabel").pack(side="left", padx=(10, 0))
         stf, self.stock_tree = _make_tree(f_stock, self.app, self.STOCK_COLUMNS, stretch_key="product")
@@ -24652,6 +24744,23 @@ class ExpiryTab(ttk.Frame):
             wb.save(path)
 
         BackgroundTask(self, work, lambda _r: self.status.configure(text=f"Остатки сохранены → {path}"),
+                       lambda exc: show_error(APP_TITLE, f"Не удалось сохранить:\n{exc}", parent=self.root))
+
+    def save_stock_pdf(self):
+        if not self._stock_rows:
+            self.status.configure(text="Остатков нет: сначала загрузите список из Честного знака.")
+            return
+        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".pdf",
+                                            filetypes=[("PDF", "*.pdf")],
+                                            initialfile=f"остатки_{datetime.now():%Y-%m-%d_%H%M}.pdf",
+                                            initialdir=self.last_dir or None)
+        if not path:
+            return
+        self.last_dir = os.path.dirname(path)
+        rows = list(self._stock_rows)
+        when = self._when((self.meta or {}).get("refreshed", ""))
+        BackgroundTask(self, lambda progress: write_stock_pdf(path, rows, when),
+                       lambda _r: self.status.configure(text=f"Остатки сохранены → {path}"),
                        lambda exc: show_error(APP_TITLE, f"Не удалось сохранить:\n{exc}", parent=self.root))
 
     # ── действия ──
