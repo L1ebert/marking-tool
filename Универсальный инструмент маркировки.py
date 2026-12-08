@@ -35,9 +35,11 @@
                       и срок годности каждого из Честного знака: меньше 3 месяцев — красным, меньше 6 —
                       жёлтым; отбор, Excel со сводкой по товару и сроку, число в боковом меню;
                       из файла ЛК пункт «Показать» → «выведены из оборота» (списанные и выбывшие);
+                      вкладка «Остатки» — штуки и упаковки по товару на балансе ЧЗ;
                       кнопка «Вывести из оборота…» передаёт коды на страницу вывода;
   • Вывод из оборота — документ «Вывод из оборота» (LK_RECEIPT): причина, номер по порядку,
-                      проверка кодов в ЧЗ, сверка, подпись УКЭП и отправка; журнал документов;
+                      проверка кодов в ЧЗ, позиции к списанию (товар и количество), сверка,
+                      подпись УКЭП и отправка; журнал документов;
   • Проверка кодов  — исправление русской раскладки, разделителей GS, скобок (01)…(21)…,
                       проверка контрольных цифр GTIN / SSCC и структуры кода; срок годности
                       и дата ввода в оборот из Честного знака (сами, если вход выполнен),
@@ -551,11 +553,12 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.3"
+APP_VERSION = "4.9.4"
 WHATS_NEW = (
-    "«Вывод из оборота»: одна строка — один код. «;», «,» и кавычки в серийном номере не режут КИ "
-    "(например 0104…WUUY;U). TXT/CSV без заголовка «cis» читаются построчно.",
-    "«Статусы ЧЗ»: содержимое упаковок выбирается по глубине — только прямые вложения, два уровня или до товара.",
+    "«Сроки годности» → «Остатки»: сколько штук и упаковок каждой позиции сейчас на балансе в ЧЗ, "
+    "сколько в отгрузке, выведено и списано этой программой.",
+    "«Вывод из оборота»: после проверки вкладка «Позиции к списанию» — товар, GTIN и сколько штук уйдёт. "
+    "То же в окне сверки и в Excel.",
 )
 
 if IS_FROZEN:
@@ -23357,6 +23360,49 @@ class ExpiryStore:
                 "rows": rows, "shipping": int(shipping), "inside": inside, "inside_matched": int(inside_matched or 0),
                 "retired": int(retired)}
 
+    def balances(self, pgs: Sequence[str], needle: str = "") -> List[Dict[str, Any]]:
+        """Остаток по товару (GTIN и группа): штуки и упаковки в обороте, из них в отгрузке,
+        и выведенные из оборота, которые ещё лежат в этом списке. Цвет срока сюда не входит — это весь баланс
+        отмеченных групп. Поиск по коду показывает всю позицию этого GTIN, а не одну строку."""
+        pgs = [p for p in pgs if p]
+        if not pgs:
+            return []
+        marks = ",".join("?" * len(pgs))
+        where = f"pg IN ({marks})"
+        params: List[Any] = list(pgs)
+        if needle.strip():
+            where += (" AND (instr(pylower(product), ?) > 0 OR instr(gtin, ?) > 0 "
+                      "OR IFNULL(gtin, '') IN (SELECT IFNULL(gtin, '') FROM codes c2 "
+                      "WHERE instr(pylower(c2.cis), ?) > 0))")
+            n = needle.strip().lower()
+            params.extend([n, n, n])
+        active, retired = self.ACTIVE_SQL, self.RETIRED_SQL
+        ship = "IFNULL(status_ex, '') IN ('WAIT_SHIPMENT', 'MOVING_BY_UD')"
+        sql = f"""
+            SELECT IFNULL(gtin, ''), MAX(IFNULL(product, '')), IFNULL(pg, ''),
+              SUM(CASE WHEN {active} AND kind = 'U' THEN 1 ELSE 0 END),
+              SUM(CASE WHEN {active} AND kind = 'G' THEN 1 ELSE 0 END),
+              SUM(CASE WHEN {active} AND kind = 'G' THEN IFNULL(units_inside, 0) ELSE 0 END),
+              SUM(CASE WHEN {active} AND kind = 'U' AND {ship} THEN 1 ELSE 0 END),
+              SUM(CASE WHEN {retired} AND kind = 'U' THEN 1 ELSE 0 END),
+              SUM(CASE WHEN {retired} AND kind = 'G' THEN 1 ELSE 0 END)
+            FROM codes WHERE {where}
+            GROUP BY IFNULL(gtin, ''), IFNULL(pg, '')
+            HAVING SUM(CASE WHEN {active} OR {retired} THEN 1 ELSE 0 END) > 0
+            ORDER BY MAX(IFNULL(product, '')) COLLATE NOCASE, IFNULL(gtin, '')
+        """
+        con = self.connect()
+        try:
+            out = []
+            for gtin, product, pg, units, packs, inside, shipping, retired_u, retired_g in con.execute(sql, params):
+                out.append({"gtin": gtin or "", "product": product or "", "pg": pg or "",
+                            "units": int(units or 0), "packs": int(packs or 0), "inside": int(inside or 0),
+                            "shipping": int(shipping or 0), "retired_u": int(retired_u or 0),
+                            "retired_g": int(retired_g or 0)})
+            return out
+        finally:
+            con.close()
+
     def iter_rows(self, bounds: Tuple[str, str, str], show: str = "all", date_from: str = "", date_to: str = "",
                   needle: str = "", limit: Optional[int] = None, hide_ship: bool = False,
                   exp_filter: Tuple[str, str, str] = ("", "", "")):
@@ -24021,6 +24067,10 @@ class ExpiryTab(ttk.Frame):
                ("code", "Код маркировки", 330, "w"), ("gtin", "GTIN", 130, "w"), ("product", "Товар", 300, "w"),
                ("parent", "Вложен в упаковку", 260, "w"), ("intro", "Ввод в оборот", 100, "w"),
                ("statex", "Доп. статус", 150, "w"), ("pg", "Группа", 150, "w")]
+    STOCK_COLUMNS = [("product", "Товар", 320, "w"), ("gtin", "GTIN", 140, "w"), ("pg", "Группа", 140, "w"),
+                     ("units", "Штук на балансе", 120, "e"), ("packs", "Упаковок", 90, "e"),
+                     ("inside", "Штук в упаковках", 130, "e"), ("shipping", "В отгрузке, шт", 120, "e"),
+                     ("retired", "Выведено, шт", 110, "e"), ("written", "Списано программой, шт", 160, "e")]
     TICK_MS = 3600 * 1000
 
     def __init__(self, master, app):
@@ -24145,8 +24195,28 @@ class ExpiryTab(ttk.Frame):
         ttk.Button(bf, text="В «Статусы ЧЗ»", command=self.to_gis).pack(side="left")
         ttk.Button(bf, text="Сохранить Excel…", command=self.save_xlsx).pack(side="left", padx=6)
         ttk.Button(bf, text="Вывести из оборота…", command=self.to_withdraw).pack(side="left", padx=(12, 0))
-        tf, self.tree = _make_tree(self, self.app, self.COLUMNS, stretch_key="product")
-        tf.pack(fill="both", expand=True, padx=10, pady=(4, 0))
+        nb = ttk.Notebook(self)
+        nb.pack(fill="both", expand=True, padx=10, pady=(4, 0))
+        self.codes_nb = nb
+        f_codes = ttk.Frame(nb)
+        nb.add(f_codes, text="Коды")
+        tf, self.tree = _make_tree(f_codes, self.app, self.COLUMNS, stretch_key="product")
+        tf.pack(fill="both", expand=True)
+        f_stock = ttk.Frame(nb)
+        nb.add(f_stock, text="Остатки")
+        self.lbl_stock = ttk.Label(f_stock, text="Остатки появятся после загрузки списка из Честного знака.",
+                                   justify="left", padding=(2, 4))
+        self.lbl_stock.pack(fill="x")
+        autowrap(self.lbl_stock)
+        sb = ttk.Frame(f_stock)
+        sb.pack(fill="x")
+        ttk.Button(sb, text="Остатки в Excel…", command=self.save_stock).pack(side="left", padx=(2, 0), pady=(0, 4))
+        ttk.Label(sb, text="Двойной щелчок по строке — коды этой позиции на вкладке «Коды».",
+                  style="Muted.TLabel").pack(side="left", padx=(10, 0))
+        stf, self.stock_tree = _make_tree(f_stock, self.app, self.STOCK_COLUMNS, stretch_key="product")
+        stf.pack(fill="both", expand=True)
+        self.stock_tree.bind("<Double-1>", self._stock_open)
+        self._stock_rows: List[Dict[str, Any]] = []
         THEME.tags(self.tree, expired={"background": "row_bad", "foreground": "bad"}, red="row_bad",
                    yellow="row_warn", none="row_neutral")
         self.tree.bind("<Double-1>", lambda e: self.details())
@@ -24368,15 +24438,19 @@ class ExpiryTab(ttk.Frame):
         self._day = f["today"].strftime("%Y-%m-%d")
         self._gen += 1
         gen = self._gen
+        pgs = self._pgs()
 
         def work(progress):
-            return self.store.query(f["bounds"], f["show"], f["date_from"], f["date_to"], f["needle"],
-                                    EXPIRY_SHOW_LIMIT, f["hide_ship"], f["exp_filter"])
+            return (self.store.query(f["bounds"], f["show"], f["date_from"], f["date_to"], f["needle"],
+                                     EXPIRY_SHOW_LIMIT, f["hide_ship"], f["exp_filter"]),
+                    self.store.balances(pgs, f["needle"]), wd_written_off())
 
-        def done(q):
+        def done(res):
             if gen != self._gen:            # пока считалось, отбор поменяли — покажет следующий запрос
                 return
+            q, stock, written = res
             self._show(q, f)
+            self._show_stock(stock, written, pgs, f["needle"])
 
         def failed(exc):
             log_event("expiry_query_error", error=str(exc))
@@ -24446,6 +24520,111 @@ class ExpiryTab(ttk.Frame):
         text += f"  Источник: {src} {self._when(meta.get('refreshed', ''))}."
         self.lbl_summary.configure(text=text)
         self.app.set_badge(self, q["badge"])        # по всему балансу, без отбора окна
+
+    def _show_stock(self, rows: List[Dict[str, Any]], written: Dict[Tuple[str, str], Dict[str, Any]],
+                    pgs: Sequence[str], needle: str) -> None:
+        """Сводка по товару: весь баланс отмеченных групп, без цветового отбора сроков.
+        Позиция, которой на балансе уже нет, но её списывала эта программа, тоже видна — с нулём штук."""
+        tree = self.stock_tree
+        tree.delete(*tree.get_children())
+        shown: List[Dict[str, Any]] = []
+        have = set()
+        for row in rows:
+            off = written.get((row["pg"], row["gtin"]), {})
+            item = dict(row, written=int(off.get("units") or 0))
+            if not item["product"] and off.get("product"):
+                item["product"] = off["product"]
+            shown.append(item)
+            have.add((row["pg"], row["gtin"]))
+        needle_l = needle.strip().lower()
+        for (pg, gtin), off in written.items():
+            if (pg, gtin) in have or (pgs and pg not in pgs):
+                continue
+            product = str(off.get("product") or "")
+            if needle_l and needle_l not in product.lower() and needle_l not in gtin.lower():
+                continue
+            shown.append({"gtin": gtin, "product": product, "pg": pg, "units": 0, "packs": 0, "inside": 0,
+                          "shipping": 0, "retired_u": 0, "retired_g": 0, "written": int(off.get("units") or 0)})
+        shown.sort(key=lambda r: ((r.get("product") or "").lower(), r.get("gtin") or ""))
+        for i, item in enumerate(shown):
+            tree.insert("", "end", iid=str(i), values=(
+                item["product"] or "—", item["gtin"] or "—",
+                dict(CHZ_PRODUCT_GROUPS).get(item["pg"], item["pg"]) or "—",
+                item["units"] or "", item["packs"] or "", item["inside"] or "", item["shipping"] or "",
+                item["retired_u"] or "", item["written"] or ""))
+        self._stock_rows = shown
+        units = sum(r["units"] for r in shown)
+        packs = sum(r["packs"] for r in shown)
+        inside = sum(r["inside"] for r in shown)
+        shipping = sum(r["shipping"] for r in shown)
+        retired = sum(r["retired_u"] for r in shown)
+        wrote = sum(r["written"] for r in shown)
+        meta = self.meta or {}
+        when = self._when(meta.get("refreshed", ""))
+        if not self._pgs():
+            text = "Отметьте товарные группы сверху — остатки считаются по ним."
+        elif not shown:
+            text = f"В списке от {when} нет кодов по отмеченным группам."
+        else:
+            text = (f"Позиций: {len(shown)}. На балансе штук: {units}"
+                    + (f", из них в отгрузке {shipping}" if shipping else "")
+                    + f". Упаковок: {packs}"
+                    + (f", в них по составу {inside} шт." if inside else "")
+                    + (f". Выведено из оборота в этом списке: {retired} шт." if retired else "")
+                    + (f". Списано этой программой (документ принят ЧЗ): {wrote} шт." if wrote else "")
+                    + ". Штука — один код товара; упаковка в штуки второй раз не прибавляется.")
+            if units == 0 and inside:
+                text += " Кодов-штук в списке нет: количество смотрите в «Штук в упаковках»."
+            text += f" Список от {when}. Цвет срока на эту вкладку не влияет."
+        self.lbl_stock.configure(text=text)
+
+    def _stock_open(self, _event=None):
+        sel = self.stock_tree.selection()
+        if not sel or not sel[0].isdigit():
+            return
+        i = int(sel[0])
+        if i >= len(self._stock_rows):
+            return
+        gtin = self._stock_rows[i]["gtin"]
+        if not gtin:
+            return
+        self.find_var.set(gtin)
+        self.codes_nb.select(0)
+        self.refill()
+
+    def save_stock(self):
+        if not self._stock_rows:
+            self.status.configure(text="Остатков нет: сначала загрузите список из Честного знака.")
+            return
+        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".xlsx",
+                                            filetypes=[("Excel", "*.xlsx")],
+                                            initialfile=f"остатки_{datetime.now():%Y-%m-%d_%H%M}.xlsx",
+                                            initialdir=self.last_dir or None)
+        if not path:
+            return
+        self.last_dir = os.path.dirname(path)
+        rows = list(self._stock_rows)
+
+        def work(progress):
+            openpyxl = lazy_module("openpyxl")
+            if openpyxl is None:
+                raise ImportError(missing_library_text("openpyxl", "Excel"))
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Остатки"
+            ws.append(["GTIN", "Товар", "Группа", "Штук на балансе", "Упаковок", "Штук в упаковках",
+                       "В отгрузке, шт", "Выведено, шт", "Списано программой, шт"])
+            pg_ru = dict(CHZ_PRODUCT_GROUPS)
+            for r in rows:
+                ws.append([r["gtin"], r["product"], pg_ru.get(r["pg"], r["pg"]), r["units"] or None,
+                           r["packs"] or None, r["inside"] or None, r["shipping"] or None,
+                           r["retired_u"] or None, r["written"] or None])
+            _xlsx_safe(ws)
+            _xlsx_header(ws, (16, 50, 28, 18, 12, 18, 16, 14, 24))
+            wb.save(path)
+
+        BackgroundTask(self, work, lambda _r: self.status.configure(text=f"Остатки сохранены → {path}"),
+                       lambda exc: show_error(APP_TITLE, f"Не удалось сохранить:\n{exc}", parent=self.root))
 
     # ── действия ──
     def on_menu(self, event):
@@ -24926,6 +25105,49 @@ def wd_journal(limit: int = 300) -> List[Dict[str, Any]]:
     return rows[:limit]
 
 
+def wd_positions(items: Sequence["WdItem"]) -> List[Dict[str, Any]]:
+    """Коды, которые пойдут в документ, сгруппированные по товару: сколько кодов и сколько штук выбудет."""
+    buckets: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for it in items:
+        if not it.ok:
+            continue
+        key = (it.gtin or "", it.product or "")
+        row = buckets.get(key)
+        if row is None:
+            row = {"gtin": it.gtin or "", "product": it.product or "—", "codes": 0, "units": 0,
+                   "pieces": 0, "packs": 0, "boxes": 0}
+            buckets[key] = row
+        row["codes"] += 1
+        row["units"] += max(0, it.units)
+        if it.kind == "UNIT":
+            row["pieces"] += 1
+        elif it.kind in ("GROUP", "LEVEL1"):
+            row["packs"] += 1
+        else:
+            row["boxes"] += 1
+    return sorted(buckets.values(), key=lambda r: ((r["product"] or "").lower(), r["gtin"]))
+
+
+def wd_written_off() -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """Списано этой программой и принято Честным знаком: (группа, GTIN) → штуки, коды, название."""
+    out: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for rec in wd_journal(5000):
+        if rec.get("status") not in CHZ_DOC_GOOD:
+            continue
+        pg = str(rec.get("pg") or "")
+        for pos in rec.get("positions") or []:
+            if not isinstance(pos, dict):
+                continue
+            gtin = str(pos.get("gtin") or "")
+            key = (pg, gtin)
+            row = out.setdefault(key, {"units": 0, "codes": 0, "product": str(pos.get("product") or "")})
+            row["units"] += int(pos.get("units") or 0)
+            row["codes"] += int(pos.get("codes") or 0)
+            if pos.get("product"):
+                row["product"] = str(pos["product"])
+    return out
+
+
 def _wd_journal_add(rec: Dict[str, Any]) -> None:
     try:
         WD_JOURNAL_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -25057,7 +25279,8 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
                 wd_counter_set(pg, n_used, f"отправлен документ {sent.doc_id}")
             rec = {"doc_id": sent.doc_id, "number": number, "pg": pg, "codes": len(codes), "units": sent.units,
                    "reason": p.reason, "doc_name": p.doc_name, "action_date": p.action_date,
-                   "sent_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "status": "SENT"}
+                   "sent_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "status": "SENT",
+                   "positions": wd_positions(items)}
             _wd_journal_add(rec)
             say(-1.0, f"«{name}»: документ №{number} отправлен, жду обработки в ЧЗ…")
             sent.result = wait_document(client, sent.doc_id, pg, timeout=180.0, progress=progress, stop=stop)
@@ -25089,6 +25312,13 @@ def write_withdrawal_check_xlsx(path: str, check: WdCheck) -> None:
         ws.append([raw, "", "нет", "не похоже на код маркировки"])
     _xlsx_safe(ws)
     _xlsx_header(ws, (44, 44, 8, 50, 11, 12, 16, 22, 14, 30, 16, 44, 14))
+    pos = wb.create_sheet("Позиции")
+    pos.append(["GTIN", "Товар", "Кодов в документ", "Штук выбудет", "Штук (коды)", "Упаковок", "Коробов и паллет"])
+    for row in wd_positions(check.items):
+        pos.append([row["gtin"], row["product"], row["codes"], row["units"] or None, row["pieces"] or None,
+                    row["packs"] or None, row["boxes"] or None])
+    _xlsx_safe(pos)
+    _xlsx_header(pos, (16, 50, 18, 16, 14, 12, 18))
     wb.save(path)
 
 
@@ -25102,6 +25332,10 @@ class WithdrawTab(ttk.Frame):
     JOURNAL_COLUMNS = [("number", "№", 50, "e"), ("sent", "Отправлен", 130, "w"), ("pg", "Группа", 170, "w"),
                        ("codes", "Кодов", 70, "e"), ("units", "Штук", 70, "e"), ("reason", "Причина", 150, "w"),
                        ("status", "Статус в ЧЗ", 190, "w"), ("doc", "Документ ЧЗ", 300, "w")]
+    POSITION_COLUMNS = [("product", "Товар", 320, "w"), ("gtin", "GTIN", 140, "w"),
+                        ("codes", "Кодов", 70, "e"), ("units", "Штук выбудет", 110, "e"),
+                        ("pieces", "Штук (коды)", 100, "e"), ("packs", "Упаковок", 90, "e"),
+                        ("boxes", "Коробов и паллет", 130, "e")]
 
     def __init__(self, master, app):
         super().__init__(master)
@@ -25223,6 +25457,7 @@ class WithdrawTab(ttk.Frame):
         tf.pack(fill="both", expand=True)
         THEME.tags(self.tree, bad="row_bad", covered="row_neutral", ok="")
         f2 = ttk.Frame(nb)
+        self.page_journal = f2
         nb.add(f2, text="Отправленные документы")
         jb = ttk.Frame(f2, padding=(0, 4))
         jb.pack(fill="x")
@@ -25232,6 +25467,14 @@ class WithdrawTab(ttk.Frame):
                   style="Muted.TLabel").pack(side="left", padx=(12, 0))
         jf, self.jtree = _make_tree(f2, self.app, self.JOURNAL_COLUMNS, stretch_key="doc")
         jf.pack(fill="both", expand=True)
+        f3 = ttk.Frame(nb)
+        nb.insert(1, f3, text="Позиции к списанию")
+        self.lbl_positions = ttk.Label(f3, text="Появится после «Проверить коды»: какие товары и сколько штук уйдёт.",
+                                       justify="left", padding=(2, 4))
+        self.lbl_positions.pack(fill="x")
+        autowrap(self.lbl_positions)
+        pf, self.ptree = _make_tree(f3, self.app, self.POSITION_COLUMNS, stretch_key="product")
+        pf.pack(fill="both", expand=True)
         THEME.tags(self.jtree, bad="row_bad", wait="row_warn", ok="")
         self.jtree.bind("<Double-1>", lambda e: self.journal_details())
         self._journal_rows: List[Dict[str, Any]] = []
@@ -25260,6 +25503,8 @@ class WithdrawTab(ttk.Frame):
         """Другая группа — прежняя проверка не годится; номер — по счётчику этой группы."""
         self.check = None
         self.tree.delete(*self.tree.get_children())
+        self.ptree.delete(*self.ptree.get_children())
+        self.lbl_positions.configure(text="")
         self.lbl_summary.configure(text="Группа сменилась — проверьте коды заново.")
         self.load_number()
 
@@ -25307,6 +25552,8 @@ class WithdrawTab(ttk.Frame):
         self.lbl_criteria.configure(text="")
         self.check = None
         self.tree.delete(*self.tree.get_children())
+        self.ptree.delete(*self.ptree.get_children())
+        self.lbl_positions.configure(text="")
         self.lbl_summary.configure(text="Вставьте коды и нажмите «Проверить коды».")
 
     def paste_codes(self):
@@ -25545,7 +25792,24 @@ class WithdrawTab(ttk.Frame):
         for raw in check.not_codes:
             tree.insert("", 0, tags=("bad",), values=("не похоже на код маркировки", raw, "", "", "", "", "", "", ""))
         self.lbl_summary.configure(text=self._check_summary(check))
+        self._show_positions(check)
         self.nb.select(0)
+
+    def _show_positions(self, check: WdCheck) -> None:
+        rows = wd_positions(check.items)
+        tree = self.ptree
+        tree.delete(*tree.get_children())
+        for i, row in enumerate(rows):
+            tree.insert("", "end", iid=str(i), values=(
+                row["product"], row["gtin"], row["codes"], row["units"], row["pieces"] or "",
+                row["packs"] or "", row["boxes"] or ""))
+        units = sum(r["units"] for r in rows)
+        if rows:
+            self.lbl_positions.configure(
+                text=f"В документ пойдёт позиций: {len(rows)}, кодов {sum(r['codes'] for r in rows)}, "
+                     f"штук {units}. Упаковка и короб считаются по штукам внутри, а не второй строкой товара.")
+        else:
+            self.lbl_positions.configure(text="В документ ничего не идёт: нет кодов, которые прошли проверку.")
 
     # ── сверка и отправка ──
     def confirm_and_send(self):
@@ -25581,6 +25845,16 @@ class WithdrawTab(ttk.Frame):
                 f"Документы: {docs}.")
         ttk.Label(frm, text=head, justify="left", font=self.app.bold).pack(fill="x")
         ttk.Label(frm, text=self._check_summary(check), justify="left").pack(fill="x", pady=(8, 0))
+        positions = wd_positions(check.items)
+        if positions:
+            ttk.Label(frm, text="Позиции, которые попадут в списание:", font=self.app.bold).pack(
+                anchor="w", pady=(8, 0))
+            pf, ptree = _make_tree(frm, self.app, self.POSITION_COLUMNS, stretch_key="product", height=6)
+            pf.pack(fill="x")
+            for i, row in enumerate(positions):
+                ptree.insert("", "end", iid=str(i), values=(
+                    row["product"], row["gtin"], row["codes"], row["units"], row["pieces"] or "",
+                    row["packs"] or "", row["boxes"] or ""))
         if check.criteria is not None:
             ttk.Label(frm, text=f"Отбор со «Сроков годности» перепроверен по ЧЗ: {check.criteria.text}.",
                       justify="left").pack(fill="x", pady=(4, 0))
@@ -25637,7 +25911,7 @@ class WithdrawTab(ttk.Frame):
         def done(sent: List[WdSent]):
             self._set_busy(False)
             self.refresh_journal()
-            self.nb.select(1)
+            self.nb.select(self.page_journal)
             parts, ok_all = [], True
             for s in sent:
                 name = dict(CHZ_PRODUCT_GROUPS).get(s.pg, s.pg)
@@ -25741,6 +26015,14 @@ class WithdrawTab(ttk.Frame):
                  f"Причина: {dict(WD_REASONS).get(r.get('reason', ''), r.get('reason', ''))}",
                  f"Отправлен: {r.get('sent_at', '')}",
                  f"Статус: {CHZ_DOC_STATUS_RU.get(r.get('status', ''), r.get('status', ''))}"]
+        positions = r.get("positions") or []
+        if positions:
+            lines.append("")
+            lines.append("Позиции:")
+            for pos in positions:
+                if isinstance(pos, dict):
+                    lines.append(f"• {pos.get('product') or pos.get('gtin') or '—'}: "
+                                 f"кодов {pos.get('codes', 0)}, штук {pos.get('units', 0)}")
         if r.get("errors"):
             lines += ["", "Ошибки:"] + [f"• {e}" for e in r["errors"]]
         _text_dialog(self.app, "Вывод из оборота", "\n".join(lines))
@@ -26027,9 +26309,9 @@ PAGES = [
     ("pending", "pending_tab", "Зависшие документы", "hourglass",
      "Документы в Честном знаке без приёмки (вашей или клиента), с ошибками и застрявшие в обработке"),
     ("expiry", "expiry_tab", "Сроки годности", "calendar",
-     "Все коды организации в обороте: срок меньше 3 месяцев — красным, меньше 6 — жёлтым"),
+     "Коды в обороте и остатки по товару: сколько штук и упаковок сейчас на балансе в ЧЗ"),
     ("withdraw", "withdraw_tab", "Вывод из оборота", "outbox",
-     "Документ «Вывод из оборота»: причина, номер по порядку, проверка кодов, подпись и отправка в ЧЗ"),
+     "Документ «Вывод из оборота»: проверка кодов, позиции и количество к списанию, подпись и отправка"),
     ("bot", "bot_tab", "Telegram-бот", "send",
      "Код или фото в Telegram — бот на этом компьютере отвечает статусом из Честного знака"),
 ]
@@ -27479,6 +27761,9 @@ def run_selftest(args: List[str]) -> int:
             raise RuntimeError(f"проверка кодов на вывод неверна: {[(i.source, i.verdict) for i in check.items]}")
         if next(i for i in check.items if i.source == box).units != 6:
             raise RuntimeError("штуки в коробе посчитаны неверно")
+        pos = wd_positions(check.items)
+        if len(pos) != 1 or (pos[0]["gtin"], pos[0]["codes"], pos[0]["units"], pos[0]["boxes"]) != (gtu, 1, 6, 1):
+            raise RuntimeError(f"позиции списания неверны: {pos}")
         saved = WD_JOURNAL_FILE, WD_COUNTER_FILE
         globals()["WD_JOURNAL_FILE"] = Path(tmp) / "withdrawals.jsonl"
         globals()["WD_COUNTER_FILE"] = Path(tmp) / "withdraw_numbers.json"
@@ -27487,10 +27772,32 @@ def run_selftest(args: List[str]) -> int:
             wd_counter_set("beer", 4, "проверка")
             number, _note = wd_next_number("beer")
             other, _note = wd_next_number("water")
+            _wd_journal_add({"doc_id": "selftest-wd", "pg": "beer", "number": "5", "status": "CHECKED_OK",
+                             "positions": pos})
+            wrote = wd_written_off().get(("beer", gtu), {})
+            if wrote.get("units") != 6:
+                raise RuntimeError(f"списание по журналу не сошлось: {wrote}")
         finally:
             globals()["WD_JOURNAL_FILE"], globals()["WD_COUNTER_FILE"] = saved
         if (empty, number, other) != (None, 5, None):
             raise RuntimeError(f"счётчик номеров неверен: {empty}, {number}, {other}")
+        bal_store = ExpiryStore(Path(tmp) / "bal.sqlite3")
+        bal_con = bal_store.connect()
+        try:
+            bal_store.begin_stage(bal_con)
+            bal_store.stage_add(bal_con, [
+                ("u1", "beer", "U", gtu, "Пиво", "", "", "2027-01-01", "", "", "", 0, 0, "INTRODUCED"),
+                ("u2", "beer", "U", gtu, "Пиво", "MOVING_BY_UD", "", "2027-01-01", "", "", "", 0, 0, "INTRODUCED"),
+                ("g1", "beer", "G", gtu, "Пиво", "", "", "2027-01-01", "", "", "", 0, 6, "INTRODUCED"),
+                ("r1", "beer", "U", gtu, "Пиво", "", "", "2027-01-01", "", "", "", 0, 0, "RETIRED"),
+            ])
+            bal_store.finalize(bal_con, {"refreshed": "2026-12-08 12:00"})
+        finally:
+            bal_con.close()
+        bal = bal_store.balances(["beer"])
+        if len(bal) != 1 or (bal[0]["units"], bal[0]["packs"], bal[0]["inside"], bal[0]["shipping"],
+                             bal[0]["retired_u"]) != (2, 1, 6, 1, 1):
+            raise RuntimeError(f"остатки по товару неверны: {bal}")
         p = WdParams(action_date="2026-12-02", doc_date="2026-12-02", number=number,
                      fias="928e1cbf-0000-4000-8000-000000000001")
         created = []
