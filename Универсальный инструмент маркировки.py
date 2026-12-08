@@ -553,12 +553,11 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.4"
+APP_VERSION = "4.9.5"
 WHATS_NEW = (
-    "«Сроки годности» → «Остатки»: сколько штук и упаковок каждой позиции сейчас на балансе в ЧЗ, "
-    "сколько в отгрузке, выведено и списано этой программой.",
-    "«Вывод из оборота»: после проверки вкладка «Позиции к списанию» — товар, GTIN и сколько штук уйдёт. "
-    "То же в окне сверки и в Excel.",
+    "«Вывод из оборота»: код, у которого до конца срока годности больше 3 месяцев, в документ не попадает. "
+    "В проверке написано, до какой даты он годен.",
+    "«Сроки годности» → «Остатки»: сколько штук и упаковок каждой позиции сейчас на балансе в ЧЗ.",
 )
 
 if IS_FROZEN:
@@ -24855,6 +24854,7 @@ WD_CHECK_CHUNK = 2000                        # кодов на один захо
 WD_COUNTER_FILE = APP_HOME / "withdraw_numbers.json"   # счётчик номеров по группам: {"beer": {"last": 4, …}}
 WD_KIND_RU = {"UNIT": "штука", "GROUP": "упаковка", "BOX": "короб", "LEVEL1": "упаковка", "LEVEL2": "короб",
               "LEVEL3": "паллета", "ATK": "АТК", "SET": "набор", "BUNDLE": "комплект"}
+WD_SHELF_MONTHS = 3                      # до конца срока больше этого — в документ вывода код не берём
 
 
 @dataclass
@@ -24951,6 +24951,19 @@ def _record_pg(record: Optional[Dict[str, Any]]) -> str:
     return by_num.get(text, text)
 
 
+def wd_shelf_too_long(expiration: str, today=None, months: int = WD_SHELF_MONTHS) -> str:
+    """Защита от списания товара, которому ещё далеко до конца срока. Пусто — код можно выводить:
+    срок уже истёк, до него меньше months месяцев (как красная отметка на «Сроках годности»),
+    либо Честный знак срок не прислал. Иначе — почему код в документ не идёт."""
+    if not (expiration or "").strip():
+        return ""
+    day = today or datetime.now().date()
+    level, _days = expiry_level(expiration, day, red_months=months, yellow_months=max(months, 1))
+    if level in ("expired", "red", "none"):
+        return ""
+    return (f"до конца срока больше {months} мес. (годен до {_ru_date(expiration)}) — в документ не идёт")
+
+
 def wd_parse_codes(text: str) -> List[str]:
     """Текст из поля → строки-коды: один код в строке (или через табуляцию — колонка из Excel). «;», «,», кавычки
     и прочие знаки — часть серийного номера (набор символов GS1 их допускает: 0104623108696805215WUUY;U — один код),
@@ -24966,8 +24979,9 @@ def wd_parse_codes(text: str) -> List[str]:
 def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Optional[WdCriteria] = None,
                      progress: Optional[Callable[[float, str], None]] = None,
                      stop: Optional[threading.Event] = None, pg: str = "") -> WdCheck:
-    """Каждый код — в ЧЗ: наш ли, «в обороте» ли, не в отгрузке ли, наша ли группа, подходит ли под отбор;
-    для упаковок, коробов и паллет — сколько штук выбудет и не входит ли в них другой код из списка."""
+    """Каждый код — в ЧЗ: наш ли, «в обороте» ли, не в отгрузке ли, наша ли группа, подходит ли под отбор,
+    до конца срока не больше 3 месяцев; для упаковок, коробов и паллет — сколько штук выбудет и не входит
+    ли в них другой код из списка."""
     say = progress or (lambda frac, text: None)
     res = WdCheck(inn=client.inn, criteria=criteria, pg=pg)
     seen: Dict[str, int] = {}
@@ -25030,6 +25044,8 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
             item.verdict = "Честный знак не назвал товарную группу"
         elif criteria is not None and criteria.mismatch(item.expiration, info.status_ex):
             item.verdict = "не подходит под отбор: " + criteria.mismatch(item.expiration, info.status_ex)
+        elif (shelf := wd_shelf_too_long(item.expiration)):
+            item.verdict = shelf
         else:
             item.ok = True
             item.verdict = "пойдёт в документ"
@@ -27746,6 +27762,10 @@ def run_selftest(args: List[str]) -> int:
         rec(f"01{gtu}21retird", "UNIT", status="RETIRED")
         rec(f"01{gtu}21shipng", "UNIT", statex="MOVING_BY_UD")
         rec(f"01{gtu}21water1", "UNIT", pg="water")
+        fresh = f"01{gtu}21fresh1"
+        rec(fresh, "UNIT")
+        records[fresh]["cisInfo"]["expirationDate"] = (
+            _add_months(datetime.now().date(), 4).strftime("%Y-%m-%d") + "T00:00:00Z")
 
         class FakeChz:
             token, thumb, inn = "selftest", "", ours
@@ -27754,11 +27774,14 @@ def run_selftest(args: List[str]) -> int:
                 return {c: records[c] for c in codes if c in records}
 
         check = withdrawal_check(FakeChz(), [box, group, units[0], f"01{gtu}21foreig", f"01{gtu}21retird",
-                                             f"01{gtu}21shipng", f"01{gtu}21water1", units[0]], pg="beer")
+                                             f"01{gtu}21shipng", f"01{gtu}21water1", units[0], fresh], pg="beer")
         sendable = sorted(i.source for i in check.to_send)
         water = next(i for i in check.items if i.source == f"01{gtu}21water1")
+        fresh_item = next(i for i in check.items if i.source == fresh)
         if sendable != [box] or check.duplicates != 1 or "выбрана" not in water.verdict:
             raise RuntimeError(f"проверка кодов на вывод неверна: {[(i.source, i.verdict) for i in check.items]}")
+        if fresh_item.ok or "больше 3" not in fresh_item.verdict:
+            raise RuntimeError(f"код с большим запасом срока не отсеян: {fresh_item.verdict}")
         if next(i for i in check.items if i.source == box).units != 6:
             raise RuntimeError("штуки в коробе посчитаны неверно")
         pos = wd_positions(check.items)
