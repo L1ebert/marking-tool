@@ -23,8 +23,8 @@
                       Срок годности каждого из Честного знака: меньше 3 месяцев — красным, меньше 6 —
                       жёлтым; отбор, в том числе «Вид» — всё вместе, только штуки или только упаковки;
                       Excel со сводкой по товару и сроку, число в боковом меню;
-                      выведенные из оборота и списанные в таблице кодов не показываются
-                      (их число — над таблицей; сами коды — «Показать» → «выведены из оборота»);
+                      выведенные из оборота, списанные и расформированные в таблице кодов не показываются
+                      (их число — над таблицей; выведенные — «Показать» → «выведены из оборота»);
                       вкладка «Остатки» — штуки и упаковки по товару на балансе ЧЗ;
                       кнопка «Вывести из оборота…» передаёт коды на страницу вывода;
   • Вывод из оборота — документ «Вывод из оборота» (LK_RECEIPT): причина, номер по порядку,
@@ -549,10 +549,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.19"
+APP_VERSION = "4.9.20"
 WHATS_NEW = (
-    "«Загрузить вручную» снова просто берёт файл выгрузки с компьютера, без вопроса о группе.",
-    "Группу спрашивает только «Обновить из Честного знака».",
+    "На «Сроках годности» расформированные коды в таблице больше не показываются.",
+    "Сколько их — написано над таблицей.",
 )
 
 if IS_FROZEN:
@@ -23283,6 +23283,8 @@ def _expiry_status(value: str) -> str:
         return "WRITTEN_OFF"
     if v in ("RETIRED", "ВЫБЫЛ") or v.startswith("ВЫБЫЛ") or ("ВЫВЕД" in v and "ОБОРОТ" in v):
         return "RETIRED"
+    if v in ("DISAGGREGATION", "DISAGGREGATED") or v.startswith("РАСФОРМИР"):
+        return "DISAGGREGATION"
     return v
 
 
@@ -23293,7 +23295,7 @@ def _expiry_status_cell(row: List[Any]) -> str:
         if not text or len(text) > 80:
             continue
         status = _expiry_status(text)
-        if status in ("INTRODUCED",) + EXPIRY_RETIRED:
+        if status in ("INTRODUCED", "DISAGGREGATION") + EXPIRY_RETIRED:
             return status
     return ""
 
@@ -23509,8 +23511,11 @@ class ExpiryStore:
     одним переименованием — прерванное обновление не портит прежний список."""
     COLS = ("cis", "pg", "kind", "gtin", "product", "status_ex", "parent", "expiration", "exp_src", "introduced",
             "production", "units_inside", "status")
-    ACTIVE_SQL = "IFNULL(status, '') NOT IN ('RETIRED', 'WRITTEN_OFF')"
+    ACTIVE_SQL = ("IFNULL(status, '') NOT IN ('RETIRED', 'WRITTEN_OFF', 'DISAGGREGATION', "
+                  "'DISAGGREGATED', 'РАСФОРМИРОВАН', 'Расформирован')")
     RETIRED_SQL = "IFNULL(status, '') IN ('RETIRED', 'WRITTEN_OFF')"
+    DISAGG_SQL = ("IFNULL(status, '') IN ('DISAGGREGATION', 'DISAGGREGATED', "
+                  "'РАСФОРМИРОВАН', 'Расформирован')")
     LEVEL_SQL = ("CASE WHEN expiration IS NULL OR length(expiration) < 10 THEN 'none' "
                  "WHEN expiration < :t THEN 'expired' WHEN expiration < :r THEN 'red' "
                  "WHEN expiration < :y THEN 'yellow' ELSE 'ok' END")
@@ -23677,6 +23682,7 @@ class ExpiryStore:
                 "SELECT COUNT(*) FROM codes WHERE status_ex IN ('WAIT_SHIPMENT', 'MOVING_BY_UD') AND "
                 + self.ACTIVE_SQL).fetchone()[0]
             retired = con.execute("SELECT COUNT(*) FROM codes WHERE " + self.RETIRED_SQL).fetchone()[0]
+            disaggregated = con.execute("SELECT COUNT(*) FROM codes WHERE " + self.DISAGG_SQL).fetchone()[0]
             levels: Counter = Counter()
             units: Counter = Counter()
             groups: Counter = Counter()
@@ -23702,7 +23708,7 @@ class ExpiryStore:
             con.close()
         return {"badge": int(badge), "levels": levels, "units": units, "groups": groups, "matched": int(matched),
                 "rows": rows, "shipping": int(shipping), "inside": inside, "inside_matched": int(inside_matched or 0),
-                "retired": int(retired)}
+                "retired": int(retired), "disaggregated": int(disaggregated)}
 
     def balances(self, pgs: Sequence[str], needle: str = "") -> List[Dict[str, Any]]:
         """Остаток по товару (GTIN и группа): штуки и упаковки в обороте, из них в отгрузке,
@@ -23828,7 +23834,7 @@ def _stage_rows(rows, pg: str, inn: str, con, counts: Counter, say: Callable[[fl
             if "file_no_status" not in counts:
                 counts["file_no_status"] = 1
             status = _expiry_status_cell(row)
-        if status not in ("", "INTRODUCED") + EXPIRY_RETIRED:
+        if status not in ("", "INTRODUCED", "DISAGGREGATION") + EXPIRY_RETIRED:
             counts["not_introduced"] += 1
             continue
         owner = col(row, "owner")
@@ -23849,6 +23855,8 @@ def _stage_rows(rows, pg: str, inn: str, con, counts: Counter, say: Callable[[fl
         exp = _expiry_date(col(row, "expiration"))
         if status in EXPIRY_RETIRED:
             counts["retired"] += 1
+        elif status == "DISAGGREGATION":
+            counts["disaggregated"] += 1
         batch.append((code, row_pg, kind, gtin, col(row, "product"), _status_ex_code(col(row, "status_ex")),
                       col(row, "parent"), exp,
                       "ЧЗ" if exp else "", _expiry_date(col(row, "introduced")),
@@ -24102,12 +24110,14 @@ def _stage_info(client: "ChzClient", con, counts: Counter, say: Callable[[float,
                 counts["not_found"] += 1
                 deletes.append((code,))
                 continue
-            if info.status not in ("INTRODUCED",) + EXPIRY_RETIRED:
+            if info.status not in ("INTRODUCED", "DISAGGREGATION") + EXPIRY_RETIRED:
                 counts["not_introduced"] += 1
                 deletes.append((code,))
                 continue
             if info.status in EXPIRY_RETIRED:
                 counts["retired"] += 1
+            elif info.status == "DISAGGREGATION":
+                counts["disaggregated"] += 1
             if inn and info.owner_inn and info.owner_inn != inn:
                 counts["not_ours"] += 1
                 deletes.append((code,))
@@ -25009,7 +25019,8 @@ class ExpiryTab(ttk.Frame):
     @staticmethod
     def _state_text(row: ExpiryRow) -> str:
         life = {"RETIRED": "Выведен из оборота", "WRITTEN_OFF": "Списан",
-                "INTRODUCED": "В обороте"}.get(row.status, "") or CHZ_STATUS_RU.get(row.status, "")
+                "INTRODUCED": "В обороте", "DISAGGREGATION": "Расформирован"}.get(row.status, "") \
+            or CHZ_STATUS_RU.get(row.status, "")
         extra = CHZ_STATUS_EX_RU.get(row.status_ex, row.status_ex)
         return ", ".join(p for p in (life, extra) if p) or "—"
 
@@ -25053,6 +25064,8 @@ class ExpiryTab(ttk.Frame):
         if q.get("retired") and f["show"] != "retired":
             text += (f"  Выведены из оборота: {q['retired']} — в таблице не показаны "
                      "(«Показать» → «выведены из оборота»).")
+        if q.get("disaggregated"):
+            text += f"  Расформированы: {q['disaggregated']} — в таблице не показаны."
         if q.get("shipping"):
             text += (f"  В отгрузке (ждут приёмки покупателем): {q['shipping']} — "
                      + ("не считаются." if f["hide_ship"] else "считаются вместе со всеми."))
@@ -28923,8 +28936,26 @@ def run_selftest(args: List[str]) -> int:
                     or q_all["rows"][0].pg != "beer" or q_all["rows"][0].kind != "G":
                 raise RuntimeError(f"выгрузка ЛК (упаковки) прочитана неверно: {q_all['matched']}, "
                                    f"{q_all['inside_matched']}, {q_own['matched']}, {q_all['shipping']}")
+        if _expiry_status("Расформирован") != "DISAGGREGATION" or _expiry_status("DISAGGREGATION") != "DISAGGREGATION":
+            raise RuntimeError("статус «Расформирован» не узнан")
+        con = store.connect()
+        try:
+            row = con.execute("SELECT cis FROM codes LIMIT 1").fetchone()
+            hidden = row[0] if row else ""
+            if hidden:
+                con.execute("UPDATE codes SET status='DISAGGREGATION' WHERE cis=?", (hidden,))
+                con.commit()
+        finally:
+            con.close()
+        if hidden:
+            q = store.query(bounds)
+            q_ret = store.query(bounds, show="retired")
+            if (any(r.cis == hidden for r in q["rows"]) or any(r.cis == hidden for r in q_ret["rows"])
+                    or q.get("disaggregated") != 1):
+                raise RuntimeError("расформированный код виден в таблице")
         return ("выгрузка, постраничный путь и файл из ЛК: чужие и в отгрузке отсеяны, выведенные из оборота "
-                "в общем списке не показаны, дата по Москве, штук в упаковке по составу, отбор по сроку")
+                "и расформированные в общем списке не показаны, дата по Москве, штук в упаковке по составу, "
+                "отбор по сроку")
 
     def withdraw_check():
         """Вывод из оборота: проверка кодов (чужой, выбывший, в отгрузке, вложенный в короб из списка), штуки
