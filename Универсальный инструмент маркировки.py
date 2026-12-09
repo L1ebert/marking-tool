@@ -35,7 +35,8 @@
                       и срок годности каждого из Честного знака: меньше 3 месяцев — красным, меньше 6 —
                       жёлтым; отбор, в том числе «Вид» — всё вместе, только штуки или только упаковки;
                       Excel со сводкой по товару и сроку, число в боковом меню;
-                      из файла ЛК пункт «Показать» → «выведены из оборота» (списанные и выбывшие);
+                      выведенные из оборота и списанные в таблице кодов не показываются
+                      (их число — над таблицей; сами коды — «Показать» → «выведены из оборота»);
                       вкладка «Остатки» — штуки и упаковки по товару на балансе ЧЗ;
                       кнопка «Вывести из оборота…» передаёт коды на страницу вывода;
   • Вывод из оборота — документ «Вывод из оборота» (LK_RECEIPT): причина, номер по порядку,
@@ -558,10 +559,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.13"
+APP_VERSION = "4.9.14"
 WHATS_NEW = (
-    "Программа сама смотрит новые версии на GitHub и предлагает обновиться.",
-    "«Вывод из оборота» → «Отправленные документы»: по старому документу можно сохранить выписку в PDF.",
+    "«Сроки годности»: таблица кодов не показывает выведенные из оборота и списанные.",
+    "Их число написано над таблицей. Сами коды — в «Показать» → «выведены из оборота».",
 )
 
 if IS_FROZEN:
@@ -23515,7 +23516,7 @@ class ExpiryStore:
             cond.append(self.SHIP_SQL)
         if show == "retired":
             cond.append(self.RETIRED_SQL)
-        elif show != "all":       # «все коды» — и в обороте, и выведенные, как в загруженном файле
+        else:                      # «все коды» и цвет срока — только в обороте; выведенные отдельным пунктом
             cond.append(self.ACTIVE_SQL)
         kind, a, b = exp_filter        # «Годен до»: дата, день-месяц любого года, месяц, период
         if kind == "date":
@@ -24687,7 +24688,7 @@ class ExpiryTab(ttk.Frame):
             return
         self.meta = self.store.meta()
         if self.meta and self.meta.get("source_file"):
-            self.show_var.set("все коды")          # файл целиком, вместе с выведенными из оборота
+            self.show_var.set("все коды")          # рабочий список: в обороте, без выведенных
         self.refill()
         c = res.counts
         skipped = [f"{label}: {c[k]}" for k, label in (("not_ours", "чужие"), ("not_introduced", "не в обороте"),
@@ -24698,7 +24699,7 @@ class ExpiryTab(ttk.Frame):
                else f"Получено из Честного знака {self._when(res.refreshed)}")
         retired_n = int(c.get("retired") or 0)
         self.status.configure(text=f"{src}: в обороте {res.total - retired_n}"
-                                   + (f", выведены из оборота {retired_n}" if retired_n else "")
+                                   + (f", выведены из оборота {retired_n} (в таблице не показаны)" if retired_n else "")
                                    + (f"; отсеяно — {', '.join(skipped)}" if skipped else "")
                                    + ". " + " ".join(res.notes))
         if auto:
@@ -24825,8 +24826,7 @@ class ExpiryTab(ttk.Frame):
         unknown = total - n_units - n_groups
         inside = q.get("inside") or Counter()
         n_inside = sum(inside.values())
-        head = ("Выведены из оборота" if f["show"] == "retired" else
-                "Кодов в списке" if f["show"] == "all" and q.get("retired") else "Кодов в обороте")
+        head = "Выведены из оборота" if f["show"] == "retired" else "Кодов в обороте"
         parts = [f"{head}: {total} (штук {n_units}, упаковок {n_groups}"
                  + (f" — в них штук по составу {n_inside}" if n_inside else "")
                  + (f", вид не указан: {unknown}" if unknown else "") + ")"]
@@ -24841,7 +24841,8 @@ class ExpiryTab(ttk.Frame):
         parts.append(f"без срока в ЧЗ: {levels['none']}" if levels["none"] else "")
         text = "; ".join(p for p in parts if p) + "."
         if q.get("retired") and f["show"] != "retired":
-            text += f"  Выведены из оборота: {q['retired']} — пункт «Показать»."
+            text += (f"  Выведены из оборота: {q['retired']} — в таблице не показаны "
+                     "(«Показать» → «выведены из оборота»).")
         if q.get("shipping"):
             text += (f"  В отгрузке (ждут приёмки покупателем): {q['shipping']} — "
                      + ("не считаются." if f["hide_ship"] else "считаются вместе со всеми."))
@@ -28571,7 +28572,7 @@ def run_selftest(args: List[str]) -> int:
             retired = store.query(bounds, show="retired")
             shown = store.query(bounds)
             if (res.total != 3 or len(rows) != 1 or rows[0].expiration != "2027-01-15" or rows[0].gtin != gt_u
-                    or rows[0].kind != "U" or retired["matched"] != 2 or shown["matched"] != 3
+                    or rows[0].kind != "U" or retired["matched"] != 2 or shown["matched"] != 1
                     or {r.status for r in retired["rows"]} != {"RETIRED"}):
                 raise RuntimeError(f"файл из ЛК прочитан неверно: {res.total}, {[r.as_tuple() for r in rows]}, "
                                    f"{retired['matched']}, {shown['matched']}")
@@ -28594,7 +28595,7 @@ def run_selftest(args: List[str]) -> int:
                 raise RuntimeError(f"выгрузка ЛК (упаковки) прочитана неверно: {q_all['matched']}, "
                                    f"{q_all['inside_matched']}, {q_own['matched']}, {q_all['shipping']}")
         return ("выгрузка, постраничный путь и файл из ЛК: чужие и в отгрузке отсеяны, выведенные из оборота "
-                "отдельным пунктом, дата по Москве, штук в упаковке по составу, отбор по сроку")
+                "в общем списке не показаны, дата по Москве, штук в упаковке по составу, отбор по сроку")
 
     def withdraw_check():
         """Вывод из оборота: проверка кодов (чужой, выбывший, в отгрузке, вложенный в короб из списка), штуки
