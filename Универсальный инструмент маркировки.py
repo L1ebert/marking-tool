@@ -71,7 +71,9 @@
                       и сохранение документа в JSON без отправки.
 
 Оформление: боковое меню по группам (сворачивается до значков, Ctrl+Tab — следующая страница),
-светлая и тёмная темы или «как в Windows» (переключаются на лету, пункт «Тема» внизу меню).
+светлая и тёмная темы или «как в Windows» (переключаются на лету, пункт «Настройки» внизу меню).
+Там же размер окна: автоматически под экран или свой. На небольшом разрешении программа
+сама уменьшает масштаб, чтобы окно открывалось целиком, а не уходило за край.
 
 Библиотеки ставятся автоматически при первом запуске (нужен интернет) в папку
 ~/.universal_tools_app/python_packages, права администратора не нужны.
@@ -559,10 +561,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.14"
+APP_VERSION = "4.9.15"
 WHATS_NEW = (
-    "«Сроки годности»: таблица кодов не показывает выведенные из оборота и списанные.",
-    "Их число написано над таблицей. Сами коды — в «Показать» → «выведены из оборота».",
+    "При каждом запуске программа смотрит GitHub и предлагает обновиться, если версия новее.",
+    "«Настройки»: тема и размер окна — автоматически под экран или свой.",
 )
 
 if IS_FROZEN:
@@ -582,8 +584,10 @@ UPDATE_REPO = "L1ebert/marking-tool"
 UPDATE_API = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 UPDATE_PAGE = f"https://github.com/{UPDATE_REPO}/releases"
 UPDATE_STATE = APP_HOME / "update_check.json"
-UPDATE_INTERVAL_SEC = 6 * 3600
+UPDATE_INTERVAL_SEC = 6 * 3600   # оставлено для ручной проверки «давно ли смотрели»; запуск проверяет всегда
 PROGRAM_FILE_NAME = "Универсальный инструмент маркировки.py"
+UI_DESIGN_W, UI_DESIGN_H = 1420, 860   # размер окна, под который свёрстаны страницы, при масштабе 1
+UI_SCALE_MIN, UI_SCALE_MAX = 70, 150   # свой размер в «Настройках», проценты от обычного
 NOTES_FILE_NAME = "Прочитай меня.txt"
 
 
@@ -718,6 +722,102 @@ def update_check_due(now: Optional[datetime] = None) -> bool:
     except ValueError:
         return True
     return ((now or datetime.now()) - then).total_seconds() >= UPDATE_INTERVAL_SEC
+
+
+def screen_work_area(root) -> Tuple[int, int, int, int]:
+    """(x, y, ширина, высота) экрана без панели задач. Если спросить нельзя — весь экран."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            rect = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
+                width, height = int(rect.right - rect.left), int(rect.bottom - rect.top)
+                if width >= 320 and height >= 240:
+                    return int(rect.left), int(rect.top), width, height
+        except Exception:
+            pass
+    try:
+        width, height = int(root.winfo_screenwidth()), int(root.winfo_screenheight())
+        if width >= 320 and height >= 240:
+            return 0, 0, width, max(240, height - 48)   # место под панель, если её размер не спросить
+    except Exception:
+        pass
+    return 0, 0, 1280, 800
+
+
+def ui_scale(dpi: float, work_w: int, work_h: int) -> float:
+    """Масштаб оформления. На крупном экране — как у Windows (точек на дюйм). На небольшом — меньше,
+    чтобы окно 1420×860 влезло целиком, а не ушло за край."""
+    try:
+        dpi = float(dpi)
+    except (TypeError, ValueError):
+        dpi = 1.0
+    if dpi < 0.5:
+        dpi = 1.0
+    avail_w = max(1, int(work_w) - 16)
+    avail_h = max(1, int(work_h) - 16)
+    fit = min(avail_w / UI_DESIGN_W, avail_h / UI_DESIGN_H)
+    return min(3.0, max(0.4, min(dpi, fit)))
+
+
+def ui_scale_choice(ui: Optional[Dict[str, Any]]) -> Tuple[str, int]:
+    """Настройка размера → («auto» или «custom», проценты 70–150)."""
+    mode, pct = "auto", 100
+    if isinstance(ui, dict):
+        if str(ui.get("scale") or "") == "custom":
+            mode = "custom"
+        try:
+            pct = int(round(float(ui.get("scale_pct"))))
+        except (TypeError, ValueError):
+            pct = 100
+    return mode, min(UI_SCALE_MAX, max(UI_SCALE_MIN, pct))
+
+
+def resolve_ui_scale(dpi: float, work_w: int, work_h: int, ui: Optional[Dict[str, Any]] = None) -> float:
+    """Масштаб при запуске. «Автоматически» — чтобы окно влезло. «Свой» — проценты от обычного размера экрана."""
+    auto = ui_scale(dpi, work_w, work_h)
+    mode, pct = ui_scale_choice(ui)
+    if mode != "custom":
+        return auto
+    try:
+        dpi_k = float(dpi)
+    except (TypeError, ValueError):
+        dpi_k = 1.0
+    if dpi_k < 0.5:
+        dpi_k = 1.0
+    return min(3.0, max(0.4, dpi_k * pct / 100.0))
+
+
+def clamp_window(win) -> None:
+    """Если окно больше рабочей области или вылезло за край — уменьшить и сдвинуть внутрь экрана."""
+    try:
+        if str(win.state()) == "zoomed":
+            return
+        win.update_idletasks()
+        left, top, work_w, work_h = screen_work_area(win)
+        if work_w < 320 or work_h < 240:
+            return
+        width, height = int(win.winfo_width()), int(win.winfo_height())
+        if width < 50:
+            width = int(win.winfo_reqwidth())
+        if height < 50:
+            height = int(win.winfo_reqheight())
+        width, height = min(max(width, 1), work_w), min(max(height, 1), work_h)
+        x, y = int(win.winfo_x()), int(win.winfo_y())
+        if (x < left or y < top or x + width > left + work_w + 2 or y + height > top + work_h + 2
+                or int(win.winfo_width()) > work_w or int(win.winfo_height()) > work_h):
+            x = min(max(x, left), left + work_w - width)
+            y = min(max(y, top), top + work_h - height)
+            win.geometry(f"{width}x{height}+{x}+{y}")
+        try:
+            mw, mh = win.minsize()
+            if mw > work_w or mh > work_h:
+                win.minsize(min(int(mw), work_w), min(int(mh), work_h))
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 def should_offer_update(remote: str, local: str = APP_VERSION, skipped: str = "") -> bool:
@@ -3825,6 +3925,13 @@ def _icon_image(name: str, size: int, color: str):
         line((3, 11.2), (21, 3.6), (16.6, 20.4), (11.2, 14.6), (3, 11.2))
         line((11.2, 14.6), (21, 3.6))
         line((11.2, 14.6), (11.2, 19.8), (13.8, 17.2))
+    elif name == "sliders":        # настройки: три ползунка
+        line((4, 7), (20, 7))
+        line((4, 12), (20, 12))
+        line((4, 17), (20, 17))
+        circle(9, 7, 2.2, filled=True)
+        circle(15, 12, 2.2, filled=True)
+        circle(8, 17, 2.2, filled=True)
     elif name == "inbox":          # приёмка: стрелка в лоток
         line((12, 2.8), (12, 11.4))
         line((8.4, 7.9), (12, 11.6), (15.6, 7.9))
@@ -3906,7 +4013,7 @@ class Theme:
         return self.name == "dark"
 
     def setup(self, root, k: float = 1.0, mode: str = "light") -> None:
-        self.root, self.k = root, max(1.0, float(k))
+        self.root, self.k = root, min(3.0, max(0.4, float(k)))
         self.style = ttk.Style(root)
         if "clam" in self.style.theme_names():
             self.style.theme_use("clam")
@@ -4493,8 +4600,10 @@ class Theme:
 
     def _on_map(self, widget) -> None:
         try:
-            if self.dark and isinstance(widget, tk.Toplevel) and not widget.wm_overrideredirect():
-                self.titlebar(widget)
+            if isinstance(widget, tk.Toplevel) and not widget.wm_overrideredirect():
+                if self.dark:
+                    self.titlebar(widget)
+                widget.after_idle(lambda w=widget: clamp_window(w))
         except Exception:
             pass
 
@@ -27124,7 +27233,7 @@ class NavItem(_CanvasBase):
 
 
 class Sidebar(_TkFrameBase):
-    """Боковое меню: страницы по группам, тема, «О программе», сворачивание до значков."""
+    """Боковое меню: страницы по группам, настройки, «О программе», сворачивание до значков."""
 
     def __init__(self, master, app):
         super().__init__(master, bg=THEME.color("side"), highlightthickness=0, bd=0)
@@ -27152,10 +27261,10 @@ class Sidebar(_TkFrameBase):
         self.bottom.pack(side="bottom", fill="x", pady=(0, s(10)))
         self.sep = tk.Frame(self.bottom, height=1, bg=THEME.color("divider"))
         self.sep.pack(fill="x", padx=s(14), pady=(0, s(6)))
-        self.item_theme = NavItem(self.bottom, self, "", "sun", self.theme_menu)
+        self.item_settings = NavItem(self.bottom, self, "Настройки", "sliders", app.show_settings)
         self.item_about = NavItem(self.bottom, self, "О программе", "info", app.show_about)
         self.item_collapse = NavItem(self.bottom, self, "", "chevron_left", self.toggle_compact)
-        for item in (self.item_theme, self.item_about, self.item_collapse):
+        for item in (self.item_settings, self.item_about, self.item_collapse):
             item.pack(fill="x")
 
         self.nav = tk.Frame(self, bg=THEME.color("side"))
@@ -27173,7 +27282,6 @@ class Sidebar(_TkFrameBase):
                 self.items[key] = item
                 first = first or item
             self.groups.append((label, line, first))
-        self.theme_var = tk.StringVar(value=THEME.mode)
         self.bind("<Configure>", self._on_resize, add="+")
         THEME.listen(self.recolor)
         self.apply_mode()
@@ -27217,13 +27325,12 @@ class Sidebar(_TkFrameBase):
                 line.pack(fill="x", padx=s(18), pady=(s(5), s(4)), before=first)
         self.item_collapse.update_item(text="Развернуть меню" if self.compact else "Свернуть меню",
                                        icon="chevron_right" if self.compact else "chevron_left")
-        self.item_theme.update_item(text=f"Тема: {THEME_NAMES.get(THEME.mode, '').lower()}",
-                                    icon="moon" if THEME.dark else "sun")
+        self.item_settings.update_item(text="Настройки", icon="sliders")
         for item in self.all_items():
             item.redraw()
 
     def all_items(self) -> List[NavItem]:
-        return list(self.items.values()) + [self.item_theme, self.item_about, self.item_collapse]
+        return list(self.items.values()) + [self.item_settings, self.item_about, self.item_collapse]
 
     def recolor(self):
         side = THEME.color("side")
@@ -27249,19 +27356,6 @@ class Sidebar(_TkFrameBase):
         self.apply_mode()
         self.after_idle(self._on_resize)
 
-    def theme_menu(self):
-        menu = tk.Menu(self, tearoff=0)
-        self.theme_var.set(THEME.mode)
-        for mode, label in THEME_NAMES.items():
-            if mode == "system" and sys.platform != "win32":
-                continue
-            menu.add_radiobutton(label=label, value=mode, variable=self.theme_var,
-                                 command=lambda m=mode: self.app.set_theme(m))
-        item = self.item_theme
-        try:
-            menu.tk_popup(item.winfo_rootx() + item.winfo_width() - THEME.s(8), item.winfo_rooty())
-        finally:
-            menu.grab_release()
 
 
 class PageHeader(ttk.Frame):
@@ -27303,8 +27397,11 @@ class MainApp:
     def __init__(self, root, dnd=None, initial_files: Optional[List[str]] = None):
         self.root = root
         self.dnd = dnd
-        self.k = max(1.0, root.winfo_fpixels("1i") / 96.0)
         self.settings = load_settings()
+        ui = self.settings.get("ui") if isinstance(self.settings.get("ui"), dict) else {}
+        self.ui_scale_mode, self.ui_scale_pct = ui_scale_choice(ui)
+        _left, _top, work_w, work_h = screen_work_area(root)
+        self.k = resolve_ui_scale(root.winfo_fpixels("1i") / 96.0, work_w, work_h, ui)
         self.pool_manager = PoolManager()
         self.journal = Journal(JOURNAL_FILE)
         self.accept_cache = AcceptCache(ACCEPT_CACHE_FILE)
@@ -27318,7 +27415,7 @@ class MainApp:
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         if initial_files:
             root.after(250, lambda: self.scanner_tab.start(initial_files))
-        root.after(4000, lambda: self.check_for_update(manual=False))
+        root.after(1500, lambda: self.check_for_update(manual=False))
 
     def px(self, v) -> int:
         return int(round(v * self.k))
@@ -27339,10 +27436,18 @@ class MainApp:
     def build_ui(self):
         r = self.root
         r.title(f"{APP_TITLE} {APP_VERSION}")
-        width = min(self.px(1420), r.winfo_screenwidth() - 40)
-        height = min(self.px(860), r.winfo_screenheight() - 80)
-        r.geometry(f"{width}x{height}")
-        r.minsize(min(self.px(1000), width), min(self.px(600), height))
+        left, top, work_w, work_h = screen_work_area(r)
+        width = min(self.px(UI_DESIGN_W), max(320, work_w))
+        height = min(self.px(UI_DESIGN_H), max(240, work_h))
+        x = left + max(0, (work_w - width) // 2)
+        y = top + max(0, (work_h - height) // 2)
+        r.geometry(f"{width}x{height}+{x}+{y}")
+        r.minsize(min(self.px(880), width), min(self.px(520), height))
+        try:
+            r.maxsize(max(width, work_w), max(height, work_h))
+        except tk.TclError:
+            pass
+        r.after(400, self._keep_on_screen)
         shell = ttk.Frame(r)
         shell.pack(fill="both", expand=True)
         main = ttk.Frame(shell)
@@ -27441,6 +27546,93 @@ class MainApp:
         self.settings.setdefault("ui", {})["theme"] = THEME.mode
         self.sidebar.apply_mode()
         self.root.after(1000, THEME.save_cache)
+
+    def show_settings(self):
+        """Тема — сразу. Размер окна запоминается и применяется при следующем открытии."""
+        s = THEME.s
+        win = tk.Toplevel(self.root)
+        win.title("Настройки")
+        win.transient(self.root)
+        win.resizable(False, False)
+        body = ttk.Frame(win, padding=(s(20), s(16), s(20), s(14)))
+        body.pack(fill="both", expand=True)
+
+        ttk.Label(body, text="Тема", style="Section.TLabel").pack(anchor="w")
+        theme = tk.StringVar(value=THEME.mode)
+        row = ttk.Frame(body)
+        row.pack(anchor="w", pady=(s(6), s(14)))
+        for mode, label in THEME_NAMES.items():
+            if mode == "system" and sys.platform != "win32":
+                continue
+            ttk.Radiobutton(row, text=label, value=mode, variable=theme,
+                            command=lambda m=mode: self.set_theme(m)).pack(side="left", padx=(0, s(14)))
+
+        ttk.Label(body, text="Размер окна", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(body, text="Автоматически — под этот экран, окно открывается целиком. "
+                             "Свой размер — крупнее или мельче, как удобнее.",
+                  wraplength=s(460), justify="left").pack(anchor="w", pady=(s(4), s(8)))
+        scale_mode = tk.StringVar(value=self.ui_scale_mode)
+        pct = tk.IntVar(value=int(self.ui_scale_pct))
+        pct_label = tk.StringVar(value=f"{int(self.ui_scale_pct)}%")
+
+        def sync_scale(*_a):
+            custom = scale_mode.get() == "custom"
+            state = "normal" if custom else "disabled"
+            slider.configure(state=state)
+            pct_label.set(f"{int(round(float(pct.get())))}%")
+
+        def on_slide(value):
+            pct.set(int(round(float(value))))
+            sync_scale()
+
+        modes = ttk.Frame(body)
+        modes.pack(anchor="w")
+        ttk.Radiobutton(modes, text="Автоматически", value="auto", variable=scale_mode,
+                        command=sync_scale).pack(anchor="w")
+        custom_row = ttk.Frame(body)
+        custom_row.pack(anchor="w", fill="x", pady=(s(4), 0))
+        ttk.Radiobutton(custom_row, text="Свой размер", value="custom", variable=scale_mode,
+                        command=sync_scale).pack(side="left")
+        slider = ttk.Scale(custom_row, from_=UI_SCALE_MIN, to=UI_SCALE_MAX, orient="horizontal",
+                           length=s(220), command=on_slide)
+        slider.set(int(self.ui_scale_pct))
+        slider.pack(side="left", padx=(s(10), s(8)))
+        ttk.Label(custom_row, textvariable=pct_label, width=5).pack(side="left")
+        ttk.Label(body, text="100% — обычный размер. Меньше — мельче, больше — крупнее. "
+                             "Свой размер откроется, когда программу запустить заново.",
+                  style="Muted.TLabel", wraplength=s(460), justify="left").pack(anchor="w", pady=(s(8), s(14)))
+        sync_scale()
+
+        def apply():
+            mode = "custom" if scale_mode.get() == "custom" else "auto"
+            chosen = min(UI_SCALE_MAX, max(UI_SCALE_MIN, int(round(float(pct.get())))))
+            changed = mode != self.ui_scale_mode or (mode == "custom" and chosen != int(self.ui_scale_pct))
+            self.ui_scale_mode, self.ui_scale_pct = mode, chosen
+            ui = self.settings.setdefault("ui", {})
+            ui["scale"], ui["scale_pct"] = mode, chosen
+            ui["theme"] = THEME.mode
+            win.destroy()
+            if not changed:
+                return
+            _x, _y, work_w, work_h = screen_work_area(self.root)
+            new_k = resolve_ui_scale(self.root.winfo_fpixels("1i") / 96.0, work_w, work_h, ui)
+            if abs(new_k - self.k) < 0.01:
+                return
+            if messagebox is not None and messagebox.askyesno(
+                    APP_TITLE, "Размер запомнен. Открыть программу заново, чтобы он применился?",
+                    parent=self.root):
+                self._relaunch()
+
+        bar = ttk.Frame(body)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Готово", style="Accent.TButton", command=apply).pack(side="right")
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+        try:
+            win.grab_set()
+        except tk.TclError:
+            pass
+        win.focus_set()
 
     def _on_theme(self):
         self.side_border.configure(bg=THEME.color("side_border"))
@@ -27694,11 +27886,14 @@ class MainApp:
             handler(paths)
         return getattr(event, "action", "copy")
 
+    def _keep_on_screen(self):
+        """После раскладки виджетов окно иногда становится выше экрана — вернуть его в рабочую область."""
+        clamp_window(self.root)
+
     def check_for_update(self, manual: bool = False):
-        """Смотрит последний выпуск на GitHub. Сама — не чаще раза в несколько часов и без окна, если версии нет."""
+        """При каждом запуске смотрит последний выпуск на GitHub. Если версии новее нет или нет сети —
+        молчит. «Позже» не спрашивает про эту же версию ещё раз."""
         if getattr(self, "_update_busy", False):
-            return
-        if not manual and not update_check_due():
             return
         self._update_busy = True
 
@@ -27817,7 +28012,12 @@ class MainApp:
             data = dict(self.settings)
             data.update({key: tab.collect_settings() for key, tab in self._tabs().items()})
             data["active_tab"] = self.notebook.index(self.notebook.select())
-            data["ui"] = {"theme": THEME.mode, "compact": bool(self.sidebar.compact)}
+            ui = data.get("ui") if isinstance(data.get("ui"), dict) else {}
+            ui["theme"] = THEME.mode
+            ui["compact"] = bool(self.sidebar.compact)
+            ui["scale"] = self.ui_scale_mode
+            ui["scale_pct"] = int(self.ui_scale_pct)
+            data["ui"] = ui
             save_settings(data)
         except Exception as exc:
             log_event("close_error", error=str(exc))
@@ -28190,7 +28390,29 @@ def run_selftest(args: List[str]) -> int:
             raise RuntimeError("чужая версия в архиве не отклонена")
         return "4.9.13 новее 4.9.12; архив заменяет файл, который сейчас запущен"
 
+    def window_fit():
+        small = ui_scale(1.0, 1366, 768)
+        if not (0.8 < small < 1) or int(UI_DESIGN_W * small) > 1350 or int(UI_DESIGN_H * small) > 752:
+            raise RuntimeError(f"маленький экран не влез: {small}")
+        if ui_scale(1.5, 1366, 768) > small + 0.001:
+            raise RuntimeError("крупный масштаб Windows раздул окно больше экрана")
+        if abs(ui_scale(1.0, 3840, 2160) - 1) > 0.001:
+            raise RuntimeError("большой экран растянул интерфейс")
+        hidpi = ui_scale(1.5, 1920, 1080)
+        if hidpi > 1.5 or int(UI_DESIGN_H * hidpi) > 1064:
+            raise RuntimeError(f"1920×1080 при 150% не влез: {hidpi}")
+        if abs(resolve_ui_scale(1.0, 1366, 768, {"scale": "auto", "scale_pct": 150}) - small) > 0.001:
+            raise RuntimeError("автоматический размер не должен слушаться процентов")
+        if abs(resolve_ui_scale(1.0, 1366, 768, {"scale": "custom", "scale_pct": 100}) - 1) > 0.001:
+            raise RuntimeError("свой размер 100% — это обычный, не ужатый")
+        if abs(resolve_ui_scale(1.0, 1366, 768, {"scale": "custom", "scale_pct": 80}) - 0.8) > 0.001:
+            raise RuntimeError("свой размер 80% посчитан неверно")
+        if ui_scale_choice({"scale": "custom", "scale_pct": 10}) != ("custom", UI_SCALE_MIN):
+            raise RuntimeError("слишком мелкий размер не ограничен")
+        return f"1366×768 → {small:.2f}; свой размер отдельно"
+
     step("обновление с GitHub: версия и замена файла", update_offer)
+    step("окно по размеру экрана", window_fit)
     step("библиотеки", libs)
     step("окна (tkinter)", tk_check)
     step("печать DataMatrix и проверка чтения", datamatrix)
