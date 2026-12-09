@@ -33,7 +33,8 @@
                       строках; подпись покупателя из архива ЭДО — «УПД уже принят …»;
   • Сроки годности  — все коды организации «в обороте» (штуки и групповые упаковки) по товарным группам
                       и срок годности каждого из Честного знака: меньше 3 месяцев — красным, меньше 6 —
-                      жёлтым; отбор, Excel со сводкой по товару и сроку, число в боковом меню;
+                      жёлтым; отбор, в том числе «Вид» — всё вместе, только штуки или только упаковки;
+                      Excel со сводкой по товару и сроку, число в боковом меню;
                       из файла ЛК пункт «Показать» → «выведены из оборота» (списанные и выбывшие);
                       вкладка «Остатки» — штуки и упаковки по товару на балансе ЧЗ;
                       кнопка «Вывести из оборота…» передаёт коды на страницу вывода;
@@ -553,10 +554,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.9"
+APP_VERSION = "4.9.10"
 WHATS_NEW = (
+    "«Сроки годности»: список кодов можно сузить — только штуки, только упаковки или всё вместе.",
     "«Сроки годности» → «Остатки»: список позиций сохраняется в PDF — товар, GTIN, упаковки и штуки.",
-    "Выгрузка Честного знака со столбцом requestedCis читается, в том числе файл на несколько миллионов строк.",
 )
 
 if IS_FROZEN:
@@ -22646,6 +22647,7 @@ EXPIRY_LEVELS = [  # уровень, подпись, тег строки
     ("ok", "В норме", ""), ("none", "Срок не указан в ЧЗ", "none")]
 EXPIRY_SHOW = [("all", "все коды"), ("attention", "красные и жёлтые"), ("red", "только красные"),
                ("none", "без срока годности"), ("ok", "в норме"), ("retired", "выведены из оборота")]
+EXPIRY_KINDS = [("all", "всё вместе"), ("U", "только штуки"), ("G", "только упаковки")]
 EXPIRY_RETIRED = ("RETIRED", "WRITTEN_OFF")
 EXPIRY_PERIODS = [("all", "всё время"), ("year", "с начала года"), ("range", "период")]
 
@@ -23304,7 +23306,8 @@ class ExpiryStore:
     SHIP_SQL = "IFNULL(status_ex, '') NOT IN ('WAIT_SHIPMENT', 'MOVING_BY_UD')"
 
     def _where(self, show: str, date_from: str, date_to: str, needle: str,
-               hide_ship: bool = False, exp_filter: Tuple[str, str, str] = ("", "", "")) -> Tuple[str, List[str]]:
+               hide_ship: bool = False, exp_filter: Tuple[str, str, str] = ("", "", ""),
+               unit: str = "") -> Tuple[str, List[str]]:
         cond, extra = [], []
         if hide_ship:                  # отгружен / в движении по УПД, покупатель ещё не принял — по сути уже не наш
             cond.append(self.SHIP_SQL)
@@ -23335,15 +23338,17 @@ class ExpiryStore:
             extra.append("expiration >= :y")
         if needle:
             extra.append("(instr(pylower(cis), :n) > 0 OR instr(gtin, :n) > 0 OR instr(pylower(product), :n) > 0)")
+        if unit in ("U", "G"):          # «Вид»: только штуки или только упаковки; «всё вместе» — без условия
+            extra.append("kind = :uk")
         return " AND ".join(cond) or "1", extra
 
     def query(self, bounds: Tuple[str, str, str], show: str = "all", date_from: str = "", date_to: str = "",
               needle: str = "", limit: int = EXPIRY_SHOW_LIMIT, hide_ship: bool = False,
-              exp_filter: Tuple[str, str, str] = ("", "", "")) -> Dict[str, Any]:
+              exp_filter: Tuple[str, str, str] = ("", "", ""), unit: str = "") -> Dict[str, Any]:
         """Итоги, число в меню и первые limit строк по отбору (ранние сроки сверху)."""
-        period, extra = self._where(show, date_from, date_to, needle, hide_ship, exp_filter)
+        period, extra = self._where(show, date_from, date_to, needle, hide_ship, exp_filter, unit)
         params = {"t": bounds[0], "r": bounds[1], "y": bounds[2], "df": date_from, "dt": date_to,
-                  "n": needle.lower(), "ea": exp_filter[1], "eb": exp_filter[2]}
+                  "n": needle.lower(), "ea": exp_filter[1], "eb": exp_filter[2], "uk": unit}
         where = " AND ".join([period] + extra)
         con = self.connect()
         try:
@@ -23426,12 +23431,12 @@ class ExpiryStore:
 
     def iter_rows(self, bounds: Tuple[str, str, str], show: str = "all", date_from: str = "", date_to: str = "",
                   needle: str = "", limit: Optional[int] = None, hide_ship: bool = False,
-                  exp_filter: Tuple[str, str, str] = ("", "", "")):
+                  exp_filter: Tuple[str, str, str] = ("", "", ""), unit: str = ""):
         """Все строки по отбору — по одной (для Excel и копирования)."""
-        period, extra = self._where(show, date_from, date_to, needle, hide_ship, exp_filter)
+        period, extra = self._where(show, date_from, date_to, needle, hide_ship, exp_filter, unit)
         params = {"t": bounds[0], "r": bounds[1], "y": bounds[2], "df": date_from, "dt": date_to,
                   "n": needle.lower(), "lim": -1 if limit is None else int(limit), "ea": exp_filter[1],
-                  "eb": exp_filter[2]}
+                  "eb": exp_filter[2], "uk": unit}
         con = self.connect()
         try:
             for t in con.execute(f"SELECT {', '.join(self.COLS)} FROM codes WHERE {' AND '.join([period] + extra)} "
@@ -24276,6 +24281,15 @@ class ExpiryTab(ttk.Frame):
                            values=[label for _k, label in EXPIRY_SHOW])
         cmb.pack(side="left", padx=(6, 0))
         cmb.bind("<<ComboboxSelected>>", lambda e: self.refill())
+        ttk.Label(flt, text="Вид:").pack(side="left", padx=(14, 0))
+        self.unit_var = tk.StringVar(value=EXPIRY_KINDS[0][1])
+        cmb_unit = ttk.Combobox(flt, textvariable=self.unit_var, width=16, state="readonly",
+                                values=[label for _k, label in EXPIRY_KINDS])
+        cmb_unit.pack(side="left", padx=(6, 0))
+        cmb_unit.bind("<<ComboboxSelected>>", lambda e: self.refill())
+        Tooltip(cmb_unit, lambda: "«Всё вместе» — штуки и упаковки, как раньше. «Только штуки» — коды товара. "
+                                  "«Только упаковки» — групповые. Excel, копирование и вывод из оборота "
+                                  "берут то же, что видно в таблице. Вкладка «Остатки» не сужается.")
         ttk.Label(flt, text="Ввод в оборот:").pack(side="left", padx=(14, 0))
         self.period_var = tk.StringVar(value=EXPIRY_PERIODS[0][1])
         cmb = ttk.Combobox(flt, textvariable=self.period_var, width=14, state="readonly",
@@ -24544,7 +24558,8 @@ class ExpiryTab(ttk.Frame):
         return {"today": today, "red": red, "yellow": yellow, "bounds": expiry_bounds(today, red, yellow),
                 "show": self._key(self.show_var, EXPIRY_SHOW), "date_from": date_from, "date_to": date_to,
                 "needle": self.find_var.get().strip(), "hide_ship": bool(self.ship_var.get()),
-                "exp_filter": parse_expiry_filter(self.exp_var.get())}
+                "exp_filter": parse_expiry_filter(self.exp_var.get()),
+                "unit": self._key(self.unit_var, EXPIRY_KINDS)}
 
     def refill(self):
         """Отбор, подсветка, итог и число в меню — запросом к базе в фоне (в ЧЗ не ходит)."""
@@ -24562,7 +24577,7 @@ class ExpiryTab(ttk.Frame):
 
         def work(progress):
             return (self.store.query(f["bounds"], f["show"], f["date_from"], f["date_to"], f["needle"],
-                                     EXPIRY_SHOW_LIMIT, f["hide_ship"], f["exp_filter"]),
+                                     EXPIRY_SHOW_LIMIT, f["hide_ship"], f["exp_filter"], f["unit"]),
                     self.store.balances(pgs, f["needle"]), wd_written_off())
 
         def done(res):
@@ -24630,9 +24645,14 @@ class ExpiryTab(ttk.Frame):
                      + ("не считаются." if f["hide_ship"] else "считаются вместе со всеми."))
         if self.matched > len(self.shown):
             text += f"  В таблице первые {len(self.shown)} из {self.matched} (ранние сроки — сверху); все — в Excel."
-        elif f["show"] != "all" or f["needle"] or f["date_from"] or f["date_to"] or f["exp_filter"][0]:
+        elif (f["show"] != "all" or f["needle"] or f["date_from"] or f["date_to"] or f["exp_filter"][0]
+              or f["unit"] in ("U", "G")):
             text += f"  По отбору: {self.matched}" + (f" (штук внутри {q['inside_matched']})"
                                                       if q.get("inside_matched") else "") + "."
+        if f["unit"] == "U":
+            text += "  Показаны только штуки."
+        elif f["unit"] == "G":
+            text += "  Показаны только упаковки."
         if any(r.exp_src == "по вложенным" for r in self.shown):
             text += "  * — у упаковки нет своего срока в ЧЗ: самый ранний срок вложенных штук."
         meta = self.meta or {}
@@ -24794,7 +24814,8 @@ class ExpiryTab(ttk.Frame):
         def work(progress):
             return [r.cis for r in self.store.iter_rows(f["bounds"], f["show"], f["date_from"], f["date_to"],
                                                          f["needle"], limit=EXPIRY_COPY_LIMIT,
-                                                         hide_ship=f["hide_ship"], exp_filter=f["exp_filter"])]
+                                                         hide_ship=f["hide_ship"], exp_filter=f["exp_filter"],
+                                                         unit=f["unit"])]
 
         def done(codes):
             self.root.clipboard_clear()
@@ -24862,7 +24883,7 @@ class ExpiryTab(ttk.Frame):
         def work(progress):
             progress(-1.0, f"Сохраняю в Excel: 0 из {total}…")
             rows = self.store.iter_rows(f["bounds"], f["show"], f["date_from"], f["date_to"], f["needle"],
-                                        hide_ship=f["hide_ship"], exp_filter=f["exp_filter"])
+                                        hide_ship=f["hide_ship"], exp_filter=f["exp_filter"], unit=f["unit"])
             return write_expiry_xlsx(path, rows, f["today"], f["red"], f["yellow"], meta.get("refreshed", ""),
                                      meta.get("inn", ""),
                                      report=lambda n: progress(n / max(1, total), f"Сохраняю в Excel: {n} из {total}…"))
@@ -24885,6 +24906,8 @@ class ExpiryTab(ttk.Frame):
             parts.append(f"ввод в оборот {_ru_date(f['date_from']) or '…'}–{_ru_date(f['date_to']) or '…'}")
         if f["needle"]:
             parts.append(f"поиск «{f['needle']}»")
+        if f["unit"] in ("U", "G"):
+            parts.append(dict(EXPIRY_KINDS).get(f["unit"], f["unit"]))
         if f["hide_ship"]:
             parts.append("без кодов в отгрузке")
         parts.append(f"красный — меньше {f['red']} мес., жёлтый — меньше {f['yellow']} мес.")
@@ -24923,7 +24946,7 @@ class ExpiryTab(ttk.Frame):
         def work(progress):
             codes, pgs = [], Counter()
             for r in self.store.iter_rows(f["bounds"], f["show"], f["date_from"], f["date_to"], f["needle"],
-                                          hide_ship=f["hide_ship"], exp_filter=f["exp_filter"]):
+                                          hide_ship=f["hide_ship"], exp_filter=f["exp_filter"], unit=f["unit"]):
                 codes.append(r.cis)
                 pgs[r.pg] += 1
             return codes, pgs
@@ -24942,7 +24965,8 @@ class ExpiryTab(ttk.Frame):
     def collect_settings(self) -> Dict[str, Any]:
         return {"pgs": self._pgs(), "red": self.red_var.get(), "yellow": self.yellow_var.get(),
                 "hide_ship": bool(self.ship_var.get()), "exp_filter": self.exp_var.get(),
-                "show": self._key(self.show_var, EXPIRY_SHOW), "period": self._key(self.period_var, EXPIRY_PERIODS),
+                "show": self._key(self.show_var, EXPIRY_SHOW), "unit": self._key(self.unit_var, EXPIRY_KINDS),
+                "period": self._key(self.period_var, EXPIRY_PERIODS),
                 "from": self.from_var.get(), "to": self.to_var.get(), "auto": bool(self.auto_var.get()),
                 "last_dir": self.last_dir}
 
@@ -24954,7 +24978,8 @@ class ExpiryTab(ttk.Frame):
                          ("to", self.to_var)):
             if str(s.get(key) or "").strip():
                 var.set(str(s[key]))
-        for key, var, options in (("show", self.show_var, EXPIRY_SHOW), ("period", self.period_var, EXPIRY_PERIODS)):
+        for key, var, options in (("show", self.show_var, EXPIRY_SHOW), ("unit", self.unit_var, EXPIRY_KINDS),
+                                  ("period", self.period_var, EXPIRY_PERIODS)):
             label = dict(options).get(str(s.get(key) or ""))
             if label:
                 var.set(label)
@@ -27991,8 +28016,16 @@ def run_selftest(args: List[str]) -> int:
                 if rows[group].expiration != "2027-01-15" or rows[group].exp_src != "по вложенным":
                     raise RuntimeError(f"{how}: срок упаковки по вложенным штукам не определён")
                 q = store.query(bounds, show="attention")
+                only_u = store.query(bounds, unit="U")
+                only_g = store.query(bounds, unit="G")
                 if q["badge"] != 3 or q["matched"] != 3:
                     raise RuntimeError(f"{how}: итоги из базы неверны: {q['badge']}, {q['matched']}")
+                if (only_u["matched"] != 252 or only_g["matched"] != 1
+                        or any(r.kind != "U" for r in only_u["rows"])
+                        or any(r.kind != "G" for r in only_g["rows"])
+                        or store.query(bounds)["matched"] != 253):
+                    raise RuntimeError(f"{how}: отбор штук и упаковок неверен: "
+                                       f"{only_u['matched']}, {only_g['matched']}")
         finally:
             globals()["EXPIRY_DISPENSER_FIRST_WAIT"], globals()["EXPIRY_DISPENSER_POLL"] = waits
         write_expiry_xlsx(os.path.join(tmp, "expiry.xlsx"), store.iter_rows(bounds), datetime(2026, 11, 30).date(),
