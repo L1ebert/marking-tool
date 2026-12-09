@@ -25,6 +25,8 @@
                       Excel со сводкой по товару и сроку, число в боковом меню;
                       выведенные из оборота, списанные и расформированные в таблице кодов не показываются
                       (их число — над таблицей; выведенные — «Показать» → «выведены из оборота»);
+                      после входа статусы уже загруженных кодов сверяются сами, полная выгрузка —
+                      если прошлой больше 3 суток;
                       вкладка «Остатки» — штуки и упаковки по товару на балансе ЧЗ;
                       кнопка «Вывести из оборота…» передаёт коды на страницу вывода;
   • Вывод из оборота — документ «Вывод из оборота» (LK_RECEIPT): причина, номер по порядку,
@@ -549,10 +551,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.20"
+APP_VERSION = "4.9.21"
 WHATS_NEW = (
-    "На «Сроках годности» расформированные коды в таблице больше не показываются.",
-    "Сколько их — написано над таблицей.",
+    "После входа «Сроки годности» сами сверяют статусы уже загруженных кодов.",
+    "Полную выгрузку заказывают, только если прошлой больше 3 суток.",
 )
 
 if IS_FROZEN:
@@ -16043,6 +16045,7 @@ class ChzSession:
         self.busy = False
         self.saved_thumb = ""
         self.auto_inn = ""
+        self.suppress_expiry_sync = False   # текущий запрос сам обновляет сроки — второй раз не запускать
         self._note = ""
         self._after_certs: List[Callable[[], None]] = []    # что сделать, когда список сертификатов прочитан
         self._queue: List[Callable[[], None]] = []          # запросы, ждущие окончания текущего обмена
@@ -16178,6 +16181,8 @@ class ChzSession:
         self._low_stop = stop if low_priority else None
         self._buttons("disabled")
         client = self.client
+        gen_before = client.token_gen
+        suppress_sync = self.suppress_expiry_sync
 
         def work(progress):
             def log(text):
@@ -16196,6 +16201,13 @@ class ChzSession:
             try:
                 (on_done if ok else on_error)(value)
             finally:
+                if ok and client.token_gen != gen_before and not suppress_sync:
+                    tab = getattr(self.app, "expiry_tab", None)
+                    if tab is not None:
+                        try:
+                            tab.sync_after_login()
+                        except Exception as exc:
+                            log_event("expiry_sync_after_login_error", error=str(exc))
                 if self._queue and not self.busy:
                     self._queue.pop(0)()
 
@@ -22951,7 +22963,8 @@ EXPIRY_PGS = ["beer", "nabeer", "water", "softdrinks"]     # группы орг
 EXPIRY_SEARCH_PAGE = 1000          # кодов на странице cises/search (не примет — 100)
 EXPIRY_SEARCH_RPS = 4.0            # страниц списка в секунду, не чаще
 EXPIRY_SHOW_LIMIT = 20000          # строк в таблице окна (самые ранние сроки — сверху; все строки — в Excel)
-EXPIRY_AUTO_HOURS = 24             # «обновлять самой»: не чаще раза в сутки
+EXPIRY_AUTO_HOURS = 24             # пока программа открыта: сверка статусов не чаще раза в сутки
+EXPIRY_FULL_AFTER_DAYS = 3         # полная выгрузка, если прошлой больше 3 суток
 EXPIRY_MAX_CODES = 5_000_000      # полная выгрузка пива — несколько миллионов строк; выше — стоп, чтобы не съесть память
 EXPIRY_INFO_BATCH = 10000          # кодов cises/info за один заход (столько ответов в памяти, не больше)
 EXPIRY_DISPENSER_WAIT_MIN = 180    # ждать готовности выгрузки ЧЗ, минут
@@ -24214,6 +24227,92 @@ def expiry_refresh(client: "ChzClient", pgs: List[str], store: ExpiryStore,
         con.close()
 
 
+def expiry_full_due(refreshed: str, now: Optional[datetime] = None,
+                    days: int = EXPIRY_FULL_AFTER_DAYS) -> bool:
+    """Полная выгрузка нужна, если списка нет или ему больше days суток."""
+    now = now or datetime.now()
+    try:
+        last = datetime.strptime(refreshed or "", "%Y-%m-%d %H:%M")
+    except ValueError:
+        return True
+    return now - last >= timedelta(days=days)
+
+
+def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
+                         progress: Optional[Callable[[float, str], None]] = None,
+                         stop: Optional[threading.Event] = None, workers: int = ACCEPT_WORKERS,
+                         rps: float = ACCEPT_RPS) -> Dict[str, Any]:
+    """Статусы уже загруженных кодов «в обороте» — заново из Честного знака, без новой выгрузки.
+    Выведенные и расформированные остаются в базе, но из таблицы их прячет обычный отбор.
+    Чужой код (владелец уже другой) из списка убирается. Коды, по которым ЧЗ ничего не ответил, не трогаются.
+    Спрашиваем только то, что ещё может быть на балансе: выведенные и расформированные второй раз не качаем."""
+    say = progress or (lambda frac, text: None)
+    counts: Counter = Counter()
+    inn = client.inn
+    con = store.connect()
+    stopped = False
+    try:
+        total = int(con.execute("SELECT COUNT(*) FROM codes WHERE " + ExpiryStore.ACTIVE_SQL).fetchone()[0])
+        counts["checked"] = total
+        done = 0
+        last = ""
+        while True:
+            if stop is not None and stop.is_set():
+                stopped = True
+                break
+            rows = con.execute(
+                "SELECT cis FROM codes WHERE cis > ? AND " + ExpiryStore.ACTIVE_SQL + " ORDER BY cis LIMIT ?",
+                (last, EXPIRY_INFO_BATCH)).fetchall()
+            if not rows:
+                break
+            codes = [r[0] for r in rows]
+            last = codes[-1]
+            base = done
+            got, halted = _info_parallel(
+                client, codes, stop, workers=workers, rps=rps,
+                report=lambda n, base=base: say((base + n) / max(1, total),
+                                                f"Статусы: {base + n} из {total}…"))
+            if halted:
+                stopped = True
+                break
+            updates, deletes = [], []
+            for code in codes:
+                info = ChzInfo.from_record(code, got.get(code))
+                if not info.found or not info.status:
+                    counts["not_found"] += 1
+                    continue
+                status = _expiry_status(info.status) or info.status
+                if (inn and info.owner_inn and info.owner_inn != inn
+                        and status not in EXPIRY_RETIRED and status != "DISAGGREGATION"):
+                    deletes.append((code,))
+                    counts["not_ours"] += 1
+                    continue
+                updates.append((status, _status_ex_code(info.status_ex), code))
+                if status in EXPIRY_RETIRED:
+                    counts["retired"] += 1
+                elif status == "DISAGGREGATION":
+                    counts["disaggregated"] += 1
+            if updates:
+                con.executemany("UPDATE codes SET status=?, status_ex=? WHERE cis=?", updates)
+            if deletes:
+                con.executemany("DELETE FROM codes WHERE cis=?", deletes)
+            con.commit()
+            del got
+            done += len(codes)
+        if not stopped:
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+            con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('status_sync', ?)", (stamp,))
+            con.commit()
+            counts["status_sync"] = stamp
+    finally:
+        con.close()
+    counts["stopped"] = stopped
+    log_event("expiry_sync_statuses", {"checked": counts["checked"], "retired": counts["retired"],
+                                       "disaggregated": counts["disaggregated"], "not_ours": counts["not_ours"],
+                                       "stopped": stopped})
+    return dict(counts)
+
+
 def _stage_refresh_status(client: "ChzClient", con, counts: Counter, say: Callable[[float, str], None],
                           stop: Optional[threading.Event], workers: int, rps: float) -> bool:
     """Статус каждого кода из файла — заново из Честного знака. Строки не удаляются: выведенный из оборота
@@ -24540,6 +24639,8 @@ class ExpiryTab(ttk.Frame):
         self.stop_flag = threading.Event()
         self.last_dir = ""
         self._day = ""
+        self._catch_up_done = False
+        self._last_live = 0.0
         self._build()
         self.after(1200, self._load_cache)
         self.after(self.TICK_MS, self._tick)
@@ -24584,8 +24685,12 @@ class ExpiryTab(ttk.Frame):
             spin.bind("<FocusOut>", lambda e: self.refill())
         ttk.Label(opts, text="мес.").pack(side="left", padx=(4, 0))
         self.auto_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(opts, text="обновлять самой раз в сутки (пока программа открыта и выполнен вход в ЧЗ)",
-                        variable=self.auto_var).pack(side="left", padx=(18, 0))
+        auto = ttk.Checkbutton(opts, text="пока открыта — сверять статусы ещё раз в сутки",
+                               variable=self.auto_var)
+        auto.pack(side="left", padx=(18, 0))
+        Tooltip(auto, lambda: "После входа статусы и так сверяются сами. Эта галочка повторяет сверку раз в сутки, "
+                              "пока программа открыта. Полную выгрузку программа заказывает, только если прошлой "
+                              "больше 3 суток.")
 
         ship = ttk.Frame(self, padding=(10, 0, 10, 2))
         ship.pack(fill="x")
@@ -24834,8 +24939,11 @@ class ExpiryTab(ttk.Frame):
             if meta is not None and self.meta is None:
                 self.meta = meta
                 self.refill()
-                self.status.configure(text=f"Список из Честного знака от {self._when(meta.get('refreshed', ''))}. "
-                                           "«Обновить из Честного знака» — получить свежий.")
+                when = self._when(meta.get("refreshed", ""))
+                self.status.configure(text=f"Список от {when}. После входа сверю статусы. "
+                                           "Полную выгрузку закажу, если этой больше 3 суток.")
+                if self.app.chz.client.logged_in:
+                    self.sync_after_login()
             elif meta is None and self.meta is None:
                 self.app.set_badge(self, 0)
 
@@ -24871,6 +24979,81 @@ class ExpiryTab(ttk.Frame):
                 self.progress.configure(mode="determinate")
             self.progress.configure(value=int(frac * 1000))
         self.status.configure(text=text)
+        if frac >= 0 and text.startswith("Статусы:") and self.meta is not None:
+            now = time.monotonic()
+            if now - self._last_live >= 2:
+                self._last_live = now
+                self.refill()
+
+    def sync_after_login(self) -> None:
+        """Один раз за запуск: как только есть вход, сверить статусы сохранённого списка."""
+        if self._catch_up_done or self.busy or self.meta is None:
+            return
+        self._catch_up_done = True
+        self.catch_up()
+
+    def catch_up(self) -> None:
+        """Сначала статусы уже загруженных кодов. Полная выгрузка — если прошлой больше 3 суток."""
+        if self.busy or self.meta is None:
+            return
+        full = expiry_full_due(str(self.meta.get("refreshed") or ""))
+        pgs = self._listed_pgs()
+        self.stop_flag.clear()
+
+        def work(progress):
+            sync = expiry_sync_statuses(self.app.chz.client, self.store, progress, self.stop_flag)
+            if sync.get("stopped") or not full:
+                return sync, None
+            if not pgs:
+                sync["no_pgs"] = True
+                return sync, None
+            progress(-1.0, "Прошлой выгрузке больше 3 суток, заказываю новую…")
+            return sync, expiry_refresh(self.app.chz.client, pgs, self.store, progress, self.stop_flag)
+
+        def done(res):
+            sync, full_res = res
+            if full_res is not None:
+                self._refresh_done(full_res, auto=True)
+                if not full_res.stopped:
+                    self.status.configure(text=self.status.cget("text")
+                                          + " Новая выгрузка: прошлой было больше 3 суток.")
+                return
+            self._set_busy(False)
+            self.meta = self.store.meta() or self.meta
+            self.refill()
+            if sync.get("stopped"):
+                self.status.configure(text="Остановлено. Статусы, которые уже успели свериться, сохранены.")
+                return
+            bits = []
+            if sync.get("retired"):
+                bits.append(f"выведены из оборота {sync['retired']}")
+            if sync.get("disaggregated"):
+                bits.append(f"расформированы {sync['disaggregated']}")
+            if sync.get("not_ours"):
+                bits.append(f"чужие убраны {sync['not_ours']}")
+            tail = ", ".join(bits) if bits else "состав списка тот же"
+            if sync.get("no_pgs"):
+                note = " Полную выгрузку не заказал: не видно, какие группы были в прошлый раз."
+            elif full:
+                note = ""
+            else:
+                note = " Полная выгрузка не нужна — прошлой меньше 3 суток."
+            self.status.configure(text=f"Статусы сверены ({sync.get('checked', 0)} кодов): {tail}.{note}")
+
+        def failed(exc):
+            self._set_busy(False)
+            self.status.configure(text=f"Статусы не сверены: {_short(str(exc), 300)}")
+
+        self._set_busy(True)
+        self.app.chz.suppress_expiry_sync = True
+        try:
+            started = self.app.chz.run(self, work, done, failed, self._on_progress,
+                                       low_priority=True, stop=self.stop_flag)
+        finally:
+            self.app.chz.suppress_expiry_sync = False
+        if not started:
+            self._catch_up_done = False
+            self._set_busy(False)
 
     def run(self, auto: bool = False):
         if self.busy:
@@ -24894,8 +25077,12 @@ class ExpiryTab(ttk.Frame):
                 show_error(APP_TITLE, str(exc), parent=self.root)
 
         self._set_busy(True)
-        started = self.app.chz.run(self, work, done, failed, self._on_progress,
-                                   low_priority=auto, stop=self.stop_flag if auto else None)
+        self.app.chz.suppress_expiry_sync = True
+        try:
+            started = self.app.chz.run(self, work, done, failed, self._on_progress,
+                                       low_priority=auto, stop=self.stop_flag if auto else None)
+        finally:
+            self.app.chz.suppress_expiry_sync = False
         if not started:
             self._set_busy(False)
 
@@ -24962,15 +25149,16 @@ class ExpiryTab(ttk.Frame):
             today = datetime.now().strftime("%Y-%m-%d")
             if self.meta is not None and today != self._day:
                 self.refill()
-            if self.auto_var.get() and not self.busy and self.app.chz.client.logged_in:
+            if self.auto_var.get() and not self.busy and self.app.chz.client.logged_in and self.meta is not None:
                 last = None
-                if self.meta is not None:
+                for key in ("status_sync", "refreshed"):
                     try:
-                        last = datetime.strptime(self.meta.get("refreshed", ""), "%Y-%m-%d %H:%M")
+                        last = datetime.strptime(self.meta.get(key, ""), "%Y-%m-%d %H:%M")
+                        break
                     except ValueError:
                         last = None
                 if last is None or datetime.now() - last >= timedelta(hours=EXPIRY_AUTO_HOURS):
-                    self.run(auto=True)
+                    self.catch_up()
         finally:
             self.after(self.TICK_MS, self._tick)
 
@@ -28953,9 +29141,46 @@ def run_selftest(args: List[str]) -> int:
             if (any(r.cis == hidden for r in q["rows"]) or any(r.cis == hidden for r in q_ret["rows"])
                     or q.get("disaggregated") != 1):
                 raise RuntimeError("расформированный код виден в таблице")
+        now = datetime(2026, 12, 9, 15, 0)
+        if (not expiry_full_due("2026-12-06 15:00", now) or expiry_full_due("2026-12-07 15:00", now)
+                or not expiry_full_due("", now)):
+            raise RuntimeError("срок полной выгрузки посчитан неверно")
+        sync_store = ExpiryStore(Path(tmp) / "expiry_sync.sqlite3")
+        con = sync_store.connect()
+        try:
+            con.executemany(
+                "INSERT INTO codes(cis, pg, kind, gtin, product, status_ex, parent, expiration, exp_src, "
+                "introduced, production, units_inside, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [("KEEP", "beer", "U", "", "", "", "", "2027-06-01", "", "", "", 0, "INTRODUCED"),
+                 ("GONE", "beer", "U", "", "", "", "", "2027-06-01", "", "", "", 0, "INTRODUCED"),
+                 ("BROKEN", "beer", "G", "", "", "", "", "2027-06-01", "", "", "", 0, "INTRODUCED"),
+                 ("FOREIGN", "beer", "U", "", "", "", "", "2027-06-01", "", "", "", 0, "INTRODUCED")])
+            con.execute("INSERT INTO meta VALUES ('refreshed', '2026-12-08 15:00')")
+            con.commit()
+        finally:
+            con.close()
+
+        class SyncChz:
+            inn = ours
+
+            def info_chunk(self, chunk, limiter=None, stop=None, net_retries=0):
+                out = {}
+                for code in chunk:
+                    status, owner = {"GONE": ("RETIRED", ours), "BROKEN": ("DISAGGREGATION", ours),
+                                     "FOREIGN": ("INTRODUCED", other)}.get(code, ("INTRODUCED", ours))
+                    out[code] = {"cisInfo": {"cis": code, "status": status, "ownerInn": owner}}
+                return out
+
+        synced = expiry_sync_statuses(SyncChz(), sync_store, stop=threading.Event(), workers=1, rps=1000)
+        shown = sync_store.query(bounds)
+        if (synced.get("retired") != 1 or synced.get("disaggregated") != 1 or synced.get("not_ours") != 1
+                or shown["matched"] != 1 or shown["rows"][0].cis != "KEEP"
+                or sync_store.query(bounds, show="retired")["matched"] != 1
+                or shown.get("disaggregated") != 1):
+            raise RuntimeError(f"сверка статусов неверная: {synced}, {shown['matched']}")
         return ("выгрузка, постраничный путь и файл из ЛК: чужие и в отгрузке отсеяны, выведенные из оборота "
                 "и расформированные в общем списке не показаны, дата по Москве, штук в упаковке по составу, "
-                "отбор по сроку")
+                "отбор по сроку, при запуске сверяются статусы, полная выгрузка — раз в 3 суток")
 
     def withdraw_check():
         """Вывод из оборота: проверка кодов (чужой, выбывший, в отгрузке, вложенный в короб из списка), штуки
