@@ -18,8 +18,9 @@
                       коробок, в том числе GS1-128 вида (01)…(11)…(21)… (проверяются целиком);
                       у паллеты и короба — содержимое по выбранной глубине (только прямые вложения,
                       два уровня или до товара);
-  • Сроки годности  — все коды организации «в обороте» (штуки и групповые упаковки) по товарным группам
-                      и срок годности каждого из Честного знака: меньше 3 месяцев — красным, меньше 6 —
+  • Сроки годности  — все коды организации «в обороте» (штуки и групповые упаковки). Группы
+                      для выгрузки выбираются в окне по кнопке «Обновить из Честного знака», а не на странице.
+                      Срок годности каждого из Честного знака: меньше 3 месяцев — красным, меньше 6 —
                       жёлтым; отбор, в том числе «Вид» — всё вместе, только штуки или только упаковки;
                       Excel со сводкой по товару и сроку, число в боковом меню;
                       выведенные из оборота и списанные в таблице кодов не показываются
@@ -548,10 +549,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.17"
+APP_VERSION = "4.9.18"
 WHATS_NEW = (
-    "На «Сроках годности» снова видны строки с группами, фильтрами и кнопками.",
-    "Вкладок «УПД» и «Приёмка УПД» в меню больше нет.",
+    "На «Сроках годности» товарные группы больше не занимают строку.",
+    "«Обновить из Честного знака» открывает окно: отмечаете группы и заказываете выгрузку.",
 )
 
 if IS_FROZEN:
@@ -22946,7 +22947,7 @@ def write_pending_xlsx(path: str, rows: List[Dict[str, Any]]) -> None:
 # из базы только то, что показывает. В список попадают штуки и групповые упаковки «в обороте». У упаковки без своего
 # срока — самый ранний срок вложенных штук. Цвет: меньше 3 месяцев — красный, меньше 6 — жёлтый.
 EXPIRY_CACHE_FILE = APP_HOME / "expiry_balance.sqlite3"
-EXPIRY_PGS = ["beer", "nabeer", "water", "softdrinks"]     # товарные группы организации (на странице — флажки)
+EXPIRY_PGS = ["beer", "nabeer", "water", "softdrinks"]     # группы организации: выбор в окне выгрузки
 EXPIRY_SEARCH_PAGE = 1000          # кодов на странице cises/search (не примет — 100)
 EXPIRY_SEARCH_RPS = 4.0            # страниц списка в секунду, не чаще
 EXPIRY_SHOW_LIMIT = 20000          # строк в таблице окна (самые ранние сроки — сверху; все строки — в Excel)
@@ -24537,14 +24538,11 @@ class ExpiryTab(ttk.Frame):
         self.login_bar.pack(fill="x", padx=10, pady=(8, 0))
         top = ttk.Frame(self, padding=(10, 8, 10, 2))
         top.pack(fill="x")
-        ttk.Label(top, text="Товарные группы:").pack(side="left")
         self.pg_vars: Dict[str, tk.BooleanVar] = {}
         for pg in EXPIRY_PGS:
-            var = tk.BooleanVar(value=True)
-            self.pg_vars[pg] = var
-            ttk.Checkbutton(top, text=dict(CHZ_PRODUCT_GROUPS).get(pg, pg), variable=var).pack(side="left",
-                                                                                              padx=(8, 0))
-        self.btn_run = ttk.Button(top, text="Обновить из Честного знака", style="Accent.TButton", command=self.run)
+            self.pg_vars[pg] = tk.BooleanVar(value=True)
+        self.btn_run = ttk.Button(top, text="Обновить из Честного знака", style="Accent.TButton",
+                                  command=self.ask_refresh)
         self.btn_run.pack(side="left", padx=(14, 0))
         self.btn_file = ttk.Button(top, text="Загрузить файл из ЛК…", command=self.import_file)
         self.btn_file.pack(side="left", padx=(6, 0))
@@ -24638,8 +24636,8 @@ class ExpiryTab(ttk.Frame):
         self.lbl_summary.pack(fill="x")
         autowrap(self.lbl_summary)
         self.status = ttk.Label(self, anchor="w", padding=(10, 2, 10, 8),
-                                text="«Обновить из Честного знака» — все коды организации «в обороте» (штуки и "
-                                     "групповые упаковки) и срок годности каждого. Сотни тысяч кодов — несколько минут.")
+                                text="«Обновить из Честного знака» спросит, по каким группам заказать выгрузку, "
+                                     "и получит коды «в обороте» со сроком годности. Сотни тысяч кодов — несколько минут.")
         self.status.pack(side="bottom", fill="x")
         bf = ttk.Frame(self, padding=(10, 4, 10, 0))
         bf.pack(side="bottom", fill="x")
@@ -24690,7 +24688,65 @@ class ExpiryTab(ttk.Frame):
         return red, max(red, yellow)
 
     def _pgs(self) -> List[str]:
-        return [pg for pg, var in self.pg_vars.items() if var.get()]
+        return [pg for pg in EXPIRY_PGS if self.pg_vars[pg].get()]
+
+    def ask_refresh(self):
+        """Окно выбора групп. На странице флажки не висят: выгрузка заказывается отсюда."""
+        if self.busy:
+            return
+        picked = self._ask_groups()
+        if not picked:
+            return
+        for pg, var in self.pg_vars.items():
+            var.set(pg in picked)
+        self.run(auto=False)
+
+    def _ask_groups(self) -> Optional[List[str]]:
+        s = self.app.px
+        names = dict(CHZ_PRODUCT_GROUPS)
+        win = tk.Toplevel(self.root)
+        win.title("Обновить из Честного знака")
+        win.transient(self.root)
+        win.resizable(False, False)
+        body = ttk.Frame(win, padding=(s(20), s(16), s(20), s(14)))
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Товарные группы", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(body, text="Отметьте, по каким группам заказать выгрузку. Можно несколько. "
+                             "В таблице останутся только они: остальные группы из текущего списка пропадут, "
+                             "пока их не выгрузите снова.",
+                  wraplength=s(440), justify="left").pack(anchor="w", pady=(s(4), s(10)))
+        chosen: Dict[str, tk.BooleanVar] = {}
+        for pg in EXPIRY_PGS:
+            chosen[pg] = tk.BooleanVar(value=bool(self.pg_vars[pg].get()))
+            ttk.Checkbutton(body, text=names.get(pg, pg), variable=chosen[pg]).pack(anchor="w", pady=(0, s(4)))
+        result: Dict[str, Optional[List[str]]] = {"pgs": None}
+
+        def ok(_event=None):
+            picked = [pg for pg in EXPIRY_PGS if chosen[pg].get()]
+            if not picked:
+                messagebox.showinfo(APP_TITLE, "Отметьте хотя бы одну товарную группу.", parent=win)
+                return
+            result["pgs"] = picked
+            win.destroy()
+
+        bar = ttk.Frame(body)
+        bar.pack(fill="x", pady=(s(10), 0))
+        ttk.Button(bar, text="Все", command=lambda: [var.set(True) for var in chosen.values()]).pack(side="left")
+        ttk.Button(bar, text="Снять", command=lambda: [var.set(False) for var in chosen.values()]).pack(
+            side="left", padx=(s(6), 0))
+        ttk.Button(bar, text="Отмена", command=win.destroy).pack(side="right")
+        ttk.Button(bar, text="Заказать выгрузку", style="Accent.TButton", command=ok).pack(
+            side="right", padx=(0, s(6)))
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.bind("<Return>", ok)
+        win.update_idletasks()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - win.winfo_reqwidth()) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - win.winfo_reqheight()) // 3)
+        win.geometry(f"+{x}+{y}")
+        clamp_window(win)
+        win.grab_set()
+        win.wait_window()
+        return result["pgs"]
 
     @staticmethod
     def _key(var: tk.StringVar, options: List[Tuple[str, str]]) -> str:
