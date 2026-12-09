@@ -84,7 +84,8 @@
 Для коллег без Python — переносная версия (папка «Универсальный инструмент маркировки»): свой Python 3.12 и все библиотеки
 внутри, ничего не распаковывается при запуске, поэтому открывается быстрее EXE. «Установить.bat» —
 копия в профиль пользователя и ярлыки (права администратора не нужны), «Запустить без установки.bat» —
-прямо из папки. Обновление — заменить app\\Универсальный инструмент маркировки.py новой версией.
+прямо из папки. Обновление — согласиться, когда программа сама найдёт новую версию на GitHub,
+или заменить app\\Универсальный инструмент маркировки.py новой версией.
 Проверка:  python\\python.exe app\\run.pyw --selftest отчёт.txt
 
 На слабых компьютерах: окно рисуется готовыми непрозрачными картинками (кэш в ~/.universal_tools_app),
@@ -108,6 +109,7 @@ import os
 import posixpath
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -556,10 +558,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.12"
+APP_VERSION = "4.9.13"
 WHATS_NEW = (
+    "Программа сама смотрит новые версии на GitHub и предлагает обновиться.",
     "«Вывод из оборота» → «Отправленные документы»: по старому документу можно сохранить выписку в PDF.",
-    "«Вывод из оборота»: коды, которые не проходят проверку, зачёркиваются и в документ не попадают.",
 )
 
 if IS_FROZEN:
@@ -575,6 +577,204 @@ if IS_FROZEN or IS_PORTABLE:
         pass
 LOG_FILE = (APP_HOME if (IS_FROZEN or IS_PORTABLE) else APP_DIR) / "universal_tools_app.log"
 SETTINGS_FILE = APP_HOME / "settings.json"
+UPDATE_REPO = "L1ebert/marking-tool"
+UPDATE_API = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+UPDATE_PAGE = f"https://github.com/{UPDATE_REPO}/releases"
+UPDATE_STATE = APP_HOME / "update_check.json"
+UPDATE_INTERVAL_SEC = 6 * 3600
+PROGRAM_FILE_NAME = "Универсальный инструмент маркировки.py"
+NOTES_FILE_NAME = "Прочитай меня.txt"
+
+
+class UpdateError(Exception):
+    """Проверка или установка обновления не удалась. Текст уже можно показать пользователю."""
+
+
+def version_tuple(text: str) -> Tuple[int, ...]:
+    """«v4.9.13» и «4.9.2» сравниваются по числам, а не как строки."""
+    parts = re.findall(r"\d+", str(text or ""))
+    return tuple(int(p) for p in parts[:4]) if parts else (0,)
+
+
+def newer_version(remote: str, local: str = APP_VERSION) -> bool:
+    return version_tuple(remote) > version_tuple(local)
+
+
+def github_update_token() -> str:
+    """Ключ чтения, если репозиторий закрыт. Файл не обязателен: открытый репозиторий читается без него."""
+    env = os.environ.get("MARKING_TOOL_GITHUB_TOKEN", "").strip()
+    if env:
+        return env
+    path = APP_HOME / "github_update_token.txt"
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                return line
+    except OSError:
+        pass
+    return ""
+
+
+def _update_headers(token: str = "", accept: str = "application/vnd.github+json") -> Dict[str, str]:
+    headers = {"User-Agent": f"marking-tool/{APP_VERSION}", "Accept": accept}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _http_bytes(url: str, headers: Dict[str, str], timeout: float, limit: int = 32 * 1024 * 1024) -> bytes:
+    import urllib.error
+    import urllib.request
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            chunks, size = [], 0
+            while True:
+                block = resp.read(64 * 1024)
+                if not block:
+                    break
+                size += len(block)
+                if size > limit:
+                    raise UpdateError("Архив обновления слишком большой.")
+                chunks.append(block)
+            return b"".join(chunks)
+    except UpdateError:
+        raise
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise UpdateError("GitHub не показал новую версию. Если страница репозитория закрыта, "
+                              "программе нужен доступ: файл github_update_token.txt в папке настроек.")
+        raise UpdateError(f"GitHub ответил ошибкой {exc.code}.") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise UpdateError("Нет связи с GitHub. Проверка повторится позже.") from exc
+
+
+def release_from_api(payload: Dict[str, Any]) -> Dict[str, str]:
+    """Ответ GitHub «последний выпуск» → версия и адрес архива."""
+    if not isinstance(payload, dict) or payload.get("draft") or payload.get("prerelease"):
+        raise UpdateError("Подходящего выпуска на GitHub нет.")
+    tag = str(payload.get("tag_name") or "").strip()
+    version = tag[1:] if tag.lower().startswith("v") else tag
+    if not version_tuple(version):
+        raise UpdateError("У выпуска на GitHub нет номера версии.")
+    assets = [a for a in (payload.get("assets") or []) if isinstance(a, dict)]
+    zips = [a for a in assets if str(a.get("name") or "").lower().endswith(".zip")]
+    chosen = next((a for a in zips if version in str(a.get("name") or "")), None) or (zips[0] if zips else None)
+    if chosen is None or not chosen.get("browser_download_url"):
+        raise UpdateError("В выпуске нет архива с программой.")
+    return {"version": version, "name": str(payload.get("name") or version),
+            "body": str(payload.get("body") or ""),
+            "zip_url": str(chosen.get("browser_download_url")),
+            "api_url": str(chosen.get("url") or ""),
+            "zip_name": str(chosen.get("name") or "")}
+
+
+def fetch_latest_release(timeout: float = 15.0) -> Dict[str, str]:
+    token = github_update_token()
+    raw = _http_bytes(UPDATE_API, _update_headers(token), timeout, limit=2 * 1024 * 1024)
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except json.JSONDecodeError as exc:
+        raise UpdateError("GitHub прислал непонятный ответ.") from exc
+    return release_from_api(payload)
+
+
+def download_release_zip(info: Dict[str, str], timeout: float = 120.0) -> bytes:
+    token = github_update_token()
+    data = _http_bytes(info["zip_url"], _update_headers(token, "*/*"), timeout)
+    if data[:2] == b"PK":
+        return data
+    if info.get("api_url") and token:
+        data = _http_bytes(info["api_url"], _update_headers(token, "application/octet-stream"), timeout)
+    if data[:2] != b"PK":
+        raise UpdateError("GitHub отдал не архив обновления.")
+    return data
+
+
+def load_update_state() -> Dict[str, Any]:
+    try:
+        data = json.loads(UPDATE_STATE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_update_state(data: Dict[str, Any]) -> None:
+    try:
+        UPDATE_STATE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = UPDATE_STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, UPDATE_STATE)
+    except OSError as exc:
+        log_event("update_state_error", error=str(exc))
+
+
+def update_check_due(now: Optional[datetime] = None) -> bool:
+    checked = str(load_update_state().get("checked") or "")
+    try:
+        then = datetime.fromisoformat(checked)
+    except ValueError:
+        return True
+    return ((now or datetime.now()) - then).total_seconds() >= UPDATE_INTERVAL_SEC
+
+
+def should_offer_update(remote: str, local: str = APP_VERSION, skipped: str = "") -> bool:
+    if not newer_version(remote, local):
+        return False
+    return not skipped or version_tuple(skipped) != version_tuple(remote)
+
+
+def install_update_zip(data: bytes, script_path: Path, version: str) -> None:
+    """Заменяет файл программы (и «Прочитай меня», если он в архиве). Прежний файл остаётся в папке настроек."""
+    import io
+    script_path = script_path.resolve()
+    dest = script_path.parent
+    try:
+        probe = dest / ".update_write_probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError as exc:
+        raise UpdateError(f"Нет права заменить файл программы в папке:\n{dest}") from exc
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        found: Dict[str, bytes] = {}
+        for info in zf.infolist():
+            name = Path(info.filename).name
+            if name in (PROGRAM_FILE_NAME, NOTES_FILE_NAME) and name not in found:
+                found[name] = zf.read(info)
+    blob = found.get(PROGRAM_FILE_NAME)
+    if not blob:
+        raise UpdateError("В архиве нет файла программы.")
+    text = blob.decode("utf-8", "replace")
+    if f'APP_VERSION = "{version}"' not in text:
+        raise UpdateError("В архиве другая версия, не та, что указана на GitHub. Файл не заменён.")
+    backup_dir = APP_HOME / "update_backup"
+    try:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        backup_dir = dest
+    _replace_program_file(script_path, blob, backup_dir)
+    notes = found.get(NOTES_FILE_NAME)
+    if notes:
+        _replace_program_file(dest / NOTES_FILE_NAME, notes, backup_dir)
+
+
+def _replace_program_file(path: Path, blob: bytes, backup_dir: Path) -> None:
+    if path.is_file():
+        try:
+            shutil.copy2(path, backup_dir / path.name)
+        except OSError as exc:
+            log_event("update_backup_error", {"path": str(path)}, error=str(exc))
+    tmp = path.with_name(path.name + ".new")
+    try:
+        tmp.write_bytes(blob)
+        os.replace(tmp, path)
+    except OSError as exc:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise UpdateError(f"Не удалось заменить файл:\n{path.name}") from exc
 
 GS = "\x1d"                      # разделитель групп внутри кода маркировки
 GS_DISPLAY = "<GS>"
@@ -27117,6 +27317,7 @@ class MainApp:
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         if initial_files:
             root.after(250, lambda: self.scanner_tab.start(initial_files))
+        root.after(4000, lambda: self.check_for_update(manual=False))
 
     def px(self, v) -> int:
         return int(round(v * self.k))
@@ -27341,6 +27542,8 @@ class MainApp:
         bar.pack(fill="x")
         if notes.is_file():
             ttk.Button(bar, text="Список изменений", command=lambda: open_file_default(notes)).pack(side="left")
+        ttk.Button(bar, text="Проверить обновление", command=lambda: self.check_for_update(manual=True)).pack(
+            side="left", padx=(s(8), 0))
         ttk.Button(bar, text="Открыть папку настроек", command=lambda: open_file_default(APP_HOME)).pack(
             side="left", padx=(s(8), 0))
         ttk.Button(bar, text="Копировать сведения", command=copy).pack(side="left", padx=(s(8), 0))
@@ -27489,6 +27692,120 @@ class MainApp:
         if paths and handler is not None:
             handler(paths)
         return getattr(event, "action", "copy")
+
+    def check_for_update(self, manual: bool = False):
+        """Смотрит последний выпуск на GitHub. Сама — не чаще раза в несколько часов и без окна, если версии нет."""
+        if getattr(self, "_update_busy", False):
+            return
+        if not manual and not update_check_due():
+            return
+        self._update_busy = True
+
+        def work():
+            info, err = None, None
+            try:
+                info = fetch_latest_release()
+            except Exception as exc:
+                err = exc
+            self.root.after(0, lambda i=info, e=err: self._update_ready(i, e, manual))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_ready(self, info, err, manual: bool):
+        self._update_busy = False
+        state = load_update_state()
+        state["checked"] = datetime.now().isoformat(timespec="seconds")
+        save_update_state(state)
+        if err is not None or not info:
+            if manual:
+                show_error(APP_TITLE, str(err or "Не удалось проверить обновление."), parent=self.root)
+            else:
+                log_event("update_check", error=str(err or ""))
+            return
+        if not newer_version(info["version"]):
+            if manual and messagebox is not None:
+                messagebox.showinfo(APP_TITLE, f"У вас последняя версия {APP_VERSION}.", parent=self.root)
+            return
+        if not manual and not should_offer_update(info["version"], skipped=str(state.get("skipped") or "")):
+            return
+        self._offer_update(info)
+
+    def _offer_update(self, info: Dict[str, str]):
+        if messagebox is None or tk is None:
+            return
+        s = THEME.s
+        win = tk.Toplevel(self.root)
+        win.title("Обновление")
+        win.transient(self.root)
+        win.resizable(False, False)
+        body = ttk.Frame(win, padding=(s(18), s(16)))
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=f"Вышла версия {info['version']}", style="Big.TLabel").pack(anchor="w")
+        ttk.Label(body, text=(f"Сейчас установлена {APP_VERSION}. Поставить новую?\n"
+                              "Файл программы заменится сам. Настройки и журнал останутся.\n"
+                              "После этого программу нужно открыть заново."),
+                  justify="left", wraplength=s(440)).pack(anchor="w", pady=(s(8), s(14)))
+        bar = ttk.Frame(body)
+        bar.pack(fill="x")
+
+        def later():
+            state = load_update_state()
+            state["skipped"] = info["version"]
+            save_update_state(state)
+            win.destroy()
+
+        def go():
+            win.destroy()
+            self._install_update(info)
+
+        ttk.Button(bar, text="Позже", command=later).pack(side="right")
+        ttk.Button(bar, text="Обновить", style="Accent.TButton", command=go).pack(side="right", padx=(0, s(8)))
+        win.bind("<Escape>", lambda e: later())
+        try:
+            win.grab_set()
+        except tk.TclError:
+            pass
+        win.focus_set()
+
+    def _install_update(self, info: Dict[str, str]):
+        if IS_FROZEN:
+            show_error(APP_TITLE, "Эта сборка сама себя не заменяет. Скачайте новую версию со страницы выпусков.",
+                       parent=self.root)
+            try:
+                import webbrowser
+                webbrowser.open(UPDATE_PAGE)
+            except Exception:
+                pass
+            return
+        script = Path(__file__).resolve()
+
+        def work(_progress):
+            install_update_zip(download_release_zip(info), script, info["version"])
+
+        def done(_result):
+            if messagebox is None or not messagebox.askyesno(
+                    APP_TITLE, f"Версия {info['version']} поставлена.\n\nОткрыть программу заново сейчас?",
+                    parent=self.root):
+                return
+            self._relaunch()
+
+        def failed(exc):
+            show_error(APP_TITLE, f"Не удалось обновиться:\n{exc}", parent=self.root)
+
+        BackgroundTask(self.root, work, done, failed)
+
+    def _relaunch(self):
+        script = Path(__file__).resolve()
+        flags = 0
+        if sys.platform == "win32":
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        try:
+            subprocess.Popen([sys.executable, str(script)], cwd=str(script.parent), close_fds=True,
+                             creationflags=flags)
+        except OSError as exc:
+            show_error(APP_TITLE, f"Файл уже новый, но открыть программу заново не вышло:\n{exc}", parent=self.root)
+            return
+        self.on_close()
 
     def on_close(self):
         try:
@@ -27834,6 +28151,45 @@ def run_selftest(args: List[str]) -> int:
         finally:
             root.destroy()
 
+    def update_offer():
+        if not newer_version("4.9.13", "4.9.12") or newer_version("4.9.2", "4.9.10") or newer_version("v4.9.12", "4.9.12"):
+            raise RuntimeError("сравнение версий неверное")
+        if should_offer_update("4.9.13", "4.9.12", skipped="4.9.13") or not should_offer_update("4.9.13", "4.9.12", ""):
+            raise RuntimeError("предложение обновиться считается неверно")
+        info = release_from_api({
+            "tag_name": "v9.9.9", "name": "9.9.9", "draft": False, "prerelease": False,
+            "assets": [{"name": "markirovka-9.9.9.zip",
+                        "browser_download_url": "https://example.invalid/markirovka-9.9.9.zip",
+                        "url": "https://api.github.com/repos/L1ebert/marking-tool/releases/assets/1"}]})
+        if info["version"] != "9.9.9" or not info["zip_url"].endswith(".zip"):
+            raise RuntimeError(f"выпуск разобран неверно: {info}")
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as zf:
+            body = 'APP_VERSION = "9.9.9"\n'
+            zf.writestr(PROGRAM_FILE_NAME, body.encode("utf-8"))
+            zf.writestr(NOTES_FILE_NAME, "инструкция".encode("utf-8"))
+        folder = Path(tmp) / "app"
+        folder.mkdir()
+        script = folder / "BigBlackDanek.py"
+        script.write_text('APP_VERSION = "9.9.0"\n', encoding="utf-8")
+        (folder / NOTES_FILE_NAME).write_text("старое", encoding="utf-8")
+        install_update_zip(payload.getvalue(), script, "9.9.9")
+        if 'APP_VERSION = "9.9.9"' not in script.read_text(encoding="utf-8"):
+            raise RuntimeError("файл программы не заменился")
+        if (folder / NOTES_FILE_NAME).read_text(encoding="utf-8") != "инструкция":
+            raise RuntimeError("инструкция не заменилась")
+        backup = APP_HOME / "update_backup" / "BigBlackDanek.py"
+        if not backup.is_file() or "9.9.0" not in backup.read_text(encoding="utf-8"):
+            raise RuntimeError("прежний файл не сохранён")
+        try:
+            install_update_zip(payload.getvalue(), script, "1.0.0")
+        except UpdateError:
+            pass
+        else:
+            raise RuntimeError("чужая версия в архиве не отклонена")
+        return "4.9.13 новее 4.9.12; архив заменяет файл, который сейчас запущен"
+
+    step("обновление с GitHub: версия и замена файла", update_offer)
     step("библиотеки", libs)
     step("окна (tkinter)", tk_check)
     step("печать DataMatrix и проверка чтения", datamatrix)
