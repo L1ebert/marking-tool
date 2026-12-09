@@ -371,7 +371,7 @@
 
 Обновление
   Готовые версии лежат на странице «Релизы»:
-    https://github.com/L1ebert/universalnyy-instrument-markirovki/releases
+    https://github.com/L1ebert/marking-tool/releases
   Скачайте архив нужной версии и распакуйте его. Файл
   «Универсальный инструмент маркировки.py» положите с заменой в
     %LOCALAPPDATA%\Programs\BigBlackDanek\app
