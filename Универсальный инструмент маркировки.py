@@ -72,6 +72,8 @@
 
 Оформление: боковое меню по группам (сворачивается до значков, Ctrl+Tab — следующая страница),
 светлая и тёмная темы или «как в Windows» (переключаются на лету, пункт «Тема» внизу меню).
+Окно при запуске подгоняется под экран: на небольшом разрешении масштаб меньше, чтобы оно
+открывалось целиком, а не уходило за край.
 
 Библиотеки ставятся автоматически при первом запуске (нужен интернет) в папку
 ~/.universal_tools_app/python_packages, права администратора не нужны.
@@ -559,10 +561,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.14"
+APP_VERSION = "4.9.15"
 WHATS_NEW = (
-    "«Сроки годности»: таблица кодов не показывает выведенные из оборота и списанные.",
-    "Их число написано над таблицей. Сами коды — в «Показать» → «выведены из оборота».",
+    "При каждом запуске программа смотрит GitHub и предлагает обновиться, если версия новее.",
+    "Окно подгоняется под экран: на небольшом разрешении открывается целиком.",
 )
 
 if IS_FROZEN:
@@ -582,8 +584,9 @@ UPDATE_REPO = "L1ebert/marking-tool"
 UPDATE_API = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 UPDATE_PAGE = f"https://github.com/{UPDATE_REPO}/releases"
 UPDATE_STATE = APP_HOME / "update_check.json"
-UPDATE_INTERVAL_SEC = 6 * 3600
+UPDATE_INTERVAL_SEC = 6 * 3600   # оставлено для ручной проверки «давно ли смотрели»; запуск проверяет всегда
 PROGRAM_FILE_NAME = "Универсальный инструмент маркировки.py"
+UI_DESIGN_W, UI_DESIGN_H = 1420, 860   # размер окна, под который свёрстаны страницы, при масштабе 1
 NOTES_FILE_NAME = "Прочитай меня.txt"
 
 
@@ -718,6 +721,74 @@ def update_check_due(now: Optional[datetime] = None) -> bool:
     except ValueError:
         return True
     return ((now or datetime.now()) - then).total_seconds() >= UPDATE_INTERVAL_SEC
+
+
+def screen_work_area(root) -> Tuple[int, int, int, int]:
+    """(x, y, ширина, высота) экрана без панели задач. Если спросить нельзя — весь экран."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            rect = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
+                width, height = int(rect.right - rect.left), int(rect.bottom - rect.top)
+                if width >= 320 and height >= 240:
+                    return int(rect.left), int(rect.top), width, height
+        except Exception:
+            pass
+    try:
+        width, height = int(root.winfo_screenwidth()), int(root.winfo_screenheight())
+        if width >= 320 and height >= 240:
+            return 0, 0, width, max(240, height - 48)   # место под панель, если её размер не спросить
+    except Exception:
+        pass
+    return 0, 0, 1280, 800
+
+
+def ui_scale(dpi: float, work_w: int, work_h: int) -> float:
+    """Масштаб оформления. На крупном экране — как у Windows (точек на дюйм). На небольшом — меньше,
+    чтобы окно 1420×860 влезло целиком, а не ушло за край."""
+    try:
+        dpi = float(dpi)
+    except (TypeError, ValueError):
+        dpi = 1.0
+    if dpi < 0.5:
+        dpi = 1.0
+    avail_w = max(1, int(work_w) - 16)
+    avail_h = max(1, int(work_h) - 16)
+    fit = min(avail_w / UI_DESIGN_W, avail_h / UI_DESIGN_H)
+    return min(3.0, max(0.4, min(dpi, fit)))
+
+
+def clamp_window(win) -> None:
+    """Если окно больше рабочей области или вылезло за край — уменьшить и сдвинуть внутрь экрана."""
+    try:
+        if str(win.state()) == "zoomed":
+            return
+        win.update_idletasks()
+        left, top, work_w, work_h = screen_work_area(win)
+        if work_w < 320 or work_h < 240:
+            return
+        width, height = int(win.winfo_width()), int(win.winfo_height())
+        if width < 50:
+            width = int(win.winfo_reqwidth())
+        if height < 50:
+            height = int(win.winfo_reqheight())
+        width, height = min(max(width, 1), work_w), min(max(height, 1), work_h)
+        x, y = int(win.winfo_x()), int(win.winfo_y())
+        if (x < left or y < top or x + width > left + work_w + 2 or y + height > top + work_h + 2
+                or int(win.winfo_width()) > work_w or int(win.winfo_height()) > work_h):
+            x = min(max(x, left), left + work_w - width)
+            y = min(max(y, top), top + work_h - height)
+            win.geometry(f"{width}x{height}+{x}+{y}")
+        try:
+            mw, mh = win.minsize()
+            if mw > work_w or mh > work_h:
+                win.minsize(min(int(mw), work_w), min(int(mh), work_h))
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 def should_offer_update(remote: str, local: str = APP_VERSION, skipped: str = "") -> bool:
@@ -3906,7 +3977,7 @@ class Theme:
         return self.name == "dark"
 
     def setup(self, root, k: float = 1.0, mode: str = "light") -> None:
-        self.root, self.k = root, max(1.0, float(k))
+        self.root, self.k = root, min(3.0, max(0.4, float(k)))
         self.style = ttk.Style(root)
         if "clam" in self.style.theme_names():
             self.style.theme_use("clam")
@@ -4493,8 +4564,10 @@ class Theme:
 
     def _on_map(self, widget) -> None:
         try:
-            if self.dark and isinstance(widget, tk.Toplevel) and not widget.wm_overrideredirect():
-                self.titlebar(widget)
+            if isinstance(widget, tk.Toplevel) and not widget.wm_overrideredirect():
+                if self.dark:
+                    self.titlebar(widget)
+                widget.after_idle(lambda w=widget: clamp_window(w))
         except Exception:
             pass
 
@@ -27303,7 +27376,8 @@ class MainApp:
     def __init__(self, root, dnd=None, initial_files: Optional[List[str]] = None):
         self.root = root
         self.dnd = dnd
-        self.k = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        _left, _top, work_w, work_h = screen_work_area(root)
+        self.k = ui_scale(root.winfo_fpixels("1i") / 96.0, work_w, work_h)
         self.settings = load_settings()
         self.pool_manager = PoolManager()
         self.journal = Journal(JOURNAL_FILE)
@@ -27318,7 +27392,7 @@ class MainApp:
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         if initial_files:
             root.after(250, lambda: self.scanner_tab.start(initial_files))
-        root.after(4000, lambda: self.check_for_update(manual=False))
+        root.after(1500, lambda: self.check_for_update(manual=False))
 
     def px(self, v) -> int:
         return int(round(v * self.k))
@@ -27339,10 +27413,18 @@ class MainApp:
     def build_ui(self):
         r = self.root
         r.title(f"{APP_TITLE} {APP_VERSION}")
-        width = min(self.px(1420), r.winfo_screenwidth() - 40)
-        height = min(self.px(860), r.winfo_screenheight() - 80)
-        r.geometry(f"{width}x{height}")
-        r.minsize(min(self.px(1000), width), min(self.px(600), height))
+        left, top, work_w, work_h = screen_work_area(r)
+        width = min(self.px(UI_DESIGN_W), max(320, work_w))
+        height = min(self.px(UI_DESIGN_H), max(240, work_h))
+        x = left + max(0, (work_w - width) // 2)
+        y = top + max(0, (work_h - height) // 2)
+        r.geometry(f"{width}x{height}+{x}+{y}")
+        r.minsize(min(self.px(880), width), min(self.px(520), height))
+        try:
+            r.maxsize(max(width, work_w), max(height, work_h))
+        except tk.TclError:
+            pass
+        r.after(400, self._keep_on_screen)
         shell = ttk.Frame(r)
         shell.pack(fill="both", expand=True)
         main = ttk.Frame(shell)
@@ -27694,11 +27776,14 @@ class MainApp:
             handler(paths)
         return getattr(event, "action", "copy")
 
+    def _keep_on_screen(self):
+        """После раскладки виджетов окно иногда становится выше экрана — вернуть его в рабочую область."""
+        clamp_window(self.root)
+
     def check_for_update(self, manual: bool = False):
-        """Смотрит последний выпуск на GitHub. Сама — не чаще раза в несколько часов и без окна, если версии нет."""
+        """При каждом запуске смотрит последний выпуск на GitHub. Если версии новее нет или нет сети —
+        молчит. «Позже» не спрашивает про эту же версию ещё раз."""
         if getattr(self, "_update_busy", False):
-            return
-        if not manual and not update_check_due():
             return
         self._update_busy = True
 
@@ -28190,7 +28275,21 @@ def run_selftest(args: List[str]) -> int:
             raise RuntimeError("чужая версия в архиве не отклонена")
         return "4.9.13 новее 4.9.12; архив заменяет файл, который сейчас запущен"
 
+    def window_fit():
+        small = ui_scale(1.0, 1366, 768)
+        if not (0.8 < small < 1) or int(UI_DESIGN_W * small) > 1350 or int(UI_DESIGN_H * small) > 752:
+            raise RuntimeError(f"маленький экран не влез: {small}")
+        if ui_scale(1.5, 1366, 768) > small + 0.001:
+            raise RuntimeError("крупный масштаб Windows раздул окно больше экрана")
+        if abs(ui_scale(1.0, 3840, 2160) - 1) > 0.001:
+            raise RuntimeError("большой экран растянул интерфейс")
+        hidpi = ui_scale(1.5, 1920, 1080)
+        if hidpi > 1.5 or int(UI_DESIGN_H * hidpi) > 1064:
+            raise RuntimeError(f"1920×1080 при 150% не влез: {hidpi}")
+        return f"1366×768 → {small:.2f}"
+
     step("обновление с GitHub: версия и замена файла", update_offer)
+    step("окно по размеру экрана", window_fit)
     step("библиотеки", libs)
     step("окна (tkinter)", tk_check)
     step("печать DataMatrix и проверка чтения", datamatrix)
