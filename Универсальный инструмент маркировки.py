@@ -41,7 +41,8 @@
   • Вывод из оборота — документ «Вывод из оборота» (LK_RECEIPT): причина, номер по порядку,
                       проверка кодов в ЧЗ; не прошедшие (не в обороте, чужой, в отгрузке, дубль,
                       большой срок и т.п.) зачёркиваются и в документ не попадают, с итогом по причинам;
-                      позиции к списанию, сверка, подпись УКЭП и отправка; журнал документов;
+                      позиции к списанию, сверка, подпись УКЭП и отправка; журнал документов,
+                      из него позже можно сохранить выписку в PDF;
   • Проверка кодов  — исправление русской раскладки, разделителей GS, скобок (01)…(21)…,
                       проверка контрольных цифр GTIN / SSCC и структуры кода; срок годности
                       и дата ввода в оборот из Честного знака (сами, если вход выполнен),
@@ -555,10 +556,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.11"
+APP_VERSION = "4.9.12"
 WHATS_NEW = (
-    "«Вывод из оборота»: коды, которые не проходят проверку, зачёркиваются и в документ не попадают. В итоге написано, сколько и почему.",
-    "«Сроки годности»: список кодов можно сузить — только штуки, только упаковки или всё вместе.",
+    "«Вывод из оборота» → «Отправленные документы»: по старому документу можно сохранить выписку в PDF.",
+    "«Вывод из оборота»: коды, которые не проходят проверку, зачёркиваются и в документ не попадают.",
 )
 
 if IS_FROZEN:
@@ -25592,15 +25593,31 @@ def write_withdrawal_positions_xlsx(path: str, check: WdCheck, p: WdParams) -> N
     wb.save(path)
 
 
-def write_withdrawal_positions_pdf(path: str, check: WdCheck, p: WdParams) -> None:
-    """Лист A4: какие позиции выводятся из оборота и сколько в них упаковок и штук."""
+def wd_statement_view(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """Журнальная запись вывода → строки для выписки. Если позиций нет (старая версия) — только общий итог."""
+    rows = []
+    for pos in rec.get("positions") or []:
+        if not isinstance(pos, dict):
+            continue
+        rows.append({"product": str(pos.get("product") or "—"), "gtin": str(pos.get("gtin") or ""),
+                     "packs": int(pos.get("packs") or 0), "units": int(pos.get("units") or 0),
+                     "codes": int(pos.get("codes") or 0)})
+    if rows:
+        packs, units, codes_n = (sum(r[k] for r in rows) for k in ("packs", "units", "codes"))
+    else:
+        packs, units, codes_n = 0, int(rec.get("units") or 0), int(rec.get("codes") or 0)
+    return {"rows": rows, "packs": packs, "units": units, "codes": codes_n, "has_lines": bool(rows)}
+
+
+def _write_positions_pdf(path: str, title: str, intro: str, rows: List[Dict[str, Any]],
+                         packs: int, units: int, codes_n: int, note: str = "") -> None:
+    """Лист A4: шапка и таблица товар / GTIN / упаковки / штуки / коды."""
     from reportlab.lib.pagesizes import A4
     from reportlab.pdfgen import canvas
     font, bold = label_fonts()
-    rows = wd_positions(check.items)
     page_w, page_h = A4
     c = canvas.Canvas(path, pagesize=A4)
-    c.setTitle("Позиции к выводу из оборота")
+    c.setTitle(title)
     c.setCreator(f"{APP_TITLE} {APP_VERSION}")
     left, right, bottom = 36, page_w - 36, 42
     gtin_w, num_w = 96, 58
@@ -25609,9 +25626,6 @@ def write_withdrawal_positions_pdf(path: str, check: WdCheck, p: WdParams) -> No
           left + prod_w + gtin_w + num_w * 2]
     headers = ["Товар", "GTIN", "Упаковок", "Штук", "Кодов"]
     widths = [prod_w, gtin_w, num_w, num_w, num_w]
-    packs = sum(r["packs"] for r in rows)
-    units = sum(r["units"] for r in rows)
-    codes_n = sum(r["codes"] for r in rows)
     y = page_h - 46
 
     def header_row() -> None:
@@ -25640,18 +25654,22 @@ def write_withdrawal_positions_pdf(path: str, check: WdCheck, p: WdParams) -> No
 
     c.setFillColorRGB(0, 0, 0)
     c.setFont(bold, 15)
-    c.drawString(left, y, "Позиции к выводу из оборота")
+    c.drawString(left, y, title)
     y -= 20
     c.setFont(font, 10)
-    intro = (f"Причина: {_wd_reason_text(p)}. Дата вывода: {_ru_date(p.action_date)}. "
-             f"Документ «{p.doc_name}» №{p.number} от {_ru_date(p.doc_date)}.")
     for part in _wrap_text(intro, font, 10, right - left):
         c.drawString(left, y, part)
         y -= 14
+    if note:
+        for part in _wrap_text(note, font, 10, right - left):
+            c.drawString(left, y, part)
+            y -= 14
+        y -= 4
     c.setFont(bold, 11)
     c.drawString(left, y, f"Позиций: {len(rows)}. Упаковок: {packs}. Штук: {units}. Кодов: {codes_n}.")
     y -= 20
-    header_row()
+    if rows:
+        header_row()
     for i, row in enumerate(rows):
         name_lines = _wrap_text(row["product"] or "—", font, 8, prod_w - 8) or ["—"]
         height = 12 * len(name_lines) + 6
@@ -25673,6 +25691,37 @@ def write_withdrawal_positions_pdf(path: str, check: WdCheck, p: WdParams) -> No
     c.setFont(bold, 11)
     c.drawString(left, y, f"Итого: упаковок {packs}, штук {units}.")
     c.save()
+
+
+def write_withdrawal_positions_pdf(path: str, check: WdCheck, p: WdParams) -> None:
+    """Лист A4: какие позиции выводятся из оборота и сколько в них упаковок и штук."""
+    rows = wd_positions(check.items)
+    _write_positions_pdf(
+        path, "Позиции к выводу из оборота",
+        f"Причина: {_wd_reason_text(p)}. Дата вывода: {_ru_date(p.action_date)}. "
+        f"Документ «{p.doc_name}» №{p.number} от {_ru_date(p.doc_date)}.",
+        rows, sum(r["packs"] for r in rows), sum(r["units"] for r in rows), sum(r["codes"] for r in rows))
+
+
+def write_withdrawal_statement_pdf(path: str, rec: Dict[str, Any]) -> None:
+    """Выписка по уже отправленному документу из журнала — тот же лист, если PDF не сохранили при списании."""
+    view = wd_statement_view(rec)
+    reason = dict(WD_REASONS).get(str(rec.get("reason") or ""), str(rec.get("reason") or "—"))
+    group = dict(CHZ_PRODUCT_GROUPS).get(str(rec.get("pg") or ""), str(rec.get("pg") or "—"))
+    status = CHZ_DOC_STATUS_RU.get(str(rec.get("status") or ""), str(rec.get("status") or "—"))
+    doc_name = str(rec.get("doc_name") or "").strip()
+    number = str(rec.get("number") or "—")
+    when = _ru_date(str(rec.get("action_date") or ""))
+    doc_bit = f"Документ «{doc_name}» №{number}." if doc_name else f"Номер первичного документа: {number}."
+    intro = f"Причина: {reason}." + (f" Дата вывода: {when}." if when else "") + f" {doc_bit} Группа: {group}."
+    extra = (f"Отправлен: {rec.get('sent_at') or '—'}. Статус в Честном знаке: {status}. "
+             f"Номер документа ЧЗ: {rec.get('doc_id') or '—'}.")
+    note = ""
+    if not view["has_lines"]:
+        note = ("Список товаров в этом документе не сохранился: его отправляли версией, которая ещё "
+                "не записывала позиции. Ниже — только общий итог по кодам и штукам.")
+    _write_positions_pdf(path, "Выписка по выводу из оборота", f"{intro} {extra}",
+                         view["rows"], view["packs"], view["units"], view["codes"], note)
 
 
 class WithdrawTab(ttk.Frame):
@@ -25820,7 +25869,8 @@ class WithdrawTab(ttk.Frame):
         jb.pack(fill="x")
         ttk.Button(jb, text="Обновить статусы из ЧЗ", command=self.update_statuses).pack(side="left")
         ttk.Button(jb, text="Подробно (ответ ЧЗ)…", command=self.journal_details).pack(side="left", padx=6)
-        ttk.Label(jb, text="Отменить вывод — в ЛК: документ → «Аннулировать».",
+        ttk.Button(jb, text="Выписка в PDF…", command=self.save_journal_pdf).pack(side="left")
+        ttk.Label(jb, text="Выписка — если PDF не сохранили при списании. Отмена — в ЛК: «Аннулировать».",
                   style="Muted.TLabel").pack(side="left", padx=(12, 0))
         jf, self.jtree = _make_tree(f2, self.app, self.JOURNAL_COLUMNS, stretch_key="doc")
         jf.pack(fill="both", expand=True)
@@ -26457,6 +26507,36 @@ class WithdrawTab(ttk.Frame):
         if r.get("errors"):
             lines += ["", "Ошибки:"] + [f"• {e}" for e in r["errors"]]
         _text_dialog(self.app, "Вывод из оборота", "\n".join(lines))
+
+    def _selected_journal(self) -> Optional[Dict[str, Any]]:
+        sel = self.jtree.selection()
+        if not sel or not sel[0].isdigit() or int(sel[0]) >= len(self._journal_rows):
+            return None
+        return self._journal_rows[int(sel[0])]
+
+    def save_journal_pdf(self):
+        """Выписка по документу из журнала — тот же PDF, если его не сохранили в момент списания."""
+        rec = self._selected_journal()
+        if rec is None:
+            self.status.configure(text="Выделите документ в журнале.")
+            return
+        view = wd_statement_view(rec)
+        number = re.sub(r"[^\w.-]+", "_", str(rec.get("number") or "бн"), flags=re.U).strip("_") or "бн"
+        sent = str(rec.get("sent_at") or "")[:10].replace("-", "") or datetime.now().strftime("%Y%m%d")
+        path = filedialog.asksaveasfilename(
+            parent=self.root, defaultextension=".pdf", filetypes=[("PDF", "*.pdf")],
+            initialfile=f"выписка_вывода_{number}_{sent}.pdf",
+            initialdir=self.last_dir or None)
+        if not path:
+            return
+        self.last_dir = os.path.dirname(path)
+        note = "" if view["has_lines"] else " Список товаров в журнале не сохранился — в PDF только итог."
+
+        def failed(exc):
+            show_error(APP_TITLE, f"Не удалось сохранить выписку:\n{exc}", parent=self.root)
+
+        BackgroundTask(self, lambda progress: write_withdrawal_statement_pdf(path, rec),
+                       lambda _r: self.status.configure(text=f"Выписка сохранена → {path}.{note}"), failed)
 
     # ── настройки ──
     def collect_settings(self) -> Dict[str, Any]:
@@ -28225,6 +28305,12 @@ def run_selftest(args: List[str]) -> int:
         pos = wd_positions(check.items)
         if len(pos) != 1 or (pos[0]["gtin"], pos[0]["codes"], pos[0]["units"], pos[0]["boxes"]) != (gtu, 1, 6, 1):
             raise RuntimeError(f"позиции списания неверны: {pos}")
+        full = wd_statement_view({"positions": pos, "codes": 9, "units": 1})
+        if not full["has_lines"] or (full["packs"], full["units"], full["codes"]) != (0, 6, 1):
+            raise RuntimeError(f"выписка по журналу неверна: {full}")
+        old = wd_statement_view({"codes": 3, "units": 12, "number": "2"})
+        if old["has_lines"] or (old["packs"], old["units"], old["codes"]) != (0, 12, 3):
+            raise RuntimeError(f"выписка без позиций неверна: {old}")
         saved = WD_JOURNAL_FILE, WD_COUNTER_FILE
         globals()["WD_JOURNAL_FILE"] = Path(tmp) / "withdrawals.jsonl"
         globals()["WD_COUNTER_FILE"] = Path(tmp) / "withdraw_numbers.json"
@@ -28270,8 +28356,18 @@ def run_selftest(args: List[str]) -> int:
         pdf_path = os.path.join(tmp, "positions.pdf")
         xlsx_path = os.path.join(tmp, "positions.xlsx")
         write_withdrawal_positions_pdf(pdf_path, check, p)
+        statement_path = os.path.join(tmp, "statement.pdf")
+        old_path = os.path.join(tmp, "statement-old.pdf")
+        write_withdrawal_statement_pdf(statement_path, {
+            "doc_id": "selftest-wd", "pg": "beer", "number": "5", "reason": "UTILIZATION",
+            "doc_name": "Списание", "action_date": "2026-12-02", "sent_at": "2026-12-02 12:00:00",
+            "status": "CHECKED_OK", "positions": pos})
+        write_withdrawal_statement_pdf(old_path, {
+            "doc_id": "old", "pg": "beer", "number": "2", "codes": 3, "units": 12,
+            "reason": "UTILIZATION", "status": "CHECKED_OK"})
         write_withdrawal_positions_xlsx(xlsx_path, check, p)
-        if open(pdf_path, "rb").read(5) != b"%PDF-":
+        if open(pdf_path, "rb").read(5) != b"%PDF-" or open(statement_path, "rb").read(5) != b"%PDF-" \
+                or open(old_path, "rb").read(5) != b"%PDF-":
             raise RuntimeError("PDF позиций не записан")
         book = lazy_module("openpyxl").load_workbook(xlsx_path, read_only=True)
         try:
