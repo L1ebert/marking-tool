@@ -73,7 +73,8 @@
 Оформление: боковое меню по группам (сворачивается до значков, Ctrl+Tab — следующая страница),
 светлая и тёмная темы или «как в Windows» (переключаются на лету, пункт «Настройки» внизу меню).
 Там же размер окна: автоматически под экран или свой. На небольшом разрешении программа
-сама уменьшает масштаб, чтобы окно открывалось целиком, а не уходило за край.
+сама уменьшает масштаб — и текст, и значки, — чтобы окно открывалось целиком.
+На «Сроках годности» поля, которым не хватает ширины, переносятся на следующую строку.
 
 Библиотеки ставятся автоматически при первом запуске (нужен интернет) в папку
 ~/.universal_tools_app/python_packages, права администратора не нужны.
@@ -561,10 +562,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.15"
+APP_VERSION = "4.9.16"
 WHATS_NEW = (
-    "При каждом запуске программа смотрит GitHub и предлагает обновиться, если версия новее.",
-    "«Настройки»: тема и размер окна — автоматически под экран или свой.",
+    "«Сроки годности» на небольшом экране больше не обрезаются: поля переносятся на следующую строку.",
+    "Значки и текст меняют размер вместе с масштабом окна.",
 )
 
 if IS_FROZEN:
@@ -787,6 +788,18 @@ def resolve_ui_scale(dpi: float, work_w: int, work_h: int, ui: Optional[Dict[str
     if dpi_k < 0.5:
         dpi_k = 1.0
     return min(3.0, max(0.4, dpi_k * pct / 100.0))
+
+
+def ui_point_size(base: float, k: float, dpi: float) -> int:
+    """Размер шрифта в пунктах. На большом экране остаётся обычным: Windows уже увеличила его сама.
+    Когда окно ужимается под маленький экран или свой процент — шрифт уменьшается вместе со значками."""
+    try:
+        k, dpi = float(k), float(dpi)
+    except (TypeError, ValueError):
+        return max(7, int(base))
+    if dpi < 0.5:
+        dpi = 1.0
+    return max(7, min(18, int(round(float(base) * k / dpi))))
 
 
 def clamp_window(win) -> None:
@@ -4012,8 +4025,14 @@ class Theme:
     def dark(self) -> bool:
         return self.name == "dark"
 
-    def setup(self, root, k: float = 1.0, mode: str = "light") -> None:
+    def setup(self, root, k: float = 1.0, mode: str = "light", dpi: float = 1.0) -> None:
         self.root, self.k = root, min(3.0, max(0.4, float(k)))
+        try:
+            self.dpi = float(dpi)
+        except (TypeError, ValueError):
+            self.dpi = 1.0
+        if self.dpi < 0.5:
+            self.dpi = 1.0
         self.style = ttk.Style(root)
         if "clam" in self.style.theme_names():
             self.style.theme_use("clam")
@@ -4152,7 +4171,7 @@ class Theme:
         semi = next((f for f in UI_SEMIBOLD if self._has_font(f)), None)
         mono = next((f for f in MONO_FONTS if self._has_font(f)), None) or \
             tkfont.nametofont("TkFixedFont").cget("family")
-        size = 10
+        size = ui_point_size(10, self.k, getattr(self, "dpi", 1.0))
 
         def strong(sz):
             return dict(family=semi, size=sz, weight="normal") if semi else dict(family=ui, size=sz, weight="bold")
@@ -4729,6 +4748,61 @@ def _popup(menu, event):
         menu.grab_release()
 
 
+class FlowBar(ttk.Frame):
+    """Кнопки и поля в один ряд. Если ряд шире окна — хвост переносится на следующую строку,
+    а не обрезается за краем экрана."""
+
+    def __init__(self, master, **kwargs):
+        super().__init__(master, **kwargs)
+        self._items: List[Tuple[Any, Any, Any]] = []
+        self._rows: List[ttk.Frame] = []
+        self._width = 0
+        self._lock = False
+        self.bind("<Configure>", self._on_configure)
+
+    def add(self, widget, padx=(0, 0), pady=(1, 1)):
+        self._items.append((widget, padx, pady))
+        self.after_idle(self.reflow)
+        return widget
+
+    def _on_configure(self, event):
+        if event.widget is self and not self._lock and event.width != self._width and event.width > 40:
+            self.reflow()
+
+    def reflow(self):
+        if self._lock or not self._items:
+            return
+        width = self.winfo_width()
+        if width < 40:
+            return
+        self._lock = True
+        try:
+            self.update_idletasks()
+            self._width = self.winfo_width()
+            width = self._width
+            for widget, _padx, _pady in self._items:
+                widget.pack_forget()
+            for row in self._rows:
+                row.pack_forget()
+            while len(self._rows) < len(self._items):
+                self._rows.append(ttk.Frame(self))
+            used, row_i = 0, 0
+            row = self._rows[0]
+            row.pack(fill="x", anchor="w")
+            for widget, padx, pady in self._items:
+                extra = (int(padx[0]) + int(padx[1])) if isinstance(padx, tuple) else int(padx) * 2
+                need = widget.winfo_reqwidth() + extra + THEME.s(4)
+                if used and used + need > width:
+                    row_i += 1
+                    row = self._rows[row_i]
+                    row.pack(fill="x", anchor="w")
+                    used = 0
+                widget.pack(in_=row, side="left", padx=padx, pady=pady)
+                used += need
+        finally:
+            self._lock = False
+
+
 def _make_tree(parent, app, columns, stretch_key=None, height=None):
     """Таблица кодов с прокрутками. columns: [(ключ, заголовок, ширина, выравнивание)]."""
     frame = ttk.Frame(parent)
@@ -4737,7 +4811,7 @@ def _make_tree(parent, app, columns, stretch_key=None, height=None):
     for key, title, width, anchor in columns:
         tree.heading(key, text=title, anchor=anchor)
         tree.column(key, width=app.px(width), anchor=anchor, stretch=(key == stretch_key),
-                    minwidth=app.px(width if key == stretch_key else 40))
+                    minwidth=app.px(28))
     vsb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
     hsb = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
     tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
@@ -16250,7 +16324,7 @@ class ChzLoginBar(ttk.LabelFrame):
         super().__init__(master, text="Вход в Честный знак — электронная подпись (КриптоПро)", padding=(8, 4, 8, 6))
         session = app.chz
         ttk.Label(self, text="Сертификат:").grid(row=0, column=0, sticky="w")
-        self.cmb = ttk.Combobox(self, textvariable=session.cert_var, width=80,
+        self.cmb = ttk.Combobox(self, textvariable=session.cert_var, width=36,
                                 values=[c.label() for c in session.certs])
         self.cmb.grid(row=0, column=1, sticky="ew", padx=(6, 0))
         ttk.Button(self, text="Обновить", command=lambda: session.load_certs(force=True)).grid(
@@ -24528,103 +24602,97 @@ class ExpiryTab(ttk.Frame):
     # ── окно ──
     def _build(self):
         px = self.app.px
+        gap = (px(6), 0)
         self.login_bar = ChzLoginBar(self, self.app)
         self.login_bar.pack(fill="x", padx=10, pady=(8, 0))
-        top = ttk.Frame(self, padding=(10, 8, 10, 2))
+        top = FlowBar(self, padding=(10, 8, 10, 2))
         top.pack(fill="x")
-        ttk.Label(top, text="Товарные группы:").pack(side="left")
+        top.add(ttk.Label(top, text="Товарные группы:"), padx=(0, px(6)))
         self.pg_vars: Dict[str, tk.BooleanVar] = {}
         for pg in EXPIRY_PGS:
             var = tk.BooleanVar(value=True)
             self.pg_vars[pg] = var
-            ttk.Checkbutton(top, text=dict(CHZ_PRODUCT_GROUPS).get(pg, pg), variable=var).pack(side="left",
-                                                                                              padx=(8, 0))
-        self.btn_run = ttk.Button(top, text="Обновить из Честного знака", style="Accent.TButton", command=self.run)
-        self.btn_run.pack(side="left", padx=(14, 0))
-        self.btn_file = ttk.Button(top, text="Загрузить файл из ЛК…", command=self.import_file)
-        self.btn_file.pack(side="left", padx=(6, 0))
+            top.add(ttk.Checkbutton(top, text=dict(CHZ_PRODUCT_GROUPS).get(pg, pg), variable=var), padx=gap)
+        self.btn_run = top.add(ttk.Button(top, text="Обновить из Честного знака", style="Accent.TButton",
+                                          command=self.run), padx=(px(14), 0))
+        self.btn_file = top.add(ttk.Button(top, text="Загрузить файл из ЛК…", command=self.import_file), padx=gap)
         Tooltip(self.btn_file, lambda: "Выгрузка кодов из личного кабинета Честного знака (.xlsx, .csv или .zip): "
                                        "список и сроки берутся из файла, без ожидания выгрузки по API. Чего в файле "
                                        "нет (срок, вид упаковки) — программа доберёт из ЧЗ, если выполнен вход.")
-        self.btn_stop = ttk.Button(top, text="Стоп", style="Danger.TButton", command=self.stop_flag.set,
-                                   state="disabled")
-        self.btn_stop.pack(side="left", padx=(6, 0))
-        self.progress = ttk.Progressbar(top, mode="determinate", length=px(160), maximum=1000)
-        self.progress.pack(side="right")
+        self.btn_stop = top.add(ttk.Button(top, text="Стоп", style="Danger.TButton", command=self.stop_flag.set,
+                                           state="disabled"), padx=gap)
+        self.progress = top.add(ttk.Progressbar(top, mode="determinate", length=px(160), maximum=1000), padx=gap)
 
-        opts = ttk.Frame(self, padding=(10, 2, 10, 2))
+        opts = FlowBar(self, padding=(10, 2, 10, 2))
         opts.pack(fill="x")
-        ttk.Label(opts, text="Жёлтым — срок меньше").pack(side="left")
+        opts.add(ttk.Label(opts, text="Жёлтым — срок меньше"))
         self.yellow_var = tk.StringVar(value="6")
-        spin_y = ttk.Spinbox(opts, from_=1, to=36, width=4, textvariable=self.yellow_var, command=self.refill)
-        spin_y.pack(side="left", padx=(6, 0))
-        ttk.Label(opts, text="мес., красным — меньше").pack(side="left", padx=(6, 0))
+        spin_y = opts.add(ttk.Spinbox(opts, from_=1, to=36, width=4, textvariable=self.yellow_var,
+                                      command=self.refill), padx=gap)
+        opts.add(ttk.Label(opts, text="мес., красным — меньше"), padx=gap)
         self.red_var = tk.StringVar(value="3")
-        spin_r = ttk.Spinbox(opts, from_=0, to=36, width=4, textvariable=self.red_var, command=self.refill)
-        spin_r.pack(side="left", padx=(6, 0))
+        spin_r = opts.add(ttk.Spinbox(opts, from_=0, to=36, width=4, textvariable=self.red_var,
+                                     command=self.refill), padx=gap)
         for spin in (spin_y, spin_r):
             spin.bind("<Return>", lambda e: self.refill())
             spin.bind("<FocusOut>", lambda e: self.refill())
-        ttk.Label(opts, text="мес.").pack(side="left", padx=(4, 0))
-        ship = ttk.Frame(self, padding=(10, 0, 10, 2))
+        opts.add(ttk.Label(opts, text="мес."), padx=(px(4), 0))
+        self.auto_var = tk.BooleanVar(value=False)
+        auto = opts.add(ttk.Checkbutton(opts, text="обновлять раз в сутки", variable=self.auto_var),
+                        padx=(px(14), 0))
+        Tooltip(auto, lambda: "Пока программа открыта и выполнен вход в Честный знак, список обновляется сам раз в сутки.")
+
+        ship = FlowBar(self, padding=(10, 0, 10, 2))
         ship.pack(fill="x")
         self.ship_var = tk.BooleanVar(value=True)
-        ttk.Label(ship, text="Годен до:").pack(side="left")
+        ship.add(ttk.Label(ship, text="Годен до:"))
         self.exp_var = tk.StringVar()
-        ent = ttk.Entry(ship, textvariable=self.exp_var, width=24)
-        ent.pack(side="left", padx=(6, 0))
+        ent = ship.add(ttk.Entry(ship, textvariable=self.exp_var, width=22), padx=gap)
         ent.bind("<Return>", lambda e: self.refill())
         Tooltip(ent, lambda: "30.06.2027 — точная дата; 30.06 — 30 июня любого года; 06.2027 — весь месяц; "
                              "01.06.2027-30.06.2027 — период. Пусто — все сроки. Enter — применить.")
-        ttk.Button(ship, text="Применить", command=self.refill).pack(side="left", padx=(6, 0))
-        ttk.Button(ship, text="×", width=3, command=lambda: (self.exp_var.set(""), self.refill())).pack(
-            side="left", padx=(2, 0))
-        ttk.Checkbutton(ship, text="не считать коды в отгрузке (отгружены / в движении по УПД, покупатель ещё не принял)",
-                        variable=self.ship_var, command=self.refill).pack(side="left", padx=(18, 0))
-        self.auto_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(opts, text="обновлять самой раз в сутки (пока программа открыта и выполнен вход в ЧЗ)",
-                        variable=self.auto_var).pack(side="left", padx=(18, 0))
+        ship.add(ttk.Button(ship, text="Применить", command=self.refill), padx=gap)
+        ship.add(ttk.Button(ship, text="×", width=3, command=lambda: (self.exp_var.set(""), self.refill())),
+                 padx=(px(2), 0))
+        ship_cb = ship.add(ttk.Checkbutton(ship, text="не считать коды в отгрузке", variable=self.ship_var,
+                                           command=self.refill), padx=(px(14), 0))
+        Tooltip(ship_cb, lambda: "Отгружены или в движении по УПД: покупатель ещё не принял, но по сути это уже не наш товар.")
 
-        flt = ttk.Frame(self, padding=(10, 2, 10, 4))
+        flt = FlowBar(self, padding=(10, 2, 10, 4))
         flt.pack(fill="x")
-        ttk.Label(flt, text="Показать:").pack(side="left")
+        flt.add(ttk.Label(flt, text="Показать:"))
         self.show_var = tk.StringVar(value=EXPIRY_SHOW[0][1])
-        cmb = ttk.Combobox(flt, textvariable=self.show_var, width=24, state="readonly",
-                           values=[label for _k, label in EXPIRY_SHOW])
-        cmb.pack(side="left", padx=(6, 0))
+        cmb = flt.add(ttk.Combobox(flt, textvariable=self.show_var, width=22, state="readonly",
+                                   values=[label for _k, label in EXPIRY_SHOW]), padx=gap)
         cmb.bind("<<ComboboxSelected>>", lambda e: self.refill())
-        ttk.Label(flt, text="Вид:").pack(side="left", padx=(14, 0))
+        flt.add(ttk.Label(flt, text="Вид:"), padx=(px(10), 0))
         self.unit_var = tk.StringVar(value=EXPIRY_KINDS[0][1])
-        cmb_unit = ttk.Combobox(flt, textvariable=self.unit_var, width=16, state="readonly",
-                                values=[label for _k, label in EXPIRY_KINDS])
-        cmb_unit.pack(side="left", padx=(6, 0))
+        cmb_unit = flt.add(ttk.Combobox(flt, textvariable=self.unit_var, width=16, state="readonly",
+                                        values=[label for _k, label in EXPIRY_KINDS]), padx=gap)
         cmb_unit.bind("<<ComboboxSelected>>", lambda e: self.refill())
         Tooltip(cmb_unit, lambda: "«Всё вместе» — штуки и упаковки, как раньше. «Только штуки» — коды товара. "
                                   "«Только упаковки» — групповые. Excel, копирование и вывод из оборота "
                                   "берут то же, что видно в таблице. Вкладка «Остатки» не сужается.")
-        ttk.Label(flt, text="Ввод в оборот:").pack(side="left", padx=(14, 0))
+        flt.add(ttk.Label(flt, text="Ввод в оборот:"), padx=(px(10), 0))
         self.period_var = tk.StringVar(value=EXPIRY_PERIODS[0][1])
-        cmb = ttk.Combobox(flt, textvariable=self.period_var, width=14, state="readonly",
-                           values=[label for _k, label in EXPIRY_PERIODS])
-        cmb.pack(side="left", padx=(6, 0))
+        cmb = flt.add(ttk.Combobox(flt, textvariable=self.period_var, width=14, state="readonly",
+                                   values=[label for _k, label in EXPIRY_PERIODS]), padx=gap)
         cmb.bind("<<ComboboxSelected>>", lambda e: self._period_changed())
-        ttk.Label(flt, text="с").pack(side="left", padx=(8, 0))
+        flt.add(ttk.Label(flt, text="с"), padx=(px(8), 0))
         self.from_var = tk.StringVar(value=f"01.01.{datetime.now().year}")
-        self.ent_from = ttk.Entry(flt, textvariable=self.from_var, width=11)
-        self.ent_from.pack(side="left", padx=(4, 0))
-        ttk.Label(flt, text="по").pack(side="left", padx=(6, 0))
+        self.ent_from = flt.add(ttk.Entry(flt, textvariable=self.from_var, width=11), padx=(px(4), 0))
+        flt.add(ttk.Label(flt, text="по"), padx=(px(6), 0))
         self.to_var = tk.StringVar(value=datetime.now().strftime("%d.%m.%Y"))
-        self.ent_to = ttk.Entry(flt, textvariable=self.to_var, width=11)
-        self.ent_to.pack(side="left", padx=(4, 0))
+        self.ent_to = flt.add(ttk.Entry(flt, textvariable=self.to_var, width=11), padx=(px(4), 0))
         for ent in (self.ent_from, self.ent_to):
             ent.bind("<Return>", lambda e: self.refill())
             ent.bind("<FocusOut>", lambda e: self.refill())
-        ttk.Label(flt, text="Поиск (код, GTIN, товар):").pack(side="left", padx=(14, 0))
+        flt.add(ttk.Label(flt, text="Поиск:"), padx=(px(10), 0))
         self.find_var = tk.StringVar()
-        ent = ttk.Entry(flt, textvariable=self.find_var, width=24)
-        ent.pack(side="left", padx=(6, 0))
+        ent = flt.add(ttk.Entry(flt, textvariable=self.find_var, width=18), padx=gap)
         ent.bind("<Return>", lambda e: self.refill())
-        ttk.Button(flt, text="Найти", command=self.refill).pack(side="left", padx=(6, 0))
+        Tooltip(ent, lambda: "Код, GTIN или название товара. Enter — найти.")
+        flt.add(ttk.Button(flt, text="Найти", command=self.refill), padx=gap)
 
         self.lbl_summary = ttk.Label(self, text="", font=self.app.bold, padding=(10, 4, 10, 2), justify="left")
         self.lbl_summary.pack(fill="x")
@@ -24633,19 +24701,19 @@ class ExpiryTab(ttk.Frame):
                                 text="«Обновить из Честного знака» — все коды организации «в обороте» (штуки и "
                                      "групповые упаковки) и срок годности каждого. Сотни тысяч кодов — несколько минут.")
         self.status.pack(side="bottom", fill="x")
-        bf = ttk.Frame(self, padding=(10, 4, 10, 0))
+        bf = FlowBar(self, padding=(10, 4, 10, 0))
         bf.pack(side="bottom", fill="x")
-        ttk.Button(bf, text="Подробно о коде (ответ ЧЗ)…", command=self.details).pack(side="left")
-        ttk.Button(bf, text="Копировать коды", command=self.copy_codes).pack(side="left", padx=6)
-        ttk.Button(bf, text="В «Статусы ЧЗ»", command=self.to_gis).pack(side="left")
-        ttk.Button(bf, text="Сохранить Excel…", command=self.save_xlsx).pack(side="left", padx=6)
-        ttk.Button(bf, text="Вывести из оборота…", command=self.to_withdraw).pack(side="left", padx=(12, 0))
+        bf.add(ttk.Button(bf, text="Подробно о коде…", command=self.details))
+        bf.add(ttk.Button(bf, text="Копировать коды", command=self.copy_codes), padx=gap)
+        bf.add(ttk.Button(bf, text="В «Статусы ЧЗ»", command=self.to_gis))
+        bf.add(ttk.Button(bf, text="Сохранить Excel…", command=self.save_xlsx), padx=gap)
+        bf.add(ttk.Button(bf, text="Вывести из оборота…", command=self.to_withdraw), padx=(px(12), 0))
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True, padx=10, pady=(4, 0))
         self.codes_nb = nb
         f_codes = ttk.Frame(nb)
         nb.add(f_codes, text="Коды")
-        tf, self.tree = _make_tree(f_codes, self.app, self.COLUMNS, stretch_key="product")
+        tf, self.tree = _make_tree(f_codes, self.app, self.COLUMNS, stretch_key="product", height=4)
         tf.pack(fill="both", expand=True)
         f_stock = ttk.Frame(nb)
         nb.add(f_stock, text="Остатки")
@@ -24653,13 +24721,14 @@ class ExpiryTab(ttk.Frame):
                                    justify="left", padding=(2, 4))
         self.lbl_stock.pack(fill="x")
         autowrap(self.lbl_stock)
-        sb = ttk.Frame(f_stock)
+        sb = FlowBar(f_stock)
         sb.pack(fill="x")
-        ttk.Button(sb, text="Остатки в Excel…", command=self.save_stock).pack(side="left", padx=(2, 0), pady=(0, 4))
-        ttk.Button(sb, text="Остатки в PDF…", command=self.save_stock_pdf).pack(side="left", padx=(6, 0), pady=(0, 4))
-        ttk.Label(sb, text="Двойной щелчок по строке — коды этой позиции на вкладке «Коды».",
-                  style="Muted.TLabel").pack(side="left", padx=(10, 0))
-        stf, self.stock_tree = _make_tree(f_stock, self.app, self.STOCK_COLUMNS, stretch_key="product")
+        sb.add(ttk.Button(sb, text="Остатки в Excel…", command=self.save_stock), padx=(2, 0), pady=(0, 4))
+        sb.add(ttk.Button(sb, text="Остатки в PDF…", command=self.save_stock_pdf), padx=(6, 0), pady=(0, 4))
+        hint = sb.add(ttk.Label(sb, text="Двойной щелчок — коды этой позиции.", style="Muted.TLabel"),
+                      padx=(10, 0), pady=(0, 4))
+        Tooltip(hint, lambda: "Двойной щелчок по строке открывает коды этой позиции на вкладке «Коды».")
+        stf, self.stock_tree = _make_tree(f_stock, self.app, self.STOCK_COLUMNS, stretch_key="product", height=4)
         stf.pack(fill="both", expand=True)
         self.stock_tree.bind("<Double-1>", self._stock_open)
         self._stock_rows: List[Dict[str, Any]] = []
@@ -27422,7 +27491,8 @@ class MainApp:
 
     def _fonts_and_styles(self):
         ui = self.settings.get("ui") if isinstance(self.settings.get("ui"), dict) else {}
-        THEME.setup(self.root, self.k, str(ui.get("theme") or "light"))
+        THEME.setup(self.root, self.k, str(ui.get("theme") or "light"),
+                    dpi=self.root.winfo_fpixels("1i") / 96.0)
         self.mono, self.bold, self.bold_big = THEME.fonts["mono"], THEME.fonts["bold"], THEME.fonts["big"]
         has_ico = IS_FROZEN or (IS_PORTABLE and os.path.isfile(os.environ.get("UIM_ICON", "")))
         if not (has_ico and sys.platform == "win32"):      # у EXE и переносной версии — значок .ico
@@ -28409,7 +28479,11 @@ def run_selftest(args: List[str]) -> int:
             raise RuntimeError("свой размер 80% посчитан неверно")
         if ui_scale_choice({"scale": "custom", "scale_pct": 10}) != ("custom", UI_SCALE_MIN):
             raise RuntimeError("слишком мелкий размер не ограничен")
-        return f"1366×768 → {small:.2f}; свой размер отдельно"
+        if ui_point_size(10, 1.0, 1.0) != 10 or ui_point_size(10, 1.5, 1.5) != 10:
+            raise RuntimeError("на большом экране шрифт не должен увеличиваться второй раз")
+        if ui_point_size(10, 0.8, 1.0) != 8:
+            raise RuntimeError("свой размер 80% не уменьшил шрифт")
+        return f"1366×768 → {small:.2f}; свой размер и шрифт вместе со значками"
 
     step("обновление с GitHub: версия и замена файла", update_offer)
     step("окно по размеру экрана", window_fit)
