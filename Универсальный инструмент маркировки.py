@@ -26,7 +26,8 @@
                       выведенные из оборота, списанные и расформированные в таблице кодов не показываются
                       (их число — над таблицей; выведенные — «Показать» → «выведены из оборота»);
                       после входа статусы уже загруженных кодов сверяются сами, полная выгрузка —
-                      если прошлой больше 3 суток;
+                      если прошлой больше 3 суток; на слабом компьютере список открывается частями,
+                      сверка идёт по одному запросу и не перерисовывает таблицу на каждом шаге;
                       вкладка «Остатки» — штуки и упаковки по товару на балансе ЧЗ;
                       кнопка «Вывести из оборота…» передаёт коды на страницу вывода;
   • Вывод из оборота — документ «Вывод из оборота» (LK_RECEIPT): причина, номер по порядку,
@@ -551,10 +552,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.21"
+APP_VERSION = "4.9.22"
 WHATS_NEW = (
-    "После входа «Сроки годности» сами сверяют статусы уже загруженных кодов.",
-    "Полную выгрузку заказывают, только если прошлой больше 3 суток.",
+    "«Сроки годности» больше не вешают слабый компьютер при открытии списка.",
+    "Сверка статусов идёт по одному запросу и не перерисовывает таблицу, пока не закончит.",
 )
 
 if IS_FROZEN:
@@ -22962,11 +22963,18 @@ EXPIRY_CACHE_FILE = APP_HOME / "expiry_balance.sqlite3"
 EXPIRY_PGS = ["beer", "nabeer", "water", "softdrinks"]     # группы организации: выбор в окне выгрузки
 EXPIRY_SEARCH_PAGE = 1000          # кодов на странице cises/search (не примет — 100)
 EXPIRY_SEARCH_RPS = 4.0            # страниц списка в секунду, не чаще
-EXPIRY_SHOW_LIMIT = 20000          # строк в таблице окна (самые ранние сроки — сверху; все строки — в Excel)
+EXPIRY_SHOW_LIMIT = 4000           # строк в таблице окна: больше на слабом компьютере вешает окно и удалённый стол
+EXPIRY_TREE_CHUNK = 200            # строк за один заход отрисовки, чтобы окно успевало дышать
+EXPIRY_SYNC_BATCH = 500            # кодов в одном запросе сверки статусов (один ответ в памяти)
+EXPIRY_SYNC_WORKERS = 1            # сверка после входа — в один поток, чтобы не занять весь процессор
+EXPIRY_SYNC_RPS = 2.0              # запросов сверки в секунду
+EXPIRY_SYNC_PAUSE = 0.15           # пауза между пачками, чтобы удалённое подключение не отваливалось
+EXPIRY_LOW_RAM_MB = 900            # ниже — сверку останавливаем, список на экране не трогаем
+EXPIRY_FULL_RAM_MB = 1600          # ниже — полную выгрузку сами не начинаем
 EXPIRY_AUTO_HOURS = 24             # пока программа открыта: сверка статусов не чаще раза в сутки
 EXPIRY_FULL_AFTER_DAYS = 3         # полная выгрузка, если прошлой больше 3 суток
 EXPIRY_MAX_CODES = 5_000_000      # полная выгрузка пива — несколько миллионов строк; выше — стоп, чтобы не съесть память
-EXPIRY_INFO_BATCH = 10000          # кодов cises/info за один заход (столько ответов в памяти, не больше)
+EXPIRY_INFO_BATCH = 1000           # кодов cises/info за один заход (столько ответов в памяти, не больше)
 EXPIRY_DISPENSER_WAIT_MIN = 180    # ждать готовности выгрузки ЧЗ, минут
 EXPIRY_DISPENSER_FIRST_WAIT = 5.0  # первый вопрос о готовности — через столько секунд, дальше — раз в POLL
 EXPIRY_DISPENSER_POLL = 15.0
@@ -23174,9 +23182,52 @@ def _expiry_date(value: Any) -> str:
     return ""
 
 
+def available_ram_mb() -> int:
+    """Сколько мегабайт памяти свободно. На Windows — физическая, на остальных — по /proc, если она есть."""
+    if sys.platform == "win32":
+        import ctypes
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+        status = MEMORYSTATUSEX()
+        status.dwLength = ctypes.sizeof(status)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return int(status.ullAvailPhys // (1024 * 1024))
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return 4096
+
+
+def _ease_background_thread() -> None:
+    """Фоновый поток сверки не должен отбирать процессор у окна и удалённого стола."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        kernel = ctypes.windll.kernel32
+        kernel.SetThreadPriority(kernel.GetCurrentThread(), -1)   # ниже обычного
+    except Exception:
+        pass
+
+
 def _info_parallel(client: "ChzClient", codes: List[str], stop: Optional[threading.Event],
                    report: Optional[Callable[[int], None]] = None, workers: int = ACCEPT_WORKERS,
-                   rps: float = ACCEPT_RPS, batch: int = CHZ_BATCH) -> Tuple[Dict[str, Dict[str, Any]], bool]:
+                   rps: float = ACCEPT_RPS, batch: int = CHZ_BATCH, ease: bool = False
+                   ) -> Tuple[Dict[str, Dict[str, Any]], bool]:
     """cises/info по многим кодам — пачками в несколько потоков. → ({код: запись}, остановлено ли)."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
     out: Dict[str, Dict[str, Any]] = {}
@@ -23198,7 +23249,8 @@ def _info_parallel(client: "ChzClient", codes: List[str], stop: Optional[threadi
                 report(done["n"])
         return res
 
-    pool = ThreadPoolExecutor(max_workers=max(1, min(workers, len(chunks))), thread_name_prefix="chz-expiry")
+    pool = ThreadPoolExecutor(max_workers=max(1, min(workers, len(chunks))), thread_name_prefix="chz-expiry",
+                              initializer=_ease_background_thread if ease else None)
     try:
         for fut in as_completed([pool.submit(one, c) for c in chunks]):
             res = fut.result()
@@ -23567,7 +23619,8 @@ class ExpiryStore:
             con.execute("PRAGMA journal_mode=WAL")      # окно читает, пока обновление пишет
         except sqlite3.DatabaseError:
             pass
-        con.execute("PRAGMA cache_size=-32000")          # не больше ~32 МБ кэша
+        con.execute("PRAGMA cache_size=-16000")          # ~16 МБ кэша: на 8 ГБ памяти больший кэш ни к чему
+        con.execute("PRAGMA temp_store=FILE")            # большая сортировка уходит на диск, а не в память
         con.create_function("pylower", 1, lambda v: (v or "").lower())
         return con
 
@@ -23678,6 +23731,23 @@ class ExpiryStore:
             extra.append("kind = :uk")
         return " AND ".join(cond) or "1", extra
 
+    def _window_rows(self, con, where: str, params: Dict[str, Any], limit: int):
+        """Первые строки окна по индексу срока, без сортировки всей таблицы в памяти.
+        Сначала коды со сроком (ранние сверху), потом без срока. На миллионах строк полная сортировка
+        забивала память слабого компьютера."""
+        cols = ", ".join(self.COLS)
+        lim = max(0, int(limit))
+        dated = f"{where} AND expiration != ''"
+        rows = list(con.execute(
+            f"SELECT {cols} FROM codes WHERE {dated} ORDER BY expiration LIMIT :lim",
+            dict(params, lim=lim)))
+        if len(rows) < lim:
+            empty = f"{where} AND (expiration IS NULL OR expiration = '')"
+            rows.extend(con.execute(
+                f"SELECT {cols} FROM codes WHERE {empty} LIMIT :lim",
+                dict(params, lim=lim - len(rows))))
+        return rows
+
     def query(self, bounds: Tuple[str, str, str], show: str = "all", date_from: str = "", date_to: str = "",
               needle: str = "", limit: int = EXPIRY_SHOW_LIMIT, hide_ship: bool = False,
               exp_filter: Tuple[str, str, str] = ("", "", ""), unit: str = "") -> Dict[str, Any]:
@@ -23713,10 +23783,7 @@ class ExpiryStore:
             for level, n in con.execute(f"SELECT {self.LEVEL_SQL} AS lvl, IFNULL(SUM(units_inside), 0) FROM codes "
                                         f"WHERE {period} GROUP BY lvl", params):
                 inside[level] += int(n or 0)
-            rows = [ExpiryRow(*[v or "" for v in t]) for t in con.execute(
-                f"SELECT {', '.join(self.COLS)} FROM codes WHERE {where} "
-                "ORDER BY expiration = '', expiration, product, gtin, kind, cis LIMIT :lim",
-                dict(params, lim=int(limit)))]
+            rows = [ExpiryRow(*[v or "" for v in t]) for t in self._window_rows(con, where, params, limit)]
         finally:
             con.close()
         return {"badge": int(badge), "levels": levels, "units": units, "groups": groups, "matched": int(matched),
@@ -24240,15 +24307,18 @@ def expiry_full_due(refreshed: str, now: Optional[datetime] = None,
 
 def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
                          progress: Optional[Callable[[float, str], None]] = None,
-                         stop: Optional[threading.Event] = None, workers: int = ACCEPT_WORKERS,
-                         rps: float = ACCEPT_RPS) -> Dict[str, Any]:
+                         stop: Optional[threading.Event] = None, workers: int = EXPIRY_SYNC_WORKERS,
+                         rps: float = EXPIRY_SYNC_RPS) -> Dict[str, Any]:
     """Статусы уже загруженных кодов «в обороте» — заново из Честного знака, без новой выгрузки.
     Выведенные и расформированные остаются в базе, но из таблицы их прячет обычный отбор.
     Чужой код (владелец уже другой) из списка убирается. Коды, по которым ЧЗ ничего не ответил, не трогаются.
-    Спрашиваем только то, что ещё может быть на балансе: выведенные и расформированные второй раз не качаем."""
+    Спрашиваем только то, что ещё может быть на балансе: выведенные и расформированные второй раз не качаем.
+    По одному запросу и с паузой: на компьютере с 8 ГБ памяти несколько потоков и перерисовка таблицы
+    вешали окно и обрывали удалённое подключение."""
     say = progress or (lambda frac, text: None)
     counts: Counter = Counter()
     inn = client.inn
+    _ease_background_thread()
     con = store.connect()
     stopped = False
     try:
@@ -24260,16 +24330,20 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
             if stop is not None and stop.is_set():
                 stopped = True
                 break
+            free = available_ram_mb()
+            if free < EXPIRY_LOW_RAM_MB:
+                counts["low_memory"] = free
+                break
             rows = con.execute(
                 "SELECT cis FROM codes WHERE cis > ? AND " + ExpiryStore.ACTIVE_SQL + " ORDER BY cis LIMIT ?",
-                (last, EXPIRY_INFO_BATCH)).fetchall()
+                (last, EXPIRY_SYNC_BATCH)).fetchall()
             if not rows:
                 break
             codes = [r[0] for r in rows]
             last = codes[-1]
             base = done
             got, halted = _info_parallel(
-                client, codes, stop, workers=workers, rps=rps,
+                client, codes, stop, workers=workers, rps=rps, ease=True,
                 report=lambda n, base=base: say((base + n) / max(1, total),
                                                 f"Статусы: {base + n} из {total}…"))
             if halted:
@@ -24299,7 +24373,12 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
             con.commit()
             del got
             done += len(codes)
-        if not stopped:
+            if len(codes) >= EXPIRY_SYNC_BATCH and stop is not None and stop.wait(EXPIRY_SYNC_PAUSE):
+                stopped = True
+                break
+            if len(codes) >= EXPIRY_SYNC_BATCH and stop is None:
+                time.sleep(EXPIRY_SYNC_PAUSE)
+        if not stopped and not counts.get("low_memory"):
             stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
             con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('status_sync', ?)", (stamp,))
             con.commit()
@@ -24640,7 +24719,7 @@ class ExpiryTab(ttk.Frame):
         self.last_dir = ""
         self._day = ""
         self._catch_up_done = False
-        self._last_live = 0.0
+        self._fill_token = None
         self._build()
         self.after(1200, self._load_cache)
         self.after(self.TICK_MS, self._tick)
@@ -24979,11 +25058,6 @@ class ExpiryTab(ttk.Frame):
                 self.progress.configure(mode="determinate")
             self.progress.configure(value=int(frac * 1000))
         self.status.configure(text=text)
-        if frac >= 0 and text.startswith("Статусы:") and self.meta is not None:
-            now = time.monotonic()
-            if now - self._last_live >= 2:
-                self._last_live = now
-                self.refill()
 
     def sync_after_login(self) -> None:
         """Один раз за запуск: как только есть вход, сверить статусы сохранённого списка."""
@@ -25002,13 +25076,18 @@ class ExpiryTab(ttk.Frame):
 
         def work(progress):
             sync = expiry_sync_statuses(self.app.chz.client, self.store, progress, self.stop_flag)
-            if sync.get("stopped") or not full:
+            if sync.get("stopped") or sync.get("low_memory") or not full:
                 return sync, None
             if not pgs:
                 sync["no_pgs"] = True
                 return sync, None
+            free = available_ram_mb()
+            if free < EXPIRY_FULL_RAM_MB:
+                sync["low_memory"] = free
+                return sync, None
             progress(-1.0, "Прошлой выгрузке больше 3 суток, заказываю новую…")
-            return sync, expiry_refresh(self.app.chz.client, pgs, self.store, progress, self.stop_flag)
+            return sync, expiry_refresh(self.app.chz.client, pgs, self.store, progress, self.stop_flag,
+                                        workers=EXPIRY_SYNC_WORKERS, rps=EXPIRY_SYNC_RPS)
 
         def done(res):
             sync, full_res = res
@@ -25023,6 +25102,12 @@ class ExpiryTab(ttk.Frame):
             self.refill()
             if sync.get("stopped"):
                 self.status.configure(text="Остановлено. Статусы, которые уже успели свериться, сохранены.")
+                return
+            if sync.get("low_memory"):
+                self.status.configure(
+                    text=f"Сверку остановил: свободно только {sync['low_memory']} МБ памяти, "
+                         "чтобы компьютер не завис. Уже сверенное сохранено. "
+                         "Полную выгрузку сам не заказываю — закройте лишнее и нажмите «Обновить из Честного знака».")
                 return
             bits = []
             if sync.get("retired"):
@@ -25217,18 +25302,32 @@ class ExpiryTab(ttk.Frame):
         self.shown = q["rows"]
         self.matched = q["matched"]
         tree = self.tree
-        tree.delete(*tree.get_children())
+        self._fill_token = token = object()
+        kids = tree.get_children()
+        if kids:
+            tree.delete(*kids)
+        names = dict(CHZ_PRODUCT_GROUPS)
         tag_of = {k: tag for k, _label, tag in EXPIRY_LEVELS}
-        for i, r in enumerate(self.shown):
-            level = expiry_level_fast(r.expiration, bounds)
-            days = _days_left(r.expiration, today_dt) if r.expiration else None
-            exp = _ru_date(r.expiration) + (" *" if r.exp_src == "по вложенным" else "") if r.expiration else "—"
-            tree.insert("", "end", iid=str(i), tags=(tag_of.get(level, ""),),
-                        values=(exp, expiry_left_text(level, days), EXPIRY_KIND_RU.get(r.kind, r.kind) or "—",
-                                r.units_inside or "", r.cis,
-                                r.gtin, r.product, r.parent or "—", _ru_date(r.introduced) or "—",
-                                self._state_text(r),
-                                dict(CHZ_PRODUCT_GROUPS).get(r.pg, r.pg)))
+        rows = self.shown
+
+        def pump(i: int = 0) -> None:
+            if self._fill_token is not token:
+                return
+            end = min(i + EXPIRY_TREE_CHUNK, len(rows))
+            for n in range(i, end):
+                r = rows[n]
+                level = expiry_level_fast(r.expiration, bounds)
+                days = _days_left(r.expiration, today_dt) if r.expiration else None
+                exp = _ru_date(r.expiration) + (" *" if r.exp_src == "по вложенным" else "") if r.expiration else "—"
+                tree.insert("", "end", iid=str(n), tags=(tag_of.get(level, ""),),
+                            values=(exp, expiry_left_text(level, days), EXPIRY_KIND_RU.get(r.kind, r.kind) or "—",
+                                    r.units_inside or "", r.cis,
+                                    r.gtin, r.product, r.parent or "—", _ru_date(r.introduced) or "—",
+                                    self._state_text(r), names.get(r.pg, r.pg)))
+            if end < len(rows):
+                self.after(1, lambda i=end: pump(i))
+
+        pump()
         levels, units = q["levels"], q["units"]
         total = sum(levels.values())
         n_units, n_groups = sum(units.values()), sum(q["groups"].values())
@@ -29176,8 +29275,18 @@ def run_selftest(args: List[str]) -> int:
         if (synced.get("retired") != 1 or synced.get("disaggregated") != 1 or synced.get("not_ours") != 1
                 or shown["matched"] != 1 or shown["rows"][0].cis != "KEEP"
                 or sync_store.query(bounds, show="retired")["matched"] != 1
-                or shown.get("disaggregated") != 1):
+                or shown.get("disaggregated") != 1 or available_ram_mb() <= 0):
             raise RuntimeError(f"сверка статусов неверная: {synced}, {shown['matched']}")
+        con = sync_store.connect()
+        try:
+            con.execute("INSERT INTO codes(cis, pg, kind, status, expiration) "
+                        "VALUES ('NODATE', 'beer', 'U', 'INTRODUCED', '')")
+            con.commit()
+        finally:
+            con.close()
+        ordered = sync_store.query(bounds)["rows"]
+        if not ordered or not ordered[0].expiration or ordered[-1].cis != "NODATE":
+            raise RuntimeError("коды без срока должны быть в конце окна, без полной сортировки таблицы")
         return ("выгрузка, постраничный путь и файл из ЛК: чужие и в отгрузке отсеяны, выведенные из оборота "
                 "и расформированные в общем списке не показаны, дата по Москве, штук в упаковке по составу, "
                 "отбор по сроку, при запуске сверяются статусы, полная выгрузка — раз в 3 суток")
