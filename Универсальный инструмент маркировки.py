@@ -549,12 +549,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.18"
+APP_VERSION = "4.9.19"
 WHATS_NEW = (
-    "На «Сроках годности» товарные группы больше не занимают строку.",
-    "«Обновить из Честного знака» открывает окно: отмечаете группы и заказываете выгрузку.",
-    "Над таблицей написано, какая товарная группа сейчас показана.",
-    "Файл из личного кабинета спрашивает группу: в самом файле её обычно нет.",
+    "«Загрузить вручную» снова просто берёт файл выгрузки с компьютера, без вопроса о группе.",
+    "Группу спрашивает только «Обновить из Честного знака».",
 )
 
 if IS_FROZEN:
@@ -24247,8 +24245,7 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
                        rps: float = ACCEPT_RPS, pg: str = "") -> ExpiryResult:
     """Файл выгрузки из ЛК ЧЗ (.xlsx / .csv / .zip) → список вместо полученного по API. Срок, вид упаковки
     и вложение — из файла; чего в файле нет — из cises/info, если выполнен вход (иначе остаётся пустым).
-    pg — группа этого файла: в выгрузке из личного кабинета столбца группы часто нет, файл целиком одной группы.
-    Если столбец в файле есть, он важнее."""
+    pg — запасная группа, если в файле нет своего столбца. Окно её не спрашивает: ручная загрузка берёт группу из файла."""
     logged = client is not None and client.logged_in
     res = ExpiryResult(inn=(client.inn or "") if client is not None else "", pgs=[])   # ИНН последнего входа
     counts: Counter = Counter()
@@ -24532,7 +24529,6 @@ class ExpiryTab(ttk.Frame):
         self.busy = False
         self.stop_flag = threading.Event()
         self.last_dir = ""
-        self.file_pg = EXPIRY_PGS[0]          # группа прошлого файла из ЛК: в файле её обычно нет
         self._day = ""
         self._build()
         self.after(1200, self._load_cache)
@@ -24551,12 +24547,12 @@ class ExpiryTab(ttk.Frame):
         self.btn_run = ttk.Button(top, text="Обновить из Честного знака", style="Accent.TButton",
                                   command=self.ask_refresh)
         self.btn_run.pack(side="left", padx=(14, 0))
-        self.btn_file = ttk.Button(top, text="Загрузить файл из ЛК…", command=self.import_file)
+        self.btn_file = ttk.Button(top, text="Загрузить вручную…", command=self.import_file)
         self.btn_file.pack(side="left", padx=(6, 0))
-        Tooltip(self.btn_file, lambda: "Выгрузка кодов из личного кабинета Честного знака (.xlsx, .csv или .zip): "
-                                       "список и сроки берутся из файла, без ожидания выгрузки по API. Чего в файле "
-                                       "нет (срок, вид упаковки) — программа доберёт из ЧЗ, если выполнен вход. "
-                                       "Сначала спросит товарную группу: в таком файле её обычно нет, он весь одной группы.")
+        Tooltip(self.btn_file, lambda: "Файл выгрузки с этого компьютера (.xlsx, .csv или .zip): "
+                                       "список и сроки берутся из файла, без заказа выгрузки в Честном знаке. "
+                                       "Чего в файле нет (срок, вид упаковки) — программа доберёт из ЧЗ, если выполнен вход. "
+                                       "Товарную группу берёт из файла, если столбец есть.")
         self.btn_stop = ttk.Button(top, text="Стоп", style="Danger.TButton", command=self.stop_flag.set,
                                    state="disabled")
         self.btn_stop.pack(side="left", padx=(6, 0))
@@ -24726,7 +24722,7 @@ class ExpiryTab(ttk.Frame):
                 labels.append(title)
         if not labels:
             return "Товарная группа не выбрана."
-        tail = ", из файла личного кабинета" if (self.meta or {}).get("source_file") else ""
+        tail = ", из загруженного файла" if (self.meta or {}).get("source_file") else ""
         if len(labels) == 1:
             return f"Сейчас в таблице: {labels[0]}{tail}"
         return "Сейчас в таблице: " + ", ".join(labels) + tail
@@ -24919,55 +24915,11 @@ class ExpiryTab(ttk.Frame):
         if auto:
             log_event("expiry_auto", {"rows": res.total})
 
-    def _ask_file_group(self) -> Optional[str]:
-        """Файл из личного кабинета почти всегда одной группы, и в самом файле её часто нет."""
-        s = self.app.px
-        names = dict(CHZ_PRODUCT_GROUPS)
-        current = self.file_pg if self.file_pg in EXPIRY_PGS else EXPIRY_PGS[0]
-        win = tk.Toplevel(self.root)
-        win.title("Файл из личного кабинета")
-        win.transient(self.root)
-        win.resizable(False, False)
-        body = ttk.Frame(win, padding=(s(20), s(16), s(20), s(14)))
-        body.pack(fill="both", expand=True)
-        ttk.Label(body, text="Товарная группа файла", style="Section.TLabel").pack(anchor="w")
-        ttk.Label(body, text="Выгрузка из личного кабинета обычно целиком одной группы, "
-                             "и в файле этого столбца часто нет. Укажите, какая группа в этом файле. "
-                             "Если столбец всё же есть, программа возьмёт группу из него.",
-                  wraplength=s(440), justify="left").pack(anchor="w", pady=(s(4), s(10)))
-        picked = tk.StringVar(value=current)
-        for pg in EXPIRY_PGS:
-            ttk.Radiobutton(body, text=names.get(pg, pg), value=pg, variable=picked).pack(anchor="w", pady=(0, s(4)))
-        result: Dict[str, Optional[str]] = {"pg": None}
-
-        def ok(_event=None):
-            result["pg"] = picked.get() if picked.get() in EXPIRY_PGS else EXPIRY_PGS[0]
-            win.destroy()
-
-        bar = ttk.Frame(body)
-        bar.pack(fill="x", pady=(s(10), 0))
-        ttk.Button(bar, text="Отмена", command=win.destroy).pack(side="right")
-        ttk.Button(bar, text="Выбрать файл…", style="Accent.TButton", command=ok).pack(side="right", padx=(0, s(6)))
-        win.bind("<Escape>", lambda e: win.destroy())
-        win.bind("<Return>", ok)
-        win.update_idletasks()
-        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - win.winfo_reqwidth()) // 2)
-        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - win.winfo_reqheight()) // 3)
-        win.geometry(f"+{x}+{y}")
-        clamp_window(win)
-        win.grab_set()
-        win.wait_window()
-        return result["pg"]
-
     def import_file(self):
-        """Файл выгрузки из ЛК Честного знака → список (вместо получения по API)."""
+        """Файл выгрузки с компьютера → список. Группу не спрашивает: она берётся из файла, если столбец есть."""
         if self.busy:
             return
-        pg = self._ask_file_group()
-        if not pg:
-            return
-        self.file_pg = pg
-        path = filedialog.askopenfilename(parent=self.root, title="Выгрузка кодов из ЛК Честного знака",
+        path = filedialog.askopenfilename(parent=self.root, title="Загрузить выгрузку вручную",
                                           filetypes=[("Выгрузка ЧЗ", "*.xlsx *.xlsm *.csv *.zip *.xls"),
                                                      ("Все файлы", "*.*")],
                                           initialdir=self.last_dir or None)
@@ -24978,7 +24930,7 @@ class ExpiryTab(ttk.Frame):
         client = self.app.chz.client
 
         def work(progress):
-            return expiry_import_file(path, client, self.store, progress, self.stop_flag, pg=pg)
+            return expiry_import_file(path, client, self.store, progress, self.stop_flag)
 
         def done(res: ExpiryResult):
             self._refresh_done(res)
@@ -25164,7 +25116,7 @@ class ExpiryTab(ttk.Frame):
         meta = self.meta or {}
         when = self._when(meta.get("refreshed", ""))
         if not pgs:
-            text = "Товарная группа не выбрана — остатки появятся после выгрузки или файла из личного кабинета."
+            text = "Товарная группа не выбрана — остатки появятся после выгрузки или загруженного файла."
         elif not shown:
             text = f"В списке от {when} нет кодов по этой товарной группе."
         else:
@@ -25430,14 +25382,12 @@ class ExpiryTab(ttk.Frame):
                 "show": self._key(self.show_var, EXPIRY_SHOW), "unit": self._key(self.unit_var, EXPIRY_KINDS),
                 "period": self._key(self.period_var, EXPIRY_PERIODS),
                 "from": self.from_var.get(), "to": self.to_var.get(), "auto": bool(self.auto_var.get()),
-                "last_dir": self.last_dir, "file_pg": self.file_pg}
+                "last_dir": self.last_dir}
 
     def apply_settings(self, s: Dict[str, Any]) -> None:
         if isinstance(s.get("pgs"), list):
             for pg, var in self.pg_vars.items():
                 var.set(pg in s["pgs"])
-        if str(s.get("file_pg") or "") in EXPIRY_PGS:
-            self.file_pg = str(s["file_pg"])
         for key, var in (("red", self.red_var), ("yellow", self.yellow_var), ("from", self.from_var),
                          ("to", self.to_var)):
             if str(s.get(key) or "").strip():
