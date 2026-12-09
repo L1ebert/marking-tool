@@ -39,8 +39,9 @@
                       вкладка «Остатки» — штуки и упаковки по товару на балансе ЧЗ;
                       кнопка «Вывести из оборота…» передаёт коды на страницу вывода;
   • Вывод из оборота — документ «Вывод из оборота» (LK_RECEIPT): причина, номер по порядку,
-                      проверка кодов в ЧЗ, позиции к списанию (товар и количество), сверка,
-                      подпись УКЭП и отправка; журнал документов;
+                      проверка кодов в ЧЗ; не прошедшие (не в обороте, чужой, в отгрузке, дубль,
+                      большой срок и т.п.) зачёркиваются и в документ не попадают, с итогом по причинам;
+                      позиции к списанию, сверка, подпись УКЭП и отправка; журнал документов;
   • Проверка кодов  — исправление русской раскладки, разделителей GS, скобок (01)…(21)…,
                       проверка контрольных цифр GTIN / SSCC и структуры кода; срок годности
                       и дата ввода в оборот из Честного знака (сами, если вход выполнен),
@@ -554,10 +555,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.10"
+APP_VERSION = "4.9.11"
 WHATS_NEW = (
+    "«Вывод из оборота»: коды, которые не проходят проверку, зачёркиваются и в документ не попадают. В итоге написано, сколько и почему.",
     "«Сроки годности»: список кодов можно сузить — только штуки, только упаковки или всё вместе.",
-    "«Сроки годности» → «Остатки»: список позиций сохраняется в PDF — товар, GTIN, упаковки и штуки.",
 )
 
 if IS_FROZEN:
@@ -24997,7 +24998,8 @@ class ExpiryTab(ttk.Frame):
 # Вывод из оборота (документ LK_RECEIPT)
 # =========================
 # Коды (штуки, групповые упаковки, коробы и паллеты вперемешку) → проверка каждого в ЧЗ (наш, «в обороте», не в
-# отгрузке, наша товарная группа; не вложен ли в другой код из списка) → окно сверки → документ «Вывод из оборота»
+# отгрузке, наша товарная группа; не вложен ли в другой код из списка). Не прошедшие зачёркиваются в поле кодов
+# и в документ не попадают; в итоге — сколько и почему. Дальше окно сверки → документ «Вывод из оборота»
 # на каждую товарную группу: {"inn", "action", "action_date", "document_type": "OTHER", "document_number",
 # "document_date", "primary_document_custom_name", "fias_id", "kpp", "products": [{"cis"}]} → подпись УКЭП →
 # lk/documents/create (type LK_RECEIPT) → ожидание статуса. Номер первичного документа — свой счётчик программы
@@ -25200,6 +25202,8 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
             item.verdict = f"статус «{info.status_ru}» — не в обороте"
         elif info.status_ex in EXPIRY_SHIP_STATES:
             item.verdict = f"в отгрузке ({info.status_ex_ru}) — сначала дождитесь приёмки или отмены УПД"
+        elif info.status_ex and info.status_ex != "EMPTY":
+            item.verdict = (f"доп. статус «{info.status_ex_ru or info.status_ex}» — в документ не идёт")
         elif item.pg and item.pg not in groups_ok:
             item.verdict = (f"товарная группа «{dict(CHZ_PRODUCT_GROUPS).get(item.pg, item.pg)}» — "
                             + (f"в операции выбрана «{pg_name}»" if pg else "не наша"))
@@ -25256,6 +25260,55 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
     log_event("withdrawal_check", {"codes": total, "to_send": len(res.to_send), "duplicates": res.duplicates,
                                    "not_codes": len(res.not_codes)})
     return res
+
+
+def wd_reject_reason(item: WdItem) -> str:
+    """Короткая причина, почему код в документ вывода не входит."""
+    if item.covered_by:
+        return "уже внутри другого кода из списка"
+    v = item.verdict or ""
+    if v.startswith("нет в Честном знаке"):
+        return "нет в Честном знаке"
+    if v.startswith("владелец другой"):
+        return "другой владелец"
+    if "не в обороте" in v:
+        return "не в обороте"
+    if v.startswith("в отгрузке"):
+        return "в отгрузке"
+    if v.startswith("доп. статус"):
+        return "доп. статус не подходит"
+    if v.startswith("товарная группа"):
+        return "другая товарная группа"
+    if v.startswith("Честный знак не назвал"):
+        return "товарная группа не указана"
+    if v.startswith("не подходит под отбор"):
+        return "не подходит под отбор"
+    if v.startswith("до конца срока"):
+        return "до конца срока больше 3 мес."
+    return v or "не прошёл проверку"
+
+
+def wd_strike_counts(check: WdCheck) -> Counter:
+    """Сколько кодов не войдёт в документ, по причинам: отказы проверки, повторы и строки не про код."""
+    reasons: Counter = Counter()
+    for it in check.items:
+        if not it.ok:
+            reasons[wd_reject_reason(it)] += 1
+    if check.duplicates:
+        reasons["повтор"] += check.duplicates
+    if check.not_codes:
+        reasons["не похоже на код"] += len(check.not_codes)
+    return reasons
+
+
+def wd_strike_text(check: WdCheck) -> str:
+    """Итог вычёркивания одной фразой: сколько, по каким причинам, и что в документ они не входят."""
+    reasons = wd_strike_counts(check)
+    n = sum(reasons.values())
+    if not n:
+        return "Вычёркивать нечего: все коды проходят в документ."
+    parts = "; ".join(f"{name} — {count}" for name, count in reasons.most_common())
+    return f"Вычеркнуто {n}: {parts}. В документ эти коды не входят."
 
 
 # ── нумерация: свой счётчик по группам ──
@@ -25435,7 +25488,7 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
         sent = WdSent(pg, number, len(items), sum(max(0, it.units) for it in items))
         out.append(sent)
         name = dict(CHZ_PRODUCT_GROUPS).get(pg, pg)
-        codes = [it.cis for it in items]
+        codes = [it.cis for it in items if it.ok and it.cis]   # вычеркнутые в документ не попадают
         try:
             say(-1.0, f"«{name}»: подписываю документ №{number} ({len(codes)} кодов)…")
             document = wd_document_json(check.inn, p, number, codes, fias_key=fias_key)
@@ -25723,7 +25776,11 @@ class WithdrawTab(ttk.Frame):
         ttk.Button(head, text="Вставить из буфера", command=self.paste_codes).pack(side="right")
         box, self.txt = _make_text(codes, self.app, height=7)
         box.pack(fill="x", pady=(4, 0))
+        THEME.tags(self.txt, struck={"foreground": "muted", "overstrike": True})
+        self.txt.tag_raise("struck")
         self.txt.bind("<<Modified>>", self._codes_modified)
+        ttk.Label(codes, text="После проверки непрошедшие строки зачёркнуты: в документ они не входят.",
+                  style="Muted.TLabel").pack(anchor="w", pady=(2, 0))
         self.lbl_criteria = ttk.Label(codes, text="", style="Muted.TLabel", justify="left")
         self.lbl_criteria.pack(fill="x")
         autowrap(self.lbl_criteria)
@@ -25837,6 +25894,9 @@ class WithdrawTab(ttk.Frame):
         if not self.txt.edit_modified():
             return
         self.txt.edit_modified(False)
+        if getattr(self, "_striking", False):
+            return
+        self.txt.tag_remove("struck", "1.0", "end")
         n = len(self._codes())
         self.lbl_count.configure(text=f"строк: {n}" if n else "")
 
@@ -26034,6 +26094,9 @@ class WithdrawTab(ttk.Frame):
                 return
             self.check = check
             self._show_check(check)
+            if not check.stopped:
+                self._mark_struck(check)
+                self.status.configure(text=_short(wd_strike_text(check), 400))
             if not self.number_var.get().strip() and check.number is not None:
                 self.number_var.set(str(check.number))
             self.lbl_number.configure(text=check.number_note)
@@ -26042,7 +26105,7 @@ class WithdrawTab(ttk.Frame):
                 return
             if send_after:
                 if not check.to_send:
-                    self.status.configure(text="Отправлять нечего: ни один код не прошёл проверку.")
+                    self.status.configure(text=_short("Отправлять нечего. " + wd_strike_text(check), 400))
                     return
                 self.confirm_and_send()
 
@@ -26055,21 +26118,40 @@ class WithdrawTab(ttk.Frame):
         if not self.app.chz.run(self, work, done, failed, self._on_progress):
             self._set_busy(False)
 
+    def _mark_struck(self, check: WdCheck) -> None:
+        """Зачеркнуть в поле кодов строки, которые в документ не войдут. Первая строка прошедшего кода остаётся."""
+        keep = {it.source for it in check.to_send}
+        seen = set()
+        self._striking = True
+        try:
+            self.txt.tag_remove("struck", "1.0", "end")
+            for n, line in enumerate(self.txt.get("1.0", "end-1c").split("\n"), start=1):
+                key = line.strip()
+                if not key:
+                    continue
+                if key in keep and key not in seen:
+                    seen.add(key)
+                    continue
+                self.txt.tag_add("struck", f"{n}.0", f"{n}.end")
+            self.txt.edit_modified(False)
+        finally:
+            self._striking = False
+        total = len(check.items) + len(check.not_codes) + check.duplicates
+        struck = sum(wd_strike_counts(check).values())
+        self.lbl_count.configure(text=f"строк: {total}" + (f", вычеркнуто: {struck}" if struck else ""))
+
     def _check_summary(self, check: WdCheck) -> str:
         send = check.to_send
         units = sum(max(0, i.units) for i in send)
         kinds = Counter(i.kind_ru for i in send)
-        bad = Counter((i.verdict.split(" — ")[0].split(" (")[0] if not i.covered_by else "уже внутри другого кода")
-                      for i in check.items if not i.ok)
         statuses = Counter(CHZ_STATUS_RU.get(i.status, i.status) or "нет в ЧЗ" for i in check.items)
-        lines = [f"Кодов в списке: {len(check.items) + len(check.not_codes) + check.duplicates}"
+        lines = [wd_strike_text(check),
+                 f"Кодов в списке: {len(check.items) + len(check.not_codes) + check.duplicates}"
                  + (f" (повторы убраны: {check.duplicates})" if check.duplicates else "")
                  + (f", не похожи на код: {len(check.not_codes)}" if check.not_codes else "") + ".",
                  f"Пойдут в документ: {len(send)} — " + ", ".join(f"{k}: {v}" for k, v in kinds.most_common())
                  + f"; выбудет штук: {units}." if send else "Пойдут в документ: 0.",
                  "Статусы в ЧЗ: " + ", ".join(f"{k} — {v}" for k, v in statuses.most_common()) + "."]
-        if bad:
-            lines.append("Не пойдут: " + "; ".join(f"{k} — {v}" for k, v in bad.most_common()) + ".")
         groups = check.by_pg()
         if groups:
             lines.append("Документов: " + "; ".join(
@@ -28103,6 +28185,8 @@ def run_selftest(args: List[str]) -> int:
         rec(f"01{gtu}21retird", "UNIT", status="RETIRED")
         rec(f"01{gtu}21shipng", "UNIT", statex="MOVING_BY_UD")
         rec(f"01{gtu}21water1", "UNIT", pg="water")
+        remark = f"01{gtu}21remark"
+        rec(remark, "UNIT", statex="WAIT_REMARK")
         fresh = f"01{gtu}21fresh1"
         rec(fresh, "UNIT")
         records[fresh]["cisInfo"]["expirationDate"] = (
@@ -28115,12 +28199,25 @@ def run_selftest(args: List[str]) -> int:
                 return {c: records[c] for c in codes if c in records}
 
         check = withdrawal_check(FakeChz(), [box, group, units[0], f"01{gtu}21foreig", f"01{gtu}21retird",
-                                             f"01{gtu}21shipng", f"01{gtu}21water1", units[0], fresh], pg="beer")
+                                             f"01{gtu}21shipng", f"01{gtu}21water1", remark, units[0], fresh,
+                                             "это не код"], pg="beer")
         sendable = sorted(i.source for i in check.to_send)
         water = next(i for i in check.items if i.source == f"01{gtu}21water1")
         fresh_item = next(i for i in check.items if i.source == fresh)
         if sendable != [box] or check.duplicates != 1 or "выбрана" not in water.verdict:
             raise RuntimeError(f"проверка кодов на вывод неверна: {[(i.source, i.verdict) for i in check.items]}")
+        struck = wd_strike_counts(check)
+        if (struck["другой владелец"], struck["не в обороте"], struck["в отгрузке"], struck["другая товарная группа"],
+            struck["доп. статус не подходит"], struck["до конца срока больше 3 мес."],
+            struck["уже внутри другого кода из списка"], struck["повтор"], struck["не похоже на код"]) != (
+                1, 1, 1, 1, 1, 1, 2, 1, 1):
+            raise RuntimeError(f"вычёркивание посчитано неверно: {struck}")
+        doc_codes = [it.cis for it in check.to_send if it.ok and it.cis]
+        body = json.loads(wd_document_json(
+            ours, WdParams(action_date="2026-12-02", doc_date="2026-12-02", number=5,
+                           fias="928e1cbf-0000-4000-8000-000000000001"), "5", doc_codes))
+        if [p["cis"] for p in body["products"]] != [box] or remark in doc_codes:
+            raise RuntimeError(f"в документ попали вычеркнутые коды: {doc_codes}")
         if fresh_item.ok or "больше 3" not in fresh_item.verdict:
             raise RuntimeError(f"код с большим запасом срока не отсеян: {fresh_item.verdict}")
         if next(i for i in check.items if i.source == box).units != 6:
