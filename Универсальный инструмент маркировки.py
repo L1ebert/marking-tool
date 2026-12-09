@@ -18,19 +18,6 @@
                       коробок, в том числе GS1-128 вида (01)…(11)…(21)… (проверяются целиком);
                       у паллеты и короба — содержимое по выбранной глубине (только прямые вложения,
                       два уровня или до товара);
-  • УПД             — разбор УПД из 1С (XML формата ФНС 5.01 / 5.03, архив ЭДО): коды
-                      по строкам, количество, повторы, GTIN; проверка кодов в Честном знаке
-                      (в обороте ли, принадлежат ли продавцу или покупателю);
-  • Приёмка УПД     — большой УПД перед приёмкой (десятки тысяч кодов): весь состав паллет и коробов
-                      из Честного знака в несколько потоков (паллета → короб → упаковка → товар);
-                      статусы, владелец, сроки, количество и GTIN по строкам, повторы, коды на паллете
-                      не из УПД; итог крупно, замечания по группам, текст для поставщика, отчёт Excel,
-                      иерархия для 1С (CSV, коды точно как в ЧЗ — для обработки 1С\ЗагрузкаКодовBBD.epf,
-                      которая пишет состав в 1С без запросов в ЧЗ); состав хранится — прошлую проверку
-                      можно открыть без ЧЗ,
-                      а в «Журнале» видно, с каким УПД и на какой паллете пришёл код; целые паллеты
-                      и отдельные упаковки в одной строке (как пишет 1С), сборные паллеты в нескольких
-                      строках; подпись покупателя из архива ЭДО — «УПД уже принят …»;
   • Сроки годности  — все коды организации «в обороте» (штуки и групповые упаковки) по товарным группам
                       и срок годности каждого из Честного знака: меньше 3 месяцев — красным, меньше 6 —
                       жёлтым; отбор, в том числе «Вид» — всё вместе, только штуки или только упаковки;
@@ -74,7 +61,6 @@
 светлая и тёмная темы или «как в Windows» (переключаются на лету, пункт «Настройки» внизу меню).
 Там же размер окна: автоматически под экран или свой. На небольшом разрешении программа
 сама уменьшает масштаб — и текст, и значки, — чтобы окно открывалось целиком.
-На «Сроках годности» поля, которым не хватает ширины, переносятся на следующую строку.
 
 Библиотеки ставятся автоматически при первом запуске (нужен интернет) в папку
 ~/.universal_tools_app/python_packages, права администратора не нужны.
@@ -562,10 +548,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.16"
+APP_VERSION = "4.9.17"
 WHATS_NEW = (
-    "«Сроки годности» на небольшом экране больше не обрезаются: поля переносятся на следующую строку.",
-    "Значки и текст меняют размер вместе с масштабом окна.",
+    "На «Сроках годности» снова видны строки с группами, фильтрами и кнопками.",
+    "Вкладок «УПД» и «Приёмка УПД» в меню больше нет.",
 )
 
 if IS_FROZEN:
@@ -4746,61 +4732,6 @@ def _popup(menu, event):
         menu.tk_popup(event.x_root, event.y_root)
     finally:
         menu.grab_release()
-
-
-class FlowBar(ttk.Frame):
-    """Кнопки и поля в один ряд. Если ряд шире окна — хвост переносится на следующую строку,
-    а не обрезается за краем экрана."""
-
-    def __init__(self, master, **kwargs):
-        super().__init__(master, **kwargs)
-        self._items: List[Tuple[Any, Any, Any]] = []
-        self._rows: List[ttk.Frame] = []
-        self._width = 0
-        self._lock = False
-        self.bind("<Configure>", self._on_configure)
-
-    def add(self, widget, padx=(0, 0), pady=(1, 1)):
-        self._items.append((widget, padx, pady))
-        self.after_idle(self.reflow)
-        return widget
-
-    def _on_configure(self, event):
-        if event.widget is self and not self._lock and event.width != self._width and event.width > 40:
-            self.reflow()
-
-    def reflow(self):
-        if self._lock or not self._items:
-            return
-        width = self.winfo_width()
-        if width < 40:
-            return
-        self._lock = True
-        try:
-            self.update_idletasks()
-            self._width = self.winfo_width()
-            width = self._width
-            for widget, _padx, _pady in self._items:
-                widget.pack_forget()
-            for row in self._rows:
-                row.pack_forget()
-            while len(self._rows) < len(self._items):
-                self._rows.append(ttk.Frame(self))
-            used, row_i = 0, 0
-            row = self._rows[0]
-            row.pack(fill="x", anchor="w")
-            for widget, padx, pady in self._items:
-                extra = (int(padx[0]) + int(padx[1])) if isinstance(padx, tuple) else int(padx) * 2
-                need = widget.winfo_reqwidth() + extra + THEME.s(4)
-                if used and used + need > width:
-                    row_i += 1
-                    row = self._rows[row_i]
-                    row.pack(fill="x", anchor="w")
-                    used = 0
-                widget.pack(in_=row, side="left", padx=padx, pady=pady)
-                used += need
-        finally:
-            self._lock = False
 
 
 def _make_tree(parent, app, columns, stretch_key=None, height=None):
@@ -24602,97 +24533,106 @@ class ExpiryTab(ttk.Frame):
     # ── окно ──
     def _build(self):
         px = self.app.px
-        gap = (px(6), 0)
         self.login_bar = ChzLoginBar(self, self.app)
         self.login_bar.pack(fill="x", padx=10, pady=(8, 0))
-        top = FlowBar(self, padding=(10, 8, 10, 2))
+        top = ttk.Frame(self, padding=(10, 8, 10, 2))
         top.pack(fill="x")
-        top.add(ttk.Label(top, text="Товарные группы:"), padx=(0, px(6)))
+        ttk.Label(top, text="Товарные группы:").pack(side="left")
         self.pg_vars: Dict[str, tk.BooleanVar] = {}
         for pg in EXPIRY_PGS:
             var = tk.BooleanVar(value=True)
             self.pg_vars[pg] = var
-            top.add(ttk.Checkbutton(top, text=dict(CHZ_PRODUCT_GROUPS).get(pg, pg), variable=var), padx=gap)
-        self.btn_run = top.add(ttk.Button(top, text="Обновить из Честного знака", style="Accent.TButton",
-                                          command=self.run), padx=(px(14), 0))
-        self.btn_file = top.add(ttk.Button(top, text="Загрузить файл из ЛК…", command=self.import_file), padx=gap)
+            ttk.Checkbutton(top, text=dict(CHZ_PRODUCT_GROUPS).get(pg, pg), variable=var).pack(side="left",
+                                                                                              padx=(8, 0))
+        self.btn_run = ttk.Button(top, text="Обновить из Честного знака", style="Accent.TButton", command=self.run)
+        self.btn_run.pack(side="left", padx=(14, 0))
+        self.btn_file = ttk.Button(top, text="Загрузить файл из ЛК…", command=self.import_file)
+        self.btn_file.pack(side="left", padx=(6, 0))
         Tooltip(self.btn_file, lambda: "Выгрузка кодов из личного кабинета Честного знака (.xlsx, .csv или .zip): "
                                        "список и сроки берутся из файла, без ожидания выгрузки по API. Чего в файле "
                                        "нет (срок, вид упаковки) — программа доберёт из ЧЗ, если выполнен вход.")
-        self.btn_stop = top.add(ttk.Button(top, text="Стоп", style="Danger.TButton", command=self.stop_flag.set,
-                                           state="disabled"), padx=gap)
-        self.progress = top.add(ttk.Progressbar(top, mode="determinate", length=px(160), maximum=1000), padx=gap)
+        self.btn_stop = ttk.Button(top, text="Стоп", style="Danger.TButton", command=self.stop_flag.set,
+                                   state="disabled")
+        self.btn_stop.pack(side="left", padx=(6, 0))
+        self.progress = ttk.Progressbar(top, mode="determinate", length=px(160), maximum=1000)
+        self.progress.pack(side="right")
 
-        opts = FlowBar(self, padding=(10, 2, 10, 2))
+        opts = ttk.Frame(self, padding=(10, 2, 10, 2))
         opts.pack(fill="x")
-        opts.add(ttk.Label(opts, text="Жёлтым — срок меньше"))
+        ttk.Label(opts, text="Жёлтым — срок меньше").pack(side="left")
         self.yellow_var = tk.StringVar(value="6")
-        spin_y = opts.add(ttk.Spinbox(opts, from_=1, to=36, width=4, textvariable=self.yellow_var,
-                                      command=self.refill), padx=gap)
-        opts.add(ttk.Label(opts, text="мес., красным — меньше"), padx=gap)
+        spin_y = ttk.Spinbox(opts, from_=1, to=36, width=4, textvariable=self.yellow_var, command=self.refill)
+        spin_y.pack(side="left", padx=(6, 0))
+        ttk.Label(opts, text="мес., красным — меньше").pack(side="left", padx=(6, 0))
         self.red_var = tk.StringVar(value="3")
-        spin_r = opts.add(ttk.Spinbox(opts, from_=0, to=36, width=4, textvariable=self.red_var,
-                                     command=self.refill), padx=gap)
+        spin_r = ttk.Spinbox(opts, from_=0, to=36, width=4, textvariable=self.red_var, command=self.refill)
+        spin_r.pack(side="left", padx=(6, 0))
         for spin in (spin_y, spin_r):
             spin.bind("<Return>", lambda e: self.refill())
             spin.bind("<FocusOut>", lambda e: self.refill())
-        opts.add(ttk.Label(opts, text="мес."), padx=(px(4), 0))
+        ttk.Label(opts, text="мес.").pack(side="left", padx=(4, 0))
         self.auto_var = tk.BooleanVar(value=False)
-        auto = opts.add(ttk.Checkbutton(opts, text="обновлять раз в сутки", variable=self.auto_var),
-                        padx=(px(14), 0))
-        Tooltip(auto, lambda: "Пока программа открыта и выполнен вход в Честный знак, список обновляется сам раз в сутки.")
+        ttk.Checkbutton(opts, text="обновлять самой раз в сутки (пока программа открыта и выполнен вход в ЧЗ)",
+                        variable=self.auto_var).pack(side="left", padx=(18, 0))
 
-        ship = FlowBar(self, padding=(10, 0, 10, 2))
+        ship = ttk.Frame(self, padding=(10, 0, 10, 2))
         ship.pack(fill="x")
         self.ship_var = tk.BooleanVar(value=True)
-        ship.add(ttk.Label(ship, text="Годен до:"))
+        ttk.Label(ship, text="Годен до:").pack(side="left")
         self.exp_var = tk.StringVar()
-        ent = ship.add(ttk.Entry(ship, textvariable=self.exp_var, width=22), padx=gap)
+        ent = ttk.Entry(ship, textvariable=self.exp_var, width=24)
+        ent.pack(side="left", padx=(6, 0))
         ent.bind("<Return>", lambda e: self.refill())
         Tooltip(ent, lambda: "30.06.2027 — точная дата; 30.06 — 30 июня любого года; 06.2027 — весь месяц; "
                              "01.06.2027-30.06.2027 — период. Пусто — все сроки. Enter — применить.")
-        ship.add(ttk.Button(ship, text="Применить", command=self.refill), padx=gap)
-        ship.add(ttk.Button(ship, text="×", width=3, command=lambda: (self.exp_var.set(""), self.refill())),
-                 padx=(px(2), 0))
-        ship_cb = ship.add(ttk.Checkbutton(ship, text="не считать коды в отгрузке", variable=self.ship_var,
-                                           command=self.refill), padx=(px(14), 0))
-        Tooltip(ship_cb, lambda: "Отгружены или в движении по УПД: покупатель ещё не принял, но по сути это уже не наш товар.")
+        ttk.Button(ship, text="Применить", command=self.refill).pack(side="left", padx=(6, 0))
+        ttk.Button(ship, text="×", width=3, command=lambda: (self.exp_var.set(""), self.refill())).pack(
+            side="left", padx=(2, 0))
+        ttk.Checkbutton(ship, text="не считать коды в отгрузке (отгружены / в движении по УПД, покупатель ещё не принял)",
+                        variable=self.ship_var, command=self.refill).pack(side="left", padx=(18, 0))
 
-        flt = FlowBar(self, padding=(10, 2, 10, 4))
+        flt = ttk.Frame(self, padding=(10, 2, 10, 0))
         flt.pack(fill="x")
-        flt.add(ttk.Label(flt, text="Показать:"))
+        ttk.Label(flt, text="Показать:").pack(side="left")
         self.show_var = tk.StringVar(value=EXPIRY_SHOW[0][1])
-        cmb = flt.add(ttk.Combobox(flt, textvariable=self.show_var, width=22, state="readonly",
-                                   values=[label for _k, label in EXPIRY_SHOW]), padx=gap)
+        cmb = ttk.Combobox(flt, textvariable=self.show_var, width=24, state="readonly",
+                           values=[label for _k, label in EXPIRY_SHOW])
+        cmb.pack(side="left", padx=(6, 0))
         cmb.bind("<<ComboboxSelected>>", lambda e: self.refill())
-        flt.add(ttk.Label(flt, text="Вид:"), padx=(px(10), 0))
+        ttk.Label(flt, text="Вид:").pack(side="left", padx=(14, 0))
         self.unit_var = tk.StringVar(value=EXPIRY_KINDS[0][1])
-        cmb_unit = flt.add(ttk.Combobox(flt, textvariable=self.unit_var, width=16, state="readonly",
-                                        values=[label for _k, label in EXPIRY_KINDS]), padx=gap)
+        cmb_unit = ttk.Combobox(flt, textvariable=self.unit_var, width=16, state="readonly",
+                                values=[label for _k, label in EXPIRY_KINDS])
+        cmb_unit.pack(side="left", padx=(6, 0))
         cmb_unit.bind("<<ComboboxSelected>>", lambda e: self.refill())
         Tooltip(cmb_unit, lambda: "«Всё вместе» — штуки и упаковки, как раньше. «Только штуки» — коды товара. "
                                   "«Только упаковки» — групповые. Excel, копирование и вывод из оборота "
                                   "берут то же, что видно в таблице. Вкладка «Остатки» не сужается.")
-        flt.add(ttk.Label(flt, text="Ввод в оборот:"), padx=(px(10), 0))
+        ttk.Label(flt, text="Ввод в оборот:").pack(side="left", padx=(14, 0))
         self.period_var = tk.StringVar(value=EXPIRY_PERIODS[0][1])
-        cmb = flt.add(ttk.Combobox(flt, textvariable=self.period_var, width=14, state="readonly",
-                                   values=[label for _k, label in EXPIRY_PERIODS]), padx=gap)
+        cmb = ttk.Combobox(flt, textvariable=self.period_var, width=14, state="readonly",
+                           values=[label for _k, label in EXPIRY_PERIODS])
+        cmb.pack(side="left", padx=(6, 0))
         cmb.bind("<<ComboboxSelected>>", lambda e: self._period_changed())
-        flt.add(ttk.Label(flt, text="с"), padx=(px(8), 0))
+        dates = ttk.Frame(self, padding=(10, 2, 10, 4))
+        dates.pack(fill="x")
+        ttk.Label(dates, text="с").pack(side="left")
         self.from_var = tk.StringVar(value=f"01.01.{datetime.now().year}")
-        self.ent_from = flt.add(ttk.Entry(flt, textvariable=self.from_var, width=11), padx=(px(4), 0))
-        flt.add(ttk.Label(flt, text="по"), padx=(px(6), 0))
+        self.ent_from = ttk.Entry(dates, textvariable=self.from_var, width=11)
+        self.ent_from.pack(side="left", padx=(4, 0))
+        ttk.Label(dates, text="по").pack(side="left", padx=(6, 0))
         self.to_var = tk.StringVar(value=datetime.now().strftime("%d.%m.%Y"))
-        self.ent_to = flt.add(ttk.Entry(flt, textvariable=self.to_var, width=11), padx=(px(4), 0))
+        self.ent_to = ttk.Entry(dates, textvariable=self.to_var, width=11)
+        self.ent_to.pack(side="left", padx=(4, 0))
         for ent in (self.ent_from, self.ent_to):
             ent.bind("<Return>", lambda e: self.refill())
             ent.bind("<FocusOut>", lambda e: self.refill())
-        flt.add(ttk.Label(flt, text="Поиск:"), padx=(px(10), 0))
+        ttk.Label(dates, text="Поиск (код, GTIN, товар):").pack(side="left", padx=(14, 0))
         self.find_var = tk.StringVar()
-        ent = flt.add(ttk.Entry(flt, textvariable=self.find_var, width=18), padx=gap)
+        ent = ttk.Entry(dates, textvariable=self.find_var, width=24)
+        ent.pack(side="left", padx=(6, 0))
         ent.bind("<Return>", lambda e: self.refill())
-        Tooltip(ent, lambda: "Код, GTIN или название товара. Enter — найти.")
-        flt.add(ttk.Button(flt, text="Найти", command=self.refill), padx=gap)
+        ttk.Button(dates, text="Найти", command=self.refill).pack(side="left", padx=(6, 0))
 
         self.lbl_summary = ttk.Label(self, text="", font=self.app.bold, padding=(10, 4, 10, 2), justify="left")
         self.lbl_summary.pack(fill="x")
@@ -24701,19 +24641,19 @@ class ExpiryTab(ttk.Frame):
                                 text="«Обновить из Честного знака» — все коды организации «в обороте» (штуки и "
                                      "групповые упаковки) и срок годности каждого. Сотни тысяч кодов — несколько минут.")
         self.status.pack(side="bottom", fill="x")
-        bf = FlowBar(self, padding=(10, 4, 10, 0))
+        bf = ttk.Frame(self, padding=(10, 4, 10, 0))
         bf.pack(side="bottom", fill="x")
-        bf.add(ttk.Button(bf, text="Подробно о коде…", command=self.details))
-        bf.add(ttk.Button(bf, text="Копировать коды", command=self.copy_codes), padx=gap)
-        bf.add(ttk.Button(bf, text="В «Статусы ЧЗ»", command=self.to_gis))
-        bf.add(ttk.Button(bf, text="Сохранить Excel…", command=self.save_xlsx), padx=gap)
-        bf.add(ttk.Button(bf, text="Вывести из оборота…", command=self.to_withdraw), padx=(px(12), 0))
+        ttk.Button(bf, text="Подробно о коде (ответ ЧЗ)…", command=self.details).pack(side="left")
+        ttk.Button(bf, text="Копировать коды", command=self.copy_codes).pack(side="left", padx=6)
+        ttk.Button(bf, text="В «Статусы ЧЗ»", command=self.to_gis).pack(side="left")
+        ttk.Button(bf, text="Сохранить Excel…", command=self.save_xlsx).pack(side="left", padx=6)
+        ttk.Button(bf, text="Вывести из оборота…", command=self.to_withdraw).pack(side="left", padx=(12, 0))
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True, padx=10, pady=(4, 0))
         self.codes_nb = nb
         f_codes = ttk.Frame(nb)
         nb.add(f_codes, text="Коды")
-        tf, self.tree = _make_tree(f_codes, self.app, self.COLUMNS, stretch_key="product", height=4)
+        tf, self.tree = _make_tree(f_codes, self.app, self.COLUMNS, stretch_key="product")
         tf.pack(fill="both", expand=True)
         f_stock = ttk.Frame(nb)
         nb.add(f_stock, text="Остатки")
@@ -24721,14 +24661,13 @@ class ExpiryTab(ttk.Frame):
                                    justify="left", padding=(2, 4))
         self.lbl_stock.pack(fill="x")
         autowrap(self.lbl_stock)
-        sb = FlowBar(f_stock)
+        sb = ttk.Frame(f_stock)
         sb.pack(fill="x")
-        sb.add(ttk.Button(sb, text="Остатки в Excel…", command=self.save_stock), padx=(2, 0), pady=(0, 4))
-        sb.add(ttk.Button(sb, text="Остатки в PDF…", command=self.save_stock_pdf), padx=(6, 0), pady=(0, 4))
-        hint = sb.add(ttk.Label(sb, text="Двойной щелчок — коды этой позиции.", style="Muted.TLabel"),
-                      padx=(10, 0), pady=(0, 4))
-        Tooltip(hint, lambda: "Двойной щелчок по строке открывает коды этой позиции на вкладке «Коды».")
-        stf, self.stock_tree = _make_tree(f_stock, self.app, self.STOCK_COLUMNS, stretch_key="product", height=4)
+        ttk.Button(sb, text="Остатки в Excel…", command=self.save_stock).pack(side="left", padx=(2, 0), pady=(0, 4))
+        ttk.Button(sb, text="Остатки в PDF…", command=self.save_stock_pdf).pack(side="left", padx=(6, 0), pady=(0, 4))
+        ttk.Label(sb, text="Двойной щелчок по строке — коды этой позиции на вкладке «Коды».",
+                  style="Muted.TLabel").pack(side="left", padx=(10, 0))
+        stf, self.stock_tree = _make_tree(f_stock, self.app, self.STOCK_COLUMNS, stretch_key="product")
         stf.pack(fill="both", expand=True)
         self.stock_tree.bind("<Double-1>", self._stock_open)
         self._stock_rows: List[Dict[str, Any]] = []
@@ -27183,9 +27122,6 @@ PAGES = [
     ("scanner", "scanner_tab", "Сканер", "scanner", "Коды DataMatrix, QR и штрихкоды из PDF, Word и картинок"),
     ("gis", "gis_tab", "Статусы ЧЗ", "shield", "Статус, владелец и срок годности кодов в Честном знаке"),
     ("errors", "error_tab", "Разбор ошибки", "alert", "Текст ошибки из ЛК, 1С, Saby или кассы: причина и что делать"),
-    ("upd", "upd_tab", "УПД", "doc", "Коды из УПД (XML или архив ЭДО из 1С): количество, повторы, статусы"),
-    ("accept", "accept_tab", "Приёмка УПД", "inbox",
-     "Большой УПД перед приёмкой: весь состав паллет и коробов из ЧЗ, проверка и итог"),
     ("check", "check_tab", "Проверка кодов", "clipboard", "Формат, контрольные цифры и повторы в списке кодов"),
     ("reconcile", "reconcile_tab", "Сверка", "compare", "Два списка кодов: что совпало, а чего не хватает"),
     ("print", "print_tab", "Печать DataMatrix", "printer", "Этикетки для термопринтера или листа A4 с проверкой чтения"),
@@ -27206,7 +27142,7 @@ PAGES = [
      "Код или фото в Telegram — бот на этом компьютере отвечает статусом из Честного знака"),
 ]
 NAV_GROUPS = [("Работа с кодами", ["scanner", "scan", "check", "reconcile", "journal"]),
-              ("Честный знак", ["gis", "errors", "upd", "accept", "pending", "expiry", "withdraw", "lk"]),
+              ("Честный знак", ["gis", "errors", "pending", "expiry", "withdraw", "lk"]),
               ("Печать и упаковка", ["print", "qr", "xml"]),
               ("Автоматически", ["watch", "bot"])]
 NAV_ORDER = [key for _, keys in NAV_GROUPS for key in keys]
@@ -27907,6 +27843,8 @@ class MainApp:
             self.notebook.select(int(self.settings.get("active_tab", 0)))
         except Exception:
             pass
+        if self.page_key(self.current_tab()) not in NAV_ORDER:
+            self.show_page(NAV_ORDER[0])
         self.root.after(2000, self.bot_tab.autostart)
         keep = self.journal_tab.keep_days()
         if keep:
