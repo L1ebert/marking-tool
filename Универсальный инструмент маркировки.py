@@ -21,7 +21,8 @@
   • Сроки годности  — все коды организации «в обороте» (штуки и групповые упаковки). Группы
                       для выгрузки выбираются в окне по кнопке «Обновить из Честного знака», а не на странице.
                       Срок годности каждого из Честного знака: меньше 3 месяцев — красным, меньше 6 —
-                      жёлтым; отбор, в том числе «Вид» — всё вместе, только штуки или только упаковки;
+                      жёлтым; отбор «Вид» — всё вместе, только штуки, только групповые упаковки (КИГУ)
+                      или только палеты; транспортный код со штуками внутри считается КИГУ, а не палетой;
                       Excel со сводкой по товару и сроку, число в боковом меню;
                       выведенные из оборота, списанные и расформированные в таблице кодов не показываются
                       (их число — над таблицей; выведенные — «Показать» → «выведены из оборота»);
@@ -556,11 +557,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.24"
+APP_VERSION = "4.9.25"
 WHATS_NEW = (
-    "Перед выводом из оборота окно сверки не рисует десятки тысяч кодов разом.",
-    "Документ не отправляется второй раз, если Честный знак не подтвердил отказ.",
-    "Статус отправленного документа дочитывается сам, ошибка журнала больше не прячется.",
+    "В «Сроках годности» вид делится на штуки, групповые упаковки (КИГУ) и палеты.",
+    "Транспортный код, внутри которого только штуки, считается групповой упаковкой, а не палетой.",
 )
 
 if IS_FROZEN:
@@ -22988,13 +22988,14 @@ EXPIRY_DISPENSER_FIRST_WAIT = 5.0  # первый вопрос о готовно
 EXPIRY_DISPENSER_POLL = 15.0
 EXPIRY_COPY_LIMIT = 200000         # «Копировать коды» без выделения — не больше стольких
 XLSX_MAX_DATA_ROWS = 1048575       # строк данных на листе Excel
-EXPIRY_KIND_RU = {"U": "штука", "G": "упаковка"}
+EXPIRY_KIND_RU = {"U": "штука", "G": "упаковка", "P": "палета"}
 EXPIRY_LEVELS = [  # уровень, подпись, тег строки
     ("expired", "Срок истёк", "expired"), ("red", "Красный", "red"), ("yellow", "Жёлтый", "yellow"),
     ("ok", "В норме", ""), ("none", "Срок не указан в ЧЗ", "none")]
 EXPIRY_SHOW = [("all", "все коды"), ("attention", "красные и жёлтые"), ("red", "только красные"),
                ("none", "без срока годности"), ("ok", "в норме"), ("retired", "выведены из оборота")]
-EXPIRY_KINDS = [("all", "всё вместе"), ("U", "только штуки"), ("G", "только упаковки")]
+EXPIRY_KINDS = [("all", "всё вместе"), ("U", "только штуки"), ("G", "только упаковки"),
+                ("P", "только палеты")]
 EXPIRY_RETIRED = ("RETIRED", "WRITTEN_OFF")
 EXPIRY_PERIODS = [("all", "всё время"), ("year", "с начала года"), ("range", "период")]
 
@@ -23253,7 +23254,7 @@ def expiry_codes_requested(needle: str = "", show: str = "all", exp_kind: str = 
         return True
     if show not in ("", "all"):
         return True
-    if unit in ("U", "G"):
+    if unit in ("U", "G", "P"):
         return True
     return bool(str(date_from or "").strip() or str(date_to or "").strip())
 
@@ -23320,13 +23321,42 @@ def _package_type(record: Optional[Dict[str, Any]]) -> str:
 
 
 def _kind_of(package: str) -> Optional[str]:
-    """Вид упаковки из ЧЗ/выгрузки → U (штука), G (групповая) или None (транспортная и прочие — не берём)."""
+    """Вид из Честного знака до проверки состава: U — штука, G — групповая (КИГУ), P — транспорт (палета).
+    Потом expiry_refine_kinds смотрит, что лежит внутри: только штуки — это КИГУ, не палета."""
     p = (package or "").strip().upper()
     if p in ("UNIT", "LEVEL0") or p.startswith("ЕДИНИЦ") or p.startswith("ПОТРЕБИТЕЛЬ") or p == "ШТУКА":
         return "U"
-    if p in ("GROUP", "LEVEL1") or p.startswith("ГРУППОВ"):
+    if p in ("GROUP", "LEVEL1", "SET", "BUNDLE", "KIT", "КИГУ") or p.startswith("ГРУППОВ"):
         return "G"
+    if (p in ("BOX", "ATK", "TRANSPORT", "PALLET", "AGGREGATE", "КИТУ", "SSCC")
+            or p.startswith("LEVEL") or p.startswith("ТРАНСПОРТ") or p.startswith("ПАЛЛЕТ")
+            or p.startswith("ПАЛЕТ")):
+        return "P"
     return None
+
+
+def expiry_refine_kinds(con, table: str = "stage") -> None:
+    """Код, внутри которого лежат только штуки, — групповая упаковка (КИГУ).
+    Если внутри есть хотя бы одна упаковка — это палета. Штуки без вложений не трогаем."""
+    if table not in ("stage", "codes"):
+        raise ValueError(table)
+    con.execute(f"""
+        UPDATE {table} SET kind = 'G',
+            units_inside = (SELECT COUNT(*) FROM {table} u
+                            WHERE u.parent = {table}.cis AND u.kind = 'U')
+        WHERE kind != 'U' AND cis IN (
+            SELECT parent FROM {table}
+            WHERE IFNULL(parent, '') != ''
+            GROUP BY parent
+            HAVING SUM(CASE WHEN kind = 'U' THEN 1 ELSE 0 END) > 0
+               AND SUM(CASE WHEN kind != 'U' THEN 1 ELSE 0 END) = 0
+        )""")
+    con.execute(f"""
+        UPDATE {table} SET kind = 'P'
+        WHERE kind != 'U' AND cis IN (
+            SELECT parent FROM {table}
+            WHERE IFNULL(parent, '') != '' AND kind != 'U'
+        )""")
 
 
 # столбцы выгрузки (CSV по API или файл из ЛК): нормализованное имя (без регистра, пробелов, _ - . скобок) → поле.
@@ -23699,6 +23729,7 @@ class ExpiryStore:
         """Срок упаковок по вложенным, индексы, подмена списка. → итоговые количества."""
         stamp = datetime.now().strftime("%Y%m%d%H%M%S%f")
         con.execute(f"CREATE INDEX IF NOT EXISTS i_parent_{stamp} ON stage(parent)")
+        expiry_refine_kinds(con)
         con.execute("""
             UPDATE stage SET exp_src = 'по вложенным',
                 expiration = (SELECT MIN(u.expiration) FROM stage u WHERE u.parent = stage.cis AND u.expiration != '')
@@ -23773,7 +23804,7 @@ class ExpiryStore:
             extra.append("expiration >= :y")
         if needle:
             extra.append("(instr(pylower(cis), :n) > 0 OR instr(gtin, :n) > 0 OR instr(pylower(product), :n) > 0)")
-        if unit in ("U", "G"):          # «Вид»: только штуки или только упаковки; «всё вместе» — без условия
+        if unit in ("U", "G", "P"):      # «Вид»: штуки, групповые упаковки или палеты; «всё вместе» — без условия
             extra.append("kind = :uk")
         return " AND ".join(cond) or "1", extra
 
@@ -23815,6 +23846,7 @@ class ExpiryStore:
             levels: Counter = Counter()
             units: Counter = Counter()
             groups: Counter = Counter()
+            pallets: Counter = Counter()
             for level, kind, n in con.execute(
                     f"SELECT {self.LEVEL_SQL} AS lvl, kind, COUNT(*) FROM codes WHERE {period} GROUP BY lvl, kind",
                     params):
@@ -23823,6 +23855,8 @@ class ExpiryStore:
                     units[level] += n
                 elif kind == "G":
                     groups[level] += n
+                elif kind == "P":
+                    pallets[level] += n
             matched, inside_matched = con.execute(f"SELECT COUNT(*), IFNULL(SUM(units_inside), 0) FROM codes "
                                                   f"WHERE {where}", params).fetchone()
             inside: Counter = Counter()
@@ -23832,7 +23866,8 @@ class ExpiryStore:
             rows = [ExpiryRow(*[v or "" for v in t]) for t in self._window_rows(con, where, params, limit)]
         finally:
             con.close()
-        return {"badge": int(badge), "levels": levels, "units": units, "groups": groups, "matched": int(matched),
+        return {"badge": int(badge), "levels": levels, "units": units, "groups": groups, "pallets": pallets,
+                "matched": int(matched),
                 "rows": rows, "shipping": int(shipping), "inside": inside, "inside_matched": int(inside_matched or 0),
                 "retired": int(retired), "disaggregated": int(disaggregated)}
 
@@ -23906,7 +23941,8 @@ def _stage_csv(path: str, pg: str, inn: str, con, counts: Counter, notes: List[s
 def _stage_rows(rows, pg: str, inn: str, con, counts: Counter, say: Callable[[float, str], None],
                 stop: Optional[threading.Event], label: str) -> Optional[int]:
     """Строки таблицы (заголовок — первая строка со столбцом кода, перед ним могут быть строки-шапки) → stage
-    пачками. Чужие, не «в обороте» и транспортные упаковки отсеиваются, если в файле есть эти столбцы. Чего в файле
+    пачками. Чужие и не «в обороте» отсеиваются, если в файле есть эти столбцы. Транспортный код остаётся:
+    если внутри только штуки, это групповая упаковка, иначе палета. Чего в файле
     нет (срок, вид упаковки, вложение) — помечается need=1 и добирается из cises/info.
     → сколько добавлено; None — остановлено."""
     rows = iter(rows)
@@ -24013,7 +24049,8 @@ def _list_by_dispenser(client: "ChzClient", pg: str, con, counts: Counter, notes
     code = CHZ_PG_CODES.get(pg)
     if code is None or not client.inn:
         return False
-    params = {"participantInn": client.inn, "status": "INTRODUCED", "packageType": ["UNIT", "LEVEL1"]}
+    params = {"participantInn": client.inn, "status": "INTRODUCED",
+              "packageType": ["UNIT", "LEVEL1", "LEVEL2", "LEVEL3", "LEVEL4", "LEVEL5"]}
     body: Dict[str, Any] = {"format": "CSV", "name": "FILTERED_CIS_REPORT", "periodicity": "SINGLE",
                             "productGroupCode": code, "params": json.dumps(params, ensure_ascii=False)}
     say(-1.0, f"Заказываю выгрузку «{name}» в Честном знаке…")
@@ -24849,13 +24886,13 @@ class ExpiryTab(ttk.Frame):
         cmb.bind("<<ComboboxSelected>>", lambda e: self.refill())
         ttk.Label(flt, text="Вид:").pack(side="left", padx=(14, 0))
         self.unit_var = tk.StringVar(value=EXPIRY_KINDS[0][1])
-        cmb_unit = ttk.Combobox(flt, textvariable=self.unit_var, width=16, state="readonly",
+        cmb_unit = ttk.Combobox(flt, textvariable=self.unit_var, width=18, state="readonly",
                                 values=[label for _k, label in EXPIRY_KINDS])
         cmb_unit.pack(side="left", padx=(6, 0))
         cmb_unit.bind("<<ComboboxSelected>>", lambda e: self.refill())
-        Tooltip(cmb_unit, lambda: "«Всё вместе» — штуки и упаковки, как раньше. «Только штуки» — коды товара. "
-                                  "«Только упаковки» — групповые. Excel, копирование и вывод из оборота "
-                                  "берут то же, что видно в таблице. Вкладка «Остатки» не сужается.")
+        Tooltip(cmb_unit, lambda: "«Только штуки» — коды товара. «Только упаковки» — групповые (КИГУ): "
+                                  "внутри них только штуки. «Только палеты» — транспорт, внутри которого есть "
+                                  "упаковки. Excel, копирование и вывод из оборота берут то же, что видно в таблице.")
         ttk.Label(flt, text="Ввод в оборот:").pack(side="left", padx=(14, 0))
         self.period_var = tk.StringVar(value=EXPIRY_PERIODS[0][1])
         cmb = ttk.Combobox(flt, textvariable=self.period_var, width=14, state="readonly",
@@ -25321,11 +25358,12 @@ class ExpiryTab(ttk.Frame):
         levels, units = q["levels"], q["units"]
         total = sum(levels.values())
         n_units, n_groups = sum(units.values()), sum(q["groups"].values())
-        unknown = total - n_units - n_groups
+        n_pallets = sum((q.get("pallets") or {}).values())
+        unknown = total - n_units - n_groups - n_pallets
         inside = q.get("inside") or Counter()
         n_inside = sum(inside.values())
         head = "Выведены из оборота" if f["show"] == "retired" else "Кодов в обороте"
-        parts = [f"{head}: {total} (штук {n_units}, упаковок {n_groups}"
+        parts = [f"{head}: {total} (штук {n_units}, упаковок {n_groups}, палет {n_pallets}"
                  + (f" — в них штук по составу {n_inside}" if n_inside else "")
                  + (f", вид не указан: {unknown}" if unknown else "") + ")"]
         parts.append(f"срок истёк: {levels['expired']}" if levels["expired"] else "")
@@ -25359,13 +25397,15 @@ class ExpiryTab(ttk.Frame):
         elif self.matched > len(self.shown):
             text += f"  В таблице первые {len(self.shown)} из {self.matched} (ранние сроки — сверху); все — в Excel."
         elif (f["show"] != "all" or f["needle"] or f["date_from"] or f["date_to"] or f["exp_filter"][0]
-              or f["unit"] in ("U", "G")):
+              or f["unit"] in ("U", "G", "P")):
             text += f"  По отбору: {self.matched}" + (f" (штук внутри {q['inside_matched']})"
                                                       if q.get("inside_matched") else "") + "."
         if f["unit"] == "U":
             text += "  Показаны только штуки."
         elif f["unit"] == "G":
-            text += "  Показаны только упаковки."
+            text += "  Показаны только групповые упаковки (КИГУ)."
+        elif f["unit"] == "P":
+            text += "  Показаны только палеты."
         if any(r.exp_src == "по вложенным" for r in self.shown):
             text += "  * — у упаковки нет своего срока в ЧЗ: самый ранний срок вложенных штук."
         meta = self.meta or {}
@@ -29211,9 +29251,16 @@ def run_selftest(args: List[str]) -> int:
             if child is not None:
                 records[cis]["child"] = child
 
+        case = "012462719260405411260306210000000482"
+        case_kids = [f"01{gt_u}21C0001", f"01{gt_u}21C0002"]
+        pallet = "00" + "146271926000000018"
         rec(inner[0], "UNIT", "2027-01-14T21:00:00.000Z", parent=group)      # полночь 15.01 по Москве
         rec(inner[1], "UNIT", "2027-04-10T00:00:00.000Z", parent=group)
-        rec(group, "GROUP", child=inner, gtin=gt_g)
+        rec(group, "GROUP", child=inner, gtin=gt_g, parent=pallet)
+        rec(case_kids[0], "UNIT", "2028-01-01T00:00:00Z", parent=case)
+        rec(case_kids[1], "UNIT", "2028-01-01T00:00:00Z", parent=case)
+        rec(case, "BOX", "2028-01-01T00:00:00Z", child=case_kids, gtin=gt_g)
+        rec(pallet, "BOX", "2028-01-01T00:00:00Z", child=[group])
         rec(f"01{gt_u}21U0003", "UNIT", "2027-01-01", owner=other)
         rec(f"01{gt_u}21U0004", "UNIT", "2027-01-01", status="RETIRED")
         for i in range(250):
@@ -29237,8 +29284,8 @@ def run_selftest(args: List[str]) -> int:
             def dispenser_download(self, result_id, pg, dest, stop=None, report=None):
                 lines = ["cis;status;ownerInn;packageType;expirationDate;parent;gtin"]
                 lines += [f"{r['cis']};{r['status']};{r['ownerInn']};"
-                          f"{'LEVEL1' if r['generalPackageType'] == 'GROUP' else 'UNIT'};{r['expirationDate']};"
-                          f"{r['parent']};{r['gtin']}" for r in records.values()
+                          f"{ {'GROUP': 'LEVEL1', 'BOX': 'LEVEL2'}.get(r['generalPackageType'], 'UNIT') };"
+                          f"{r['expirationDate']};{r['parent']};{r['gtin']}" for r in records.values()
                           if pg == "beer" and r["status"] == "INTRODUCED" and r["ownerInn"] == ours]
                 with zipfile.ZipFile(dest, "w") as z:
                     z.writestr("report.csv", "\n".join(lines) + "\n")
@@ -29270,8 +29317,11 @@ def run_selftest(args: List[str]) -> int:
                                      workers=2, rps=1000)
                 rows = {r.cis: r for r in store.iter_rows(bounds)}
                 how = "выгрузка" if dispenser else "постранично"
-                if res.total != 253 or f"01{gt_u}21U0003" in rows or f"01{gt_u}21U0004" in rows:
+                if res.total != 257 or f"01{gt_u}21U0003" in rows or f"01{gt_u}21U0004" in rows:
                     raise RuntimeError(f"{how}: отбор кодов неверный: {res.total}, {res.counts}")
+                if rows[case].kind != "G" or rows[pallet].kind != "P" or rows[group].kind != "G":
+                    raise RuntimeError(f"{how}: КИГУ и палета перепутаны: "
+                                       f"{rows[case].kind}, {rows[pallet].kind}, {rows[group].kind}")
                 if rows[inner[0]].expiration != "2027-01-15":
                     raise RuntimeError(f"{how}: дата по Москве неверна: {rows[inner[0]].expiration}")
                 if rows[group].expiration != "2027-01-15" or rows[group].exp_src != "по вложенным":
@@ -29281,12 +29331,14 @@ def run_selftest(args: List[str]) -> int:
                 only_g = store.query(bounds, unit="G")
                 if q["badge"] != 3 or q["matched"] != 3:
                     raise RuntimeError(f"{how}: итоги из базы неверны: {q['badge']}, {q['matched']}")
-                if (only_u["matched"] != 252 or only_g["matched"] != 1
+                only_p = store.query(bounds, unit="P")
+                if (only_u["matched"] != 254 or only_g["matched"] != 2 or only_p["matched"] != 1
                         or any(r.kind != "U" for r in only_u["rows"])
                         or any(r.kind != "G" for r in only_g["rows"])
-                        or store.query(bounds)["matched"] != 253):
-                    raise RuntimeError(f"{how}: отбор штук и упаковок неверен: "
-                                       f"{only_u['matched']}, {only_g['matched']}")
+                        or any(r.kind != "P" for r in only_p["rows"])
+                        or store.query(bounds)["matched"] != 257):
+                    raise RuntimeError(f"{how}: отбор штук, упаковок и палет неверен: "
+                                       f"{only_u['matched']}, {only_g['matched']}, {only_p['matched']}")
         finally:
             globals()["EXPIRY_DISPENSER_FIRST_WAIT"], globals()["EXPIRY_DISPENSER_POLL"] = waits
         write_expiry_xlsx(os.path.join(tmp, "expiry.xlsx"), store.iter_rows(bounds), datetime(2026, 11, 30).date(),
