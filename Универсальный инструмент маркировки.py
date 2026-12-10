@@ -557,10 +557,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.26"
+APP_VERSION = "4.9.27"
 WHATS_NEW = (
-    "В «Сроках годности» повторный отбор не пересчитывает весь склад заново.",
-    "Смена вида, цвета и поиска берёт уже посчитанные остатки, пока список не обновился.",
+    "В «Сроках годности» кнопка «Проверить статусы» обновляет уже загруженный список.",
+    "Полный склад заново не качается. На слабом компьютере проверка идёт по одному запросу, её можно остановить и продолжить.",
 )
 
 if IS_FROZEN:
@@ -23818,8 +23818,12 @@ class ExpiryStore:
             self._indexes_ready = True
 
     def _overview(self, con, bounds: Tuple[str, str, str], show: str, date_from: str, date_to: str,
-                  hide_ship: bool, params: Dict[str, Any], period: str) -> Dict[str, Any]:
-        """Цвета, виды и числа над таблицей. От поиска и «Вида» не зависят — их можно запомнить."""
+                  hide_ship: bool, params: Dict[str, Any], period: str, allow_stale: bool = False) -> Dict[str, Any]:
+        """Цвета, виды и числа над таблицей. От поиска и «Вида» не зависят — их можно запомнить.
+        allow_stale — пока идёт проверка статусов, не пересчитывать весь склад на каждый щелчок фильтра."""
+        cached = self._overview_cache
+        if allow_stale and cached is not None:
+            return cached[1]
         self._ensure_indexes(con)
         key = (self._db_stamp(), bounds, show, date_from, date_to, bool(hide_ship))
         cached = self._overview_cache
@@ -23913,7 +23917,8 @@ class ExpiryStore:
 
     def query(self, bounds: Tuple[str, str, str], show: str = "all", date_from: str = "", date_to: str = "",
               needle: str = "", limit: int = EXPIRY_SHOW_LIMIT, hide_ship: bool = False,
-              exp_filter: Tuple[str, str, str] = ("", "", ""), unit: str = "") -> Dict[str, Any]:
+              exp_filter: Tuple[str, str, str] = ("", "", ""), unit: str = "",
+              allow_stale: bool = False) -> Dict[str, Any]:
         """Итоги, число в меню и первые limit строк по отбору (ранние сроки сверху)."""
         period, extra = self._where(show, date_from, date_to, needle, hide_ship, exp_filter, unit)
         params = {"t": bounds[0], "r": bounds[1], "y": bounds[2], "df": date_from, "dt": date_to,
@@ -23921,7 +23926,8 @@ class ExpiryStore:
         where = " AND ".join([period] + extra)
         con = self.connect()
         try:
-            overview = self._overview(con, bounds, show, date_from, date_to, hide_ship, params, period)
+            overview = self._overview(con, bounds, show, date_from, date_to, hide_ship, params, period,
+                                      allow_stale)
             matched, inside_matched = con.execute(f"SELECT COUNT(*), IFNULL(SUM(units_inside), 0) FROM codes "
                                                   f"WHERE {where}", params).fetchone()
             rows = [ExpiryRow(*[v or "" for v in t]) for t in self._window_rows(con, where, params, limit)]
@@ -23934,7 +23940,7 @@ class ExpiryStore:
                 "inside_matched": int(inside_matched or 0), "retired": overview["retired"],
                 "disaggregated": overview["disaggregated"]}
 
-    def balances(self, pgs: Sequence[str], needle: str = "") -> List[Dict[str, Any]]:
+    def balances(self, pgs: Sequence[str], needle: str = "", allow_stale: bool = False) -> List[Dict[str, Any]]:
         """Остаток по товару (GTIN и группа): штуки и упаковки в обороте, из них в отгрузке,
         и выведенные из оборота, которые ещё лежат в этом списке. Цвет срока сюда не входит — это весь баланс
         отмеченных групп. Поиск по коду показывает всю позицию этого GTIN, а не одну строку."""
@@ -23943,6 +23949,8 @@ class ExpiryStore:
             return []
         needle_key = needle.strip().lower()
         cached = self._balance_cache
+        if allow_stale and cached is not None:
+            return list(cached[1])
         cache_key = (self._db_stamp(), tuple(pgs), needle_key)
         if cached is not None and cached[0] == cache_key:
             return list(cached[1])
@@ -24466,13 +24474,15 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
                          progress: Optional[Callable[[float, str], None]] = None,
                          stop: Optional[threading.Event] = None, workers: int = EXPIRY_SYNC_WORKERS,
                          rps: float = EXPIRY_SYNC_RPS, adapt: bool = False,
-                         pause: float = EXPIRY_SYNC_PAUSE) -> Dict[str, Any]:
+                         pause: float = EXPIRY_SYNC_PAUSE, resume: bool = True) -> Dict[str, Any]:
     """Статусы уже загруженных кодов «в обороте» — заново из Честного знака, без новой выгрузки.
     Выведенные и расформированные остаются в базе, но из таблицы их прячет обычный отбор.
     Чужой код (владелец уже другой) из списка убирается. Коды, по которым ЧЗ ничего не ответил, не трогаются.
     Спрашиваем только то, что ещё может быть на балансе: выведенные и расформированные второй раз не качаем.
-    Таблицу по ходу не перерисовываем. adapt=True — темп заново перед каждой порцией: на 8 ГБ один запрос,
-    на более сильном компьютере несколько, но не все ядра. Если памяти осталось мало — останавливаемся."""
+    Таблицу по ходу не перерисовываем: окно обновляется один раз в конце, чтобы не рисовать миллионы строк.
+    adapt=True — темп заново перед каждой порцией: на 8 ГБ один запрос, на более сильном компьютере несколько,
+    но не все ядра. Если памяти осталось мало — останавливаемся.
+    resume=True — после «Стоп» следующий запуск продолжается с последнего сохранённого кода."""
     say = progress or (lambda frac, text: None)
     counts: Counter = Counter()
     inn = client.inn
@@ -24482,8 +24492,16 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
     try:
         total = int(con.execute("SELECT COUNT(*) FROM codes WHERE " + ExpiryStore.ACTIVE_SQL).fetchone()[0])
         counts["checked"] = total
-        done = 0
         last = ""
+        if resume:
+            row = con.execute("SELECT value FROM meta WHERE key='sync_cursor'").fetchone()
+            last = str(row[0] or "") if row else ""
+        counts["resumed"] = bool(last)
+        done = 0
+        if last:
+            done = int(con.execute("SELECT COUNT(*) FROM codes WHERE cis <= ? AND " + ExpiryStore.ACTIVE_SQL,
+                                   (last,)).fetchone()[0])
+            say(done / max(1, total), f"Проверяю статусы: продолжаю с сохранённого места, {done} из {total}…")
         while True:
             if stop is not None and stop.is_set():
                 stopped = True
@@ -24530,6 +24548,7 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
                 con.executemany("UPDATE codes SET status=?, status_ex=? WHERE cis=?", updates)
             if deletes:
                 con.executemany("DELETE FROM codes WHERE cis=?", deletes)
+            con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('sync_cursor', ?)", (last,))
             con.commit()
             del got
             done += len(codes)
@@ -24541,6 +24560,7 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
         if not stopped and not counts.get("low_memory"):
             stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
             con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('status_sync', ?)", (stamp,))
+            con.execute("DELETE FROM meta WHERE key='sync_cursor'")
             con.commit()
             counts["status_sync"] = stamp
     finally:
@@ -24907,6 +24927,12 @@ class ExpiryTab(ttk.Frame):
         Tooltip(self.btn_run, lambda: "Заказывает выгрузку выбранных групп и затем проверяет статус каждого кода "
                                       "в этом списке. Само при входе не запускается. На компьютере с 8 ГБ проверка "
                                       "идёт по одному запросу, на более сильном — быстрее, но не занимает все ядра.")
+        self.btn_status = ttk.Button(top, text="Проверить статусы", command=self.check_statuses)
+        self.btn_status.pack(side="left", padx=(6, 0))
+        Tooltip(self.btn_status, lambda: "Спрашивает у Честного знака статус кодов, которые уже лежат в этом списке. "
+                                         "Новый список склада не качает. На 8 ГБ — один запрос за раз, окно не "
+                                         "перерисовывается на каждом шаге. «Стоп» сохраняет уже проверенное, "
+                                         "следующий запуск продолжит с этого места. На миллионах кодов это десятки минут.")
         self.btn_file = ttk.Button(top, text="Загрузить вручную…", command=self.import_file)
         self.btn_file.pack(side="left", padx=(6, 0))
         Tooltip(self.btn_file, lambda: "Файл выгрузки с этого компьютера (.xlsx, .csv или .zip): "
@@ -25001,8 +25027,8 @@ class ExpiryTab(ttk.Frame):
         self.lbl_groups.pack(fill="x")
         self.status = ttk.Label(self, anchor="w", padding=(10, 2, 10, 8),
                                 text="Остатки и цвета — сразу из сохранённого списка. Коды в таблице — после поиска: "
-                                     "название, код, GTIN или срок. Полный список и проверка каждого кода — "
-                                     "кнопка «Обновить из Честного знака».")
+                                     "название, код, GTIN или срок. Статусы этого списка — «Проверить статусы». "
+                                     "Новый список склада — «Обновить из Честного знака».")
         self.status.pack(side="bottom", fill="x")
         bf = ttk.Frame(self, padding=(10, 4, 10, 0))
         bf.pack(side="bottom", fill="x")
@@ -25186,8 +25212,8 @@ class ExpiryTab(ttk.Frame):
                 when = self._when(meta.get("refreshed", ""))
                 self.status.configure(
                     text=f"Список от {when}. Остатки и цвета — сразу. Коды в таблице появятся, "
-                         "когда укажете товар, код, GTIN или срок. Полный список и проверка каждого кода — "
-                         "кнопка «Обновить из Честного знака».")
+                         "когда укажете товар, код, GTIN или срок. Статусы этого списка — «Проверить статусы». "
+                         "Новый список склада — «Обновить из Честного знака».")
             elif meta is None and self.meta is None:
                 self.app.set_badge(self, 0)
 
@@ -25206,6 +25232,7 @@ class ExpiryTab(ttk.Frame):
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
         self.btn_run.configure(state="disabled" if busy else "normal")
+        self.btn_status.configure(state="disabled" if busy else "normal")
         self.btn_file.configure(state="disabled" if busy else "normal")
         self.btn_stop.configure(state="normal" if busy else "disabled")
         if not busy:
@@ -25272,6 +25299,44 @@ class ExpiryTab(ttk.Frame):
             self.status.configure(text=f"Не получилось: {_short(str(exc), 400)}")
             if not auto:
                 show_error(APP_TITLE, str(exc), parent=self.root)
+
+        self._set_busy(True)
+        started = self.app.chz.run(self, work, done, failed, self._on_progress, stop=self.stop_flag)
+        if not started:
+            self._set_busy(False)
+
+    def check_statuses(self):
+        """Статусы уже загруженного списка — из Честного знака, без новой выгрузки склада."""
+        if self.busy:
+            return
+        if self.meta is None:
+            self.status.configure(text="Списка ещё нет. Сначала загрузите файл или обновите из Честного знака.")
+            return
+        self.stop_flag.clear()
+
+        def work(progress):
+            return expiry_sync_statuses(self.app.chz.client, self.store, progress, self.stop_flag, adapt=True)
+
+        def done(sync: Dict[str, Any]):
+            self._set_busy(False)
+            self.meta = self.store.meta() or self.meta
+            self.refill()
+            if sync.get("low_memory"):
+                tail = (f"Остановил проверку: свободно {sync['low_memory']} МБ. Уже проверенное сохранено. "
+                        "Закройте лишнее и нажмите «Проверить статусы» ещё раз — продолжит с этого места.")
+            elif sync.get("stopped"):
+                tail = ("Остановлено. Уже проверенное сохранено. «Проверить статусы» продолжит с этого места, "
+                        "а не с начала.")
+            else:
+                tail = self._sync_tail(sync).strip()
+                if sync.get("resumed"):
+                    tail += " Продолжено с прошлого места."
+            self.status.configure(text=tail)
+
+        def failed(exc):
+            self._set_busy(False)
+            self.status.configure(text=f"Статусы не проверены: {_short(str(exc), 400)}")
+            show_error(APP_TITLE, str(exc), parent=self.root)
 
         self._set_busy(True)
         started = self.app.chz.run(self, work, done, failed, self._on_progress, stop=self.stop_flag)
@@ -25374,8 +25439,9 @@ class ExpiryTab(ttk.Frame):
 
         def work(progress):
             return (self.store.query(f["bounds"], f["show"], f["date_from"], f["date_to"], f["needle"],
-                                     limit, f["hide_ship"], f["exp_filter"], f["unit"]),
-                    self.store.balances(pgs, f["needle"]), wd_written_off())
+                                     limit, f["hide_ship"], f["exp_filter"], f["unit"],
+                                     allow_stale=self.busy),
+                    self.store.balances(pgs, f["needle"], allow_stale=self.busy), wd_written_off())
 
         def done(res):
             if gen != self._gen:            # пока считалось, отбор поменяли — покажет следующий запрос
@@ -29524,8 +29590,35 @@ def run_selftest(args: List[str]) -> int:
         if (synced.get("retired") != 1 or synced.get("disaggregated") != 1 or synced.get("not_ours") != 1
                 or shown["matched"] != 1 or shown["rows"][0].cis != "KEEP"
                 or sync_store.query(bounds, show="retired")["matched"] != 1
-                or shown.get("disaggregated") != 1 or available_ram_mb() <= 0):
+                or shown.get("disaggregated") != 1 or available_ram_mb() <= 0
+                or synced.get("resumed")):
             raise RuntimeError(f"сверка статусов неверная: {synced}, {shown['matched']}")
+        con = sync_store.connect()
+        try:
+            left = con.execute("SELECT value FROM meta WHERE key='sync_cursor'").fetchone()
+            if left:
+                raise RuntimeError("после полной проверки место остановки должно сброситься")
+            con.execute("INSERT INTO codes(cis, pg, kind, status, expiration) "
+                        "VALUES ('AAAA', 'beer', 'U', 'INTRODUCED', '2027-01-01')")
+            con.execute("INSERT INTO codes(cis, pg, kind, status, expiration) "
+                        "VALUES ('ZZZZ', 'beer', 'U', 'INTRODUCED', '2027-01-01')")
+            con.execute("INSERT OR REPLACE INTO meta VALUES ('sync_cursor', 'KEEP')")
+            con.commit()
+        finally:
+            con.close()
+
+        class ResumeChz:
+            inn = ours
+
+            def info_chunk(self, chunk, limiter=None, stop=None, net_retries=0):
+                return {c: {"cisInfo": {"cis": c, "status": "RETIRED", "ownerInn": ours}} for c in chunk}
+
+        resumed = expiry_sync_statuses(ResumeChz(), sync_store, stop=threading.Event(), workers=1, rps=1000)
+        again = {r.cis: r.status for r in sync_store.iter_rows(bounds)}
+        retired_now = {r.cis for r in sync_store.iter_rows(bounds, show="retired")}
+        if (not resumed.get("resumed") or "AAAA" not in again or again["AAAA"] != "INTRODUCED"
+                or "ZZZZ" not in retired_now or "KEEP" not in again):
+            raise RuntimeError(f"продолжение проверки пошло не с места остановки: {resumed}, {again}")
         con = sync_store.connect()
         try:
             con.execute("INSERT INTO codes(cis, pg, kind, status, expiration) "
