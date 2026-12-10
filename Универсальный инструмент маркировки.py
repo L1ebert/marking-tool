@@ -35,8 +35,10 @@
   • Вывод из оборота — документ «Вывод из оборота» (LK_RECEIPT): причина, номер по порядку,
                       проверка кодов в ЧЗ; не прошедшие (не в обороте, чужой, в отгрузке, дубль,
                       большой срок и т.п.) зачёркиваются и в документ не попадают, с итогом по причинам;
-                      позиции к списанию, сверка, подпись УКЭП и отправка; журнал документов,
-                      из него позже можно сохранить выписку в PDF;
+                      позиции к списанию, сверка частями (весь список кодов — в Excel), подпись УКЭП и отправка;
+                      повторная отправка только если Честный знак явно отклонил документ;
+                      журнал документов (ошибка записи видна), статус «принято» дочитывается сам,
+                      из журнала позже можно сохранить выписку в PDF;
   • Проверка кодов  — исправление русской раскладки, разделителей GS, скобок (01)…(21)…,
                       проверка контрольных цифр GTIN / SSCC и структуры кода; срок годности
                       и дата ввода в оборот из Честного знака (сами, если вход выполнен),
@@ -554,10 +556,11 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.23"
+APP_VERSION = "4.9.24"
 WHATS_NEW = (
-    "«Сроки годности» сразу показывают остатки и цвета. Коды — после поиска.",
-    "Полный список и проверка каждого кода — только по кнопке. Темп зависит от компьютера.",
+    "Перед выводом из оборота окно сверки не рисует десятки тысяч кодов разом.",
+    "Документ не отправляется второй раз, если Честный знак не подтвердил отказ.",
+    "Статус отправленного документа дочитывается сам, ошибка журнала больше не прячется.",
 )
 
 if IS_FROZEN:
@@ -8135,7 +8138,16 @@ CHZ_PACKAGE_RU = {"UNIT": "единица", "GROUP": "групповая", "SET"
 
 
 class ChzError(Exception):
-    pass
+    def __init__(self, message: str = "", status: Optional[int] = None):
+        super().__init__(message)
+        self.status = status
+
+
+def chz_may_resend(exc: BaseException) -> bool:
+    """Второй раз документ можно слать только когда Честный знак явно его отклонил.
+    Обрыв связи, таймаут и ответ без номера сюда не входят: документ мог уже создаться."""
+    status = getattr(exc, "status", None)
+    return isinstance(status, int) and 400 <= status < 500 and status not in (401, 408, 429)
 
 
 class ChzNoData(ChzError):
@@ -8459,7 +8471,7 @@ def _sign_cms(data: bytes, thumbprint: str, detached: bool, log: Optional[Callab
         csptest = find_cryptopro_tool("csptest")
         if csptest:
             if log:
-                log("Подпись через КриптоПро CSP… (если попросит — введите ПИН-код токена)")
+                log("Жду ПИН КриптоПро. Если появилось окно — введите код.")
             try:
                 args = [csptest, "-sfsign", "-sign", "-in", data_file, "-out", sign_file, "-my", thumb]
                 args += (["-detached"] if detached else []) + ["-base64", "-add"]
@@ -8479,7 +8491,7 @@ def _sign_cms(data: bytes, thumbprint: str, detached: bool, log: Optional[Callab
                 errors.append(f"csptest: {exc}")
         if find_powershell():
             if log:
-                log("Подпись через PowerShell и КриптоПро… (если попросит — введите ПИН-код токена)")
+                log("Жду ПИН КриптоПро. Если появилось окно — введите код.")
             try:
                 out = run_powershell(_PS_SIGN, env_extra={"CHZ_SIGN_THUMB": thumb, "CHZ_SIGN_FILE": data_file,
                                                           "CHZ_SIGN_DETACHED": "1" if detached else "0"},
@@ -8878,11 +8890,11 @@ class ChzClient:
             if doc_id:
                 log_event("chz_doc_created", {"id": doc_id, "type": doc_type, "pg": pg, "bytes": len(document)})
                 return doc_id
-            raise ChzError(f"Честный знак ответил без номера документа: {self._error_text(payload)}")
+            raise ChzError(f"Честный знак ответил без номера документа: {self._error_text(payload)}", status=status)
         if status == 401:
             self.logout()
-            raise ChzError("Честный знак не принял токен (401). Нажмите «Войти» и повторите.")
-        raise ChzError(f"Честный знак не принял документ (HTTP {status}): {self._error_text(payload)}")
+            raise ChzError("Честный знак не принял токен (401). Нажмите «Войти» и повторите.", status=401)
+        raise ChzError(f"Честный знак не принял документ (HTTP {status}): {self._error_text(payload)}", status=status)
 
     def document_info(self, doc_id: str, pg: str) -> Optional[Dict[str, Any]]:
         """Сведения о документе; None — документ ещё не появился в ГИС МТ (обработка только началась)."""
@@ -9641,9 +9653,13 @@ def send_signed_document(client: "ChzClient", document: bytes, doc_type: str, pg
     except ChzError as exc:
         if not re.search(r"подпис|signature", str(exc), re.I):
             raise
+        if not chz_may_resend(exc):
+            raise ChzError("Честный знак не подтвердил, что документ отклонён. Второй раз не отправляю, "
+                           "чтобы одни и те же коды не ушли дважды. Проверьте документы в личном кабинете.\n\n"
+                           + str(exc)) from exc
         # запасной вариант: подпись строки base64 документа (так проверяют некоторые методы ГИС МТ)
         if log:
-            log("Честный знак не принял подпись — подписываю документ в виде base64 и отправляю ещё раз…")
+            log("Честный знак отклонил подпись — подписываю документ в виде base64 и отправляю ещё раз…")
         signature = sign_detached(base64.b64encode(document), client.thumb, log)
         doc_id = client.create_document(document, doc_type, pg, signature, doc_format)
     return doc_id, _save_sent_document(doc_id, doc_type, document, signature)
@@ -25724,6 +25740,8 @@ WD_PRIMARY_TYPE = "OTHER"                    # «Прочее» в ЛК
 WD_DEFAULT_FIAS = "928e1cbf-f04d-41a0-be9a-2dcbd900dc37"   # МОД склада (как в выгрузке ЛК: «ФИАС места деятельности»)
 WD_DEFAULT_KPP = "502401001"
 WD_JOURNAL_FILE = APP_HOME / "withdrawals.jsonl"
+WD_CONFIRM_SHOW = 400          # столько кодов рисует окно сверки; остальные — в Excel
+WD_FOLLOW_MS = 45_000          # как часто тихо дочитывать статус уже отправленного документа
 WD_CHECK_CHUNK = 2000                        # кодов на один заход проверки (сведения ЧЗ в памяти — не больше)
 WD_COUNTER_FILE = APP_HOME / "withdraw_numbers.json"   # счётчик номеров по группам: {"beer": {"last": 4, …}}
 WD_KIND_RU = {"UNIT": "штука", "GROUP": "упаковка", "BOX": "короб", "LEVEL1": "упаковка", "LEVEL2": "короб",
@@ -26096,6 +26114,34 @@ def _wd_journal_add(rec: Dict[str, Any]) -> None:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError as exc:
         log_event("withdrawal_journal_error", error=str(exc))
+        raise ChzError("Документ в журнал программы не записался. Если он уже ушёл в Честный знак, "
+                       f"его номер есть в папке отправленных документов. Ошибка записи: {exc}") from exc
+
+
+def wd_refresh_pending(client: "ChzClient", rows: Sequence[Dict[str, Any]],
+                       progress: Optional[Callable[[float, str], None]] = None,
+                       stop: Optional[threading.Event] = None, limit: int = 8) -> int:
+    """Дочитать документы журнала, у которых ещё нет конечного статуса. → сколько статусов изменилось.
+    По одному запросу и с короткой паузой. Ошибка записи журнала не прячется."""
+    say = progress or (lambda frac, text: None)
+    pending = [r for r in rows if r.get("doc_id") and str(r.get("status") or "") not in CHZ_DOC_FINAL][:max(0, limit)]
+    changed = 0
+    for n, r in enumerate(pending):
+        if stop is not None and stop.is_set():
+            break
+        say(n / max(1, len(pending)), f"Статус документа №{r.get('number')}…")
+        info = client.document_info(str(r["doc_id"]), str(r.get("pg") or ""))
+        if info is not None:
+            res = DocResult.from_info(str(r["doc_id"]), str(r.get("pg") or ""), info)
+            if res.status and res.status != str(r.get("status") or ""):
+                _wd_journal_add({"doc_id": r["doc_id"], "status": res.status, "errors": res.errors[:20]})
+                changed += 1
+        if n + 1 < len(pending):
+            if stop is not None:
+                stop.wait(0.3)
+            else:
+                time.sleep(0.3)
+    return changed
 
 
 _wd_counter_lock = threading.Lock()
@@ -26189,6 +26235,12 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
     """По документу на каждую товарную группу: подписать, отправить, дождаться статуса, записать в журнал.
     Ошибка на одной группе не отменяет уже отправленные — итог по каждой."""
     say = progress or (lambda frac, text: None)
+
+    def announce(text: str) -> None:
+        if log:
+            log(text)
+        say(-1.0, text)
+
     out: List[WdSent] = []
     groups = check.by_pg()
     fias_key = getattr(client, "_wd_fias_key", "fias_id")      # какое имя поля ФИАС Честный знак принял
@@ -26202,15 +26254,18 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
             say(-1.0, f"«{name}»: подписываю документ №{number} ({len(codes)} кодов)…")
             document = wd_document_json(check.inn, p, number, codes, fias_key=fias_key)
             try:
-                sent.doc_id, _path = send_signed_document(client, document, WD_DOC_TYPE, pg, "MANUAL", log)
+                sent.doc_id, _path = send_signed_document(client, document, WD_DOC_TYPE, pg, "MANUAL", announce)
             except ChzError as exc:
                 if not (p.fias and re.search(r"fias", str(exc), re.I)):
                     raise
+                if not chz_may_resend(exc):
+                    raise ChzError("Честный знак не подтвердил отказ по полю ФИАС. Второй раз не отправляю, "
+                                   "чтобы одни и те же коды не ушли дважды. Проверьте документы в личном кабинете.\n\n"
+                                   + str(exc)) from exc
                 fias_key = "fiasId" if fias_key == "fias_id" else "fias_id"
-                if log:
-                    log(f"Честный знак не понял поле ФИАС — отправляю с другим именем поля ({fias_key})…")
+                announce(f"Честный знак отклонил поле ФИАС — отправляю с другим именем поля ({fias_key})…")
                 document = wd_document_json(check.inn, p, number, codes, fias_key=fias_key)
-                sent.doc_id, _path = send_signed_document(client, document, WD_DOC_TYPE, pg, "MANUAL", log)
+                sent.doc_id, _path = send_signed_document(client, document, WD_DOC_TYPE, pg, "MANUAL", announce)
             try:
                 setattr(client, "_wd_fias_key", fias_key)
             except AttributeError:
@@ -26455,9 +26510,12 @@ class WithdrawTab(ttk.Frame):
         self.check: Optional[WdCheck] = None
         self.criteria: Optional[WdCriteria] = None
         self.last_dir = ""
+        self._journal_rows: List[Dict[str, Any]] = []
+        self._following = False
         self._build()
         self.load_number()
         self.after(1500, self.refresh_journal)
+        self.after(20000, self._follow_tick)
 
     # ── окно ──
     def _build(self):
@@ -27017,16 +27075,37 @@ class WithdrawTab(ttk.Frame):
         cols = [("ok", "Пойдёт", 60, "w"), ("verdict", "Итог проверки", 320, "w"), ("code", "Код", 300, "w"),
                 ("kind", "Вид", 80, "w"), ("units", "Штук", 60, "e"), ("status", "Статус", 110, "w"),
                 ("statex", "Доп. статус", 130, "w"), ("exp", "Годен до", 90, "w")]
+        caption = ttk.Label(frm, text="", style="Muted.TLabel", justify="left")
+        caption.pack(fill="x", pady=(6, 0))
         tf, tree = _make_tree(frm, self.app, cols, stretch_key="code")
         tf.pack(fill="both", expand=True, pady=(8, 0))
         THEME.tags(tree, bad="row_bad", covered="row_neutral", ok="")
-        for it in sorted(check.items, key=lambda x: x.ok)[:20000]:
-            tag = "ok" if it.ok else ("covered" if it.covered_by else "bad")
-            tree.insert("", "end", tags=(tag,),
-                        values=("да" if it.ok else "нет", it.verdict, it.cis or it.source, it.kind_ru,
-                                it.units if it.units >= 0 else "", CHZ_STATUS_RU.get(it.status, it.status) or "—",
-                                CHZ_STATUS_EX_RU.get(it.status_ex, it.status_ex) or "—",
-                                _ru_date(it.expiration) or "—"))
+        items = sorted(check.items, key=lambda x: x.ok)
+        visible = items[:WD_CONFIRM_SHOW]
+        hidden = len(items) - len(visible)
+        if hidden:
+            caption.configure(text=f"В окне первые {len(visible)} из {len(items)} кодов, чтобы компьютер не завис. "
+                                    "Полный список — «Сверку — в Excel…».")
+
+        def pump(i: int = 0) -> None:
+            try:
+                alive = bool(win.winfo_exists())
+            except tk.TclError:
+                return
+            if not alive:
+                return
+            end = min(i + 200, len(visible))
+            for it in visible[i:end]:
+                tag = "ok" if it.ok else ("covered" if it.covered_by else "bad")
+                tree.insert("", "end", tags=(tag,),
+                            values=("да" if it.ok else "нет", it.verdict, it.cis or it.source, it.kind_ru,
+                                    it.units if it.units >= 0 else "", CHZ_STATUS_RU.get(it.status, it.status) or "—",
+                                    CHZ_STATUS_EX_RU.get(it.status_ex, it.status_ex) or "—",
+                                    _ru_date(it.expiration) or "—"))
+            if end < len(visible):
+                win.after(1, lambda i=end: pump(i))
+
+        pump()
         agree = tk.BooleanVar(value=False)
         n_send = len(check.to_send)
         units = sum(max(0, i.units) for i in check.to_send)
@@ -27068,6 +27147,9 @@ class WithdrawTab(ttk.Frame):
                 if s.error and not s.doc_id:
                     parts.append(f"«{name}» №{s.number}: НЕ ОТПРАВЛЕН — {s.error}")
                     ok_all = False
+                elif s.error and "не записался" in s.error:
+                    parts.append(f"«{name}» №{s.number}: ушёл в Честный знак ({s.doc_id}), "
+                                 f"в журнал программы не записан — {s.error}")
                 elif s.error:
                     parts.append(f"«{name}» №{s.number}: отправлен ({s.doc_id}), статус не получен — {s.error}")
                     ok_all = False
@@ -27085,6 +27167,8 @@ class WithdrawTab(ttk.Frame):
                 self._set_codes([])
                 self.criteria = None
                 self.lbl_criteria.configure(text="")
+            if any(s.doc_id and (s.result is None or not s.result.final) for s in sent):
+                self.after(8000, self._follow_once)
             _text_dialog(self.app, "Вывод из оборота", text)
 
         def failed(exc):
@@ -27153,6 +27237,45 @@ class WithdrawTab(ttk.Frame):
                        lambda _r: self.status.configure(text=f"Позиции сохранены → {path}"), failed)
 
     # ── журнал ──
+    def _touch_balances(self, changed: int) -> None:
+        if not changed:
+            return
+        tab = getattr(self.app, "expiry_tab", None)
+        if tab is not None and not getattr(tab, "busy", False):
+            tab.refill()
+
+    def _follow_tick(self) -> None:
+        try:
+            self._follow_once()
+        finally:
+            self.after(WD_FOLLOW_MS, self._follow_tick)
+
+    def _follow_once(self) -> None:
+        """Тихо спросить Честный знак про документы, которые ещё обрабатываются."""
+        if self._following or self.busy or not self.app.chz.client.logged_in:
+            return
+        rows = [r for r in wd_journal(100) if r.get("doc_id") and str(r.get("status") or "") not in CHZ_DOC_FINAL]
+        if not rows:
+            return
+        self._following = True
+
+        def work(progress):
+            return wd_refresh_pending(self.app.chz.client, rows, progress, limit=8)
+
+        def done(n):
+            self._following = False
+            self.refresh_journal()
+            if n:
+                self.status.configure(text=f"Статусы документов дочитаны. Изменилось: {n}.")
+                self._touch_balances(n)
+
+        def failed(exc):
+            self._following = False
+            self.status.configure(text=f"Статус документа не записан: {_short(str(exc), 220)}")
+
+        if not self.app.chz.run(self, work, done, failed, low_priority=True):
+            self._following = False
+
     def refresh_journal(self):
         rows = wd_journal()
         self._journal_rows = rows
@@ -27175,17 +27298,12 @@ class WithdrawTab(ttk.Frame):
             return
 
         def work(progress):
-            for n, r in enumerate(rows):
-                progress(n / len(rows), f"Статус документа №{r.get('number')}…")
-                info = self.app.chz.client.document_info(r["doc_id"], r.get("pg", ""))
-                if info is not None:
-                    res = DocResult.from_info(r["doc_id"], r.get("pg", ""), info)
-                    _wd_journal_add({"doc_id": r["doc_id"], "status": res.status, "errors": res.errors[:20]})
-            return len(rows)
+            return wd_refresh_pending(self.app.chz.client, rows, progress, limit=len(rows))
 
         def done(n):
             self.refresh_journal()
-            self.status.configure(text=f"Статусы обновлены: {n}")
+            self.status.configure(text=f"Статусы дочитаны. Изменилось: {n}.")
+            self._touch_balances(n)
 
         def failed(exc):
             self.status.configure(text=f"Статусы не обновлены: {_short(str(exc), 300)}")
@@ -29384,10 +29502,30 @@ def run_selftest(args: List[str]) -> int:
             wrote = wd_written_off().get(("beer", gtu), {})
             if wrote.get("units") != 6:
                 raise RuntimeError(f"списание по журналу не сошлось: {wrote}")
+            blocked = Path(tmp) / "journal-blocked"
+            blocked.write_text("x", encoding="utf-8")
+            keep = WD_JOURNAL_FILE
+            globals()["WD_JOURNAL_FILE"] = blocked / "withdrawals.jsonl"
+            try:
+                _wd_journal_add({"doc_id": "nope"})
+                raise RuntimeError("запись в журнал должна была сообщить об ошибке")
+            except ChzError as exc:
+                if "не записался" not in str(exc):
+                    raise
+            finally:
+                globals()["WD_JOURNAL_FILE"] = keep
         finally:
             globals()["WD_JOURNAL_FILE"], globals()["WD_COUNTER_FILE"] = saved
         if (empty, number, other) != (None, 5, None):
             raise RuntimeError(f"счётчик номеров неверен: {empty}, {number}, {other}")
+        if chz_may_resend(ChzError("signature invalid", status=400)) is not True:
+            raise RuntimeError("явно отклонённый документ нельзя отправить другим способом")
+        if any(chz_may_resend(err) for err in (
+                ChzError("Нет связи с Честным знаком"),
+                ChzError("сервер", status=500),
+                ChzError("токен", status=401),
+                ChzError("без номера", status=200))):
+            raise RuntimeError("повторная отправка разрешена там, где документ мог уже создаться")
         bal_store = ExpiryStore(Path(tmp) / "bal.sqlite3")
         bal_con = bal_store.connect()
         try:
@@ -29437,7 +29575,8 @@ def run_selftest(args: List[str]) -> int:
         if sheet_rows[0] != ("Товар", "GTIN", "Упаковок", "Штук", "Кодов") or sheet_rows[-1][3] != 6:
             raise RuntimeError(f"Excel позиций неверен: {sheet_rows}")
         return ("отсеяны чужой, выбывший, в отгрузке, другая группа, вложенный и повтор; короб — 6 шт.; "
-                "номер — свой счётчик группы")
+                "номер — свой счётчик группы; повторная отправка только после явного отказа; "
+                "ошибка журнала не прячется")
 
     step("приёмка УПД: строка из 1С и подпись покупателя", acceptance_1c)
     step("УПД: цена, НДС, итоги", upd_arith)
