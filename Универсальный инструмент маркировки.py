@@ -557,10 +557,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.25"
+APP_VERSION = "4.9.26"
 WHATS_NEW = (
-    "В «Сроках годности» вид делится на штуки, групповые упаковки (КИГУ) и палеты.",
-    "Транспортный код, внутри которого только штуки, считается групповой упаковкой, а не палетой.",
+    "В «Сроках годности» повторный отбор не пересчитывает весь склад заново.",
+    "Смена вида, цвета и поиска берёт уже посчитанные остатки, пока список не обновился.",
 )
 
 if IS_FROZEN:
@@ -23686,6 +23686,10 @@ class ExpiryStore:
         except Exception as exc:
             self.error = str(exc)
             log_event("expiry_cache_open_error", error=str(exc))
+        self._index_lock = threading.Lock()
+        self._indexes_ready = False
+        self._overview_cache: Optional[Tuple[Any, Dict[str, Any]]] = None
+        self._balance_cache: Optional[Tuple[Any, List[Dict[str, Any]]]] = None
 
     def connect(self):
         import sqlite3
@@ -23736,6 +23740,13 @@ class ExpiryStore:
             WHERE kind = 'G' AND (expiration IS NULL OR expiration = '')
               AND EXISTS (SELECT 1 FROM stage u WHERE u.parent = stage.cis AND u.expiration != '')""")
         con.execute(f"CREATE INDEX IF NOT EXISTS i_exp_{stamp} ON stage(expiration)")
+        con.execute("DROP INDEX IF EXISTS ix_codes_kind_exp")
+        con.execute("DROP INDEX IF EXISTS ix_codes_status")
+        con.execute("CREATE INDEX ix_codes_kind_exp ON stage(kind, expiration)")
+        con.execute("CREATE INDEX ix_codes_status ON stage(status)")
+        self._indexes_ready = False
+        self._overview_cache = None
+        self._balance_cache = None
         counts = {
             "total": int(con.execute("SELECT COUNT(*) FROM stage").fetchone()[0]),
             "units": int(con.execute("SELECT COUNT(*) FROM stage WHERE kind = 'U'").fetchone()[0]),
@@ -23750,6 +23761,7 @@ class ExpiryStore:
         con.execute("DELETE FROM meta")
         con.executemany("INSERT INTO meta VALUES (?, ?)", list(meta.items()))
         con.commit()
+        self._indexes_ready = True
         return counts
 
     # ── чтение для окна ──
@@ -23770,6 +23782,80 @@ class ExpiryStore:
         return out
 
     SHIP_SQL = "IFNULL(status_ex, '') NOT IN ('WAIT_SHIPMENT', 'MOVING_BY_UD')"
+
+    def _db_stamp(self) -> Tuple[Any, ...]:
+        """Метка файла списка. Пока она та же, повторный отбор не пересчитывает весь склад."""
+        found = []
+        for extra in ("", "-wal"):
+            path = self.path if not extra else Path(str(self.path) + extra)
+            try:
+                st = path.stat()
+            except OSError:
+                found.append((extra, 0, 0))
+            else:
+                found.append((extra, getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), st.st_size))
+        return tuple(found)
+
+    def _ensure_indexes(self, con) -> None:
+        """Старый список без индексов вида и статуса — достроить один раз, уже в фоновом отборе."""
+        if self._indexes_ready:
+            return
+        with self._index_lock:
+            if self._indexes_ready:
+                return
+            names = {row[0] for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='codes'")}
+            made = False
+            if "ix_codes_kind_exp" not in names:
+                con.execute("CREATE INDEX IF NOT EXISTS ix_codes_kind_exp ON codes(kind, expiration)")
+                made = True
+            if "ix_codes_status" not in names:
+                con.execute("CREATE INDEX IF NOT EXISTS ix_codes_status ON codes(status)")
+                made = True
+            if made:
+                con.commit()
+                log_event("expiry_indexes", {"path": self.path.name})
+            self._indexes_ready = True
+
+    def _overview(self, con, bounds: Tuple[str, str, str], show: str, date_from: str, date_to: str,
+                  hide_ship: bool, params: Dict[str, Any], period: str) -> Dict[str, Any]:
+        """Цвета, виды и числа над таблицей. От поиска и «Вида» не зависят — их можно запомнить."""
+        self._ensure_indexes(con)
+        key = (self._db_stamp(), bounds, show, date_from, date_to, bool(hide_ship))
+        cached = self._overview_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        ship_sql = " AND " + self.SHIP_SQL if hide_ship else ""
+        badge = con.execute("SELECT COUNT(*) FROM codes WHERE expiration != '' AND expiration < :y AND "
+                            + self.ACTIVE_SQL + ship_sql, params).fetchone()[0]
+        shipping = con.execute(
+            "SELECT COUNT(*) FROM codes WHERE status_ex IN ('WAIT_SHIPMENT', 'MOVING_BY_UD') AND "
+            + self.ACTIVE_SQL).fetchone()[0]
+        retired = con.execute("SELECT COUNT(*) FROM codes WHERE " + self.RETIRED_SQL).fetchone()[0]
+        disaggregated = con.execute("SELECT COUNT(*) FROM codes WHERE " + self.DISAGG_SQL).fetchone()[0]
+        levels: Counter = Counter()
+        units: Counter = Counter()
+        groups: Counter = Counter()
+        pallets: Counter = Counter()
+        for level, kind, n in con.execute(
+                f"SELECT {self.LEVEL_SQL} AS lvl, kind, COUNT(*) FROM codes WHERE {period} GROUP BY lvl, kind",
+                params):
+            levels[level] += n
+            if kind == "U":
+                units[level] += n
+            elif kind == "G":
+                groups[level] += n
+            elif kind == "P":
+                pallets[level] += n
+        inside: Counter = Counter()
+        for level, n in con.execute(f"SELECT {self.LEVEL_SQL} AS lvl, IFNULL(SUM(units_inside), 0) FROM codes "
+                                    f"WHERE {period} GROUP BY lvl", params):
+            inside[level] += int(n or 0)
+        payload = {"badge": int(badge), "levels": levels, "units": units, "groups": groups, "pallets": pallets,
+                   "inside": inside, "shipping": int(shipping), "retired": int(retired),
+                   "disaggregated": int(disaggregated)}
+        self._overview_cache = (key, payload)
+        return payload
 
     def _where(self, show: str, date_from: str, date_to: str, needle: str,
                hide_ship: bool = False, exp_filter: Tuple[str, str, str] = ("", "", ""),
@@ -23835,41 +23921,18 @@ class ExpiryStore:
         where = " AND ".join([period] + extra)
         con = self.connect()
         try:
-            ship_sql = " AND " + self.SHIP_SQL if hide_ship else ""
-            badge = con.execute("SELECT COUNT(*) FROM codes WHERE expiration != '' AND expiration < :y AND "
-                                + self.ACTIVE_SQL + ship_sql, params).fetchone()[0]
-            shipping = con.execute(
-                "SELECT COUNT(*) FROM codes WHERE status_ex IN ('WAIT_SHIPMENT', 'MOVING_BY_UD') AND "
-                + self.ACTIVE_SQL).fetchone()[0]
-            retired = con.execute("SELECT COUNT(*) FROM codes WHERE " + self.RETIRED_SQL).fetchone()[0]
-            disaggregated = con.execute("SELECT COUNT(*) FROM codes WHERE " + self.DISAGG_SQL).fetchone()[0]
-            levels: Counter = Counter()
-            units: Counter = Counter()
-            groups: Counter = Counter()
-            pallets: Counter = Counter()
-            for level, kind, n in con.execute(
-                    f"SELECT {self.LEVEL_SQL} AS lvl, kind, COUNT(*) FROM codes WHERE {period} GROUP BY lvl, kind",
-                    params):
-                levels[level] += n
-                if kind == "U":
-                    units[level] += n
-                elif kind == "G":
-                    groups[level] += n
-                elif kind == "P":
-                    pallets[level] += n
+            overview = self._overview(con, bounds, show, date_from, date_to, hide_ship, params, period)
             matched, inside_matched = con.execute(f"SELECT COUNT(*), IFNULL(SUM(units_inside), 0) FROM codes "
                                                   f"WHERE {where}", params).fetchone()
-            inside: Counter = Counter()
-            for level, n in con.execute(f"SELECT {self.LEVEL_SQL} AS lvl, IFNULL(SUM(units_inside), 0) FROM codes "
-                                        f"WHERE {period} GROUP BY lvl", params):
-                inside[level] += int(n or 0)
             rows = [ExpiryRow(*[v or "" for v in t]) for t in self._window_rows(con, where, params, limit)]
         finally:
             con.close()
-        return {"badge": int(badge), "levels": levels, "units": units, "groups": groups, "pallets": pallets,
-                "matched": int(matched),
-                "rows": rows, "shipping": int(shipping), "inside": inside, "inside_matched": int(inside_matched or 0),
-                "retired": int(retired), "disaggregated": int(disaggregated)}
+        return {"badge": overview["badge"], "levels": Counter(overview["levels"]),
+                "units": Counter(overview["units"]), "groups": Counter(overview["groups"]),
+                "pallets": Counter(overview["pallets"]), "matched": int(matched),
+                "rows": rows, "shipping": overview["shipping"], "inside": Counter(overview["inside"]),
+                "inside_matched": int(inside_matched or 0), "retired": overview["retired"],
+                "disaggregated": overview["disaggregated"]}
 
     def balances(self, pgs: Sequence[str], needle: str = "") -> List[Dict[str, Any]]:
         """Остаток по товару (GTIN и группа): штуки и упаковки в обороте, из них в отгрузке,
@@ -23878,6 +23941,11 @@ class ExpiryStore:
         pgs = [p for p in pgs if p]
         if not pgs:
             return []
+        needle_key = needle.strip().lower()
+        cached = self._balance_cache
+        cache_key = (self._db_stamp(), tuple(pgs), needle_key)
+        if cached is not None and cached[0] == cache_key:
+            return list(cached[1])
         marks = ",".join("?" * len(pgs))
         where = f"pg IN ({marks})"
         params: List[Any] = list(pgs)
@@ -23904,12 +23972,18 @@ class ExpiryStore:
         """
         con = self.connect()
         try:
+            self._ensure_indexes(con)
+            cache_key = (self._db_stamp(), tuple(pgs), needle_key)
+            cached = self._balance_cache
+            if cached is not None and cached[0] == cache_key:
+                return list(cached[1])
             out = []
             for gtin, product, pg, units, packs, inside, shipping, retired_u, retired_g in con.execute(sql, params):
                 out.append({"gtin": gtin or "", "product": product or "", "pg": pg or "",
                             "units": int(units or 0), "packs": int(packs or 0), "inside": int(inside or 0),
                             "shipping": int(shipping or 0), "retired_u": int(retired_u or 0),
                             "retired_g": int(retired_g or 0)})
+            self._balance_cache = (cache_key, out)
             return out
         finally:
             con.close()
@@ -29332,11 +29406,20 @@ def run_selftest(args: List[str]) -> int:
                 if q["badge"] != 3 or q["matched"] != 3:
                     raise RuntimeError(f"{how}: итоги из базы неверны: {q['badge']}, {q['matched']}")
                 only_p = store.query(bounds, unit="P")
+                again = store.query(bounds, unit="U")
+                con = store.connect()
+                try:
+                    names = {row[0] for row in con.execute(
+                        "SELECT name FROM sqlite_master WHERE type='index'")}
+                finally:
+                    con.close()
                 if (only_u["matched"] != 254 or only_g["matched"] != 2 or only_p["matched"] != 1
                         or any(r.kind != "U" for r in only_u["rows"])
                         or any(r.kind != "G" for r in only_g["rows"])
                         or any(r.kind != "P" for r in only_p["rows"])
-                        or store.query(bounds)["matched"] != 257):
+                        or store.query(bounds)["matched"] != 257
+                        or again["matched"] != 254 or again["badge"] != q["badge"]
+                        or "ix_codes_kind_exp" not in names or "ix_codes_status" not in names):
                     raise RuntimeError(f"{how}: отбор штук, упаковок и палет неверен: "
                                        f"{only_u['matched']}, {only_g['matched']}, {only_p['matched']}")
         finally:
