@@ -557,10 +557,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.27"
+APP_VERSION = "4.9.28"
 WHATS_NEW = (
-    "В «Сроках годности» кнопка «Проверить статусы» обновляет уже загруженный список.",
-    "Полный склад заново не качается. На слабом компьютере проверка идёт по одному запросу, её можно остановить и продолжить.",
+    "При запуске собирается только открытая страница. Остальные — когда в них заходят.",
+    "Папка-наблюдатель, бот и проверка зависших документов по-прежнему включаются сами, если были включены.",
 )
 
 if IS_FROZEN:
@@ -6138,7 +6138,7 @@ class CheckTab(ttk.Frame):
         self.run_check()
 
     def from_scanner(self):
-        hits = self.app.scanner_tab.shown_hits()
+        hits = self.app.scanner_hits()
         if not hits:
             self.status.configure(text="В сканере нет кодов: сначала откройте файл на вкладке «Сканер».")
             return
@@ -6615,7 +6615,7 @@ class ListPanel(ttk.LabelFrame):
         self.update_count()
 
     def from_scanner(self):
-        hits = self.app.scanner_tab.shown_hits()
+        hits = self.app.scanner_hits()
         if not hits:
             self.tab.status.configure(text="В сканере нет кодов: сначала откройте файл на вкладке «Сканер».")
             return
@@ -16746,7 +16746,7 @@ class GisTab(ttk.Frame):
         self.txt.insert("1.0", text)
 
     def from_scanner(self):
-        hits = self.app.scanner_tab.shown_hits()
+        hits = self.app.scanner_hits()
         if not hits:
             self.status.configure(text="В сканере нет кодов: сначала откройте файл на вкладке «Сканер».")
             return
@@ -18831,7 +18831,7 @@ class CodesInput(ttk.Frame):
         self.update_count()
 
     def from_scanner(self):
-        hits = self.app.scanner_tab.shown_hits()
+        hits = self.app.scanner_hits()
         if not hits:
             self.status_cb("В сканере нет кодов: сначала откройте файл на вкладке «Сканер».")
             return
@@ -19661,13 +19661,18 @@ class WatchTab(ttk.Frame):
         self._title()
 
     def _title(self):
+        title = "Папка-наблюдатель" + (f" ({self.unseen})" if self.unseen else "")
+        page = getattr(self.app, "_pages", {}).get("watch", self)
         try:
-            self.app.notebook.tab(self, text="Папка-наблюдатель" + (f" ({self.unseen})" if self.unseen else ""))
-            setter = getattr(self.app, "set_badge", None)
-            if setter is not None:
-                setter(self, self.unseen)          # число новых файлов — в боковом меню
+            self.app.notebook.tab(page, text=title)
         except Exception:
             pass
+        setter = getattr(self.app, "set_badge", None)
+        if setter is not None:
+            try:
+                setter(self, self.unseen)          # число новых файлов — в боковом меню
+            except Exception:
+                pass
 
     def choose(self):
         folder = filedialog.askdirectory(parent=self.root, title="Папка для наблюдения",
@@ -19729,7 +19734,8 @@ class WatchTab(ttk.Frame):
     def _next(self):
         if self.busy or not self.queue:
             return
-        if self.app.scanner_tab.busy:
+        scanner = self.app.tab_if_ready("scanner")
+        if scanner is not None and scanner.busy:
             self.status.configure(text="Жду, пока закончится сканирование на вкладке «Сканер»…")
             return
         path = self.queue.pop(0)
@@ -19830,7 +19836,7 @@ class WatchTab(ttk.Frame):
     def to_scanner(self):
         r = self._sel()
         if r:
-            self.app.scanner_tab.start([r["path"]])
+            self.app.ensure_tab("scanner").start([r["path"]])
 
     def collect_settings(self) -> Dict[str, Any]:
         return {"folder": self.folder_var.get(), "on": bool(self.on_var.get()),
@@ -20898,7 +20904,7 @@ class ErrorTab(ttk.Frame):
     def to_journal(self):
         keys = [c["check"].key for c in self._selected_codes() if c["check"].key]
         if keys:
-            tab = self.app.journal_tab
+            tab = self.app.ensure_tab("journal")
             tab.txt.delete("1.0", "end")
             tab.txt.insert("1.0", "\n".join(keys))
             self.app.select_tab(tab)
@@ -22891,8 +22897,9 @@ class PendingDocsTab(ttk.Frame):
             errors = _json_error_texts(info) if info else []
             if to_errors:
                 text = "\n".join(errors) or r["status_ru"]
-                self.app.select_tab(self.app.error_tab)
-                self.app.error_tab.receive(text)
+                tab = self.app.ensure_tab("errors")
+                self.app.select_tab(tab)
+                tab.receive(text)
                 return
             lines = head + ([""] + ["Ошибки по ответу ЧЗ:"] + [f"  • {e}" for e in errors] if errors else [])
             lines += ["", "Документ в списке ЧЗ:", json.dumps(r["raw"], ensure_ascii=False, indent=2)]
@@ -25838,7 +25845,7 @@ class ExpiryTab(ttk.Frame):
         rows = self._selected()
         if rows:
             pg, mixed = self._main_pg(Counter(r.pg for r in rows))
-            self.app.withdraw_tab.receive([r.cis for r in rows], criteria, pg, mixed)
+            self.app.ensure_tab("withdraw").receive([r.cis for r in rows], criteria, pg, mixed)
             self.app.show_page("withdraw")
             return
         if self._ask_search_first():
@@ -25863,7 +25870,7 @@ class ExpiryTab(ttk.Frame):
         def done(res):
             codes, pgs = res
             pg, mixed = self._main_pg(pgs)
-            self.app.withdraw_tab.receive(codes, criteria, pg, mixed)
+            self.app.ensure_tab("withdraw").receive(codes, criteria, pg, mixed)
             self.app.show_page("withdraw")
 
         def failed(exc):
@@ -27757,7 +27764,7 @@ class BotTab(ttk.Frame):
                     self._show_state()
                 elif kind == "codes":
                     if self.to_scan_var.get() and ev[2]:
-                        self.app.scan_tab.add_codes(ev[2], f"Telegram: {ev[1]}")
+                        self.app.ensure_tab("scan").add_codes(ev[2], f"Telegram: {ev[1]}")
                 elif kind == "stopped":
                     self.btn_start.configure(state="normal")
                     self.btn_stop.configure(state="disabled")
@@ -27834,6 +27841,28 @@ NAV_GROUPS = [("Работа с кодами", ["scanner", "scan", "check", "rec
               ("Печать и упаковка", ["print", "qr", "xml"]),
               ("Автоматически", ["watch", "bot"])]
 NAV_ORDER = [key for _, keys in NAV_GROUPS for key in keys]
+# Порядок страниц блокнота. Номер пишется в настройки (active_tab) и не сдвигается:
+# «Приёмка УПД» и «Сроки годности» когда-то добавлялись в конец, «УПД» остаётся на своём месте.
+NOTEBOOK_ORDER = [
+    ("scanner", "scanner_tab", "Сканер"),
+    ("gis", "gis_tab", "Статусы ЧЗ"),
+    ("errors", "error_tab", "Разбор ошибки"),
+    ("upd", "upd_tab", "УПД"),
+    ("check", "check_tab", "Проверка кодов"),
+    ("reconcile", "reconcile_tab", "Сверка"),
+    ("print", "print_tab", "Печать DataMatrix"),
+    ("lk", "lk_tab", "Файлы для ЛК"),
+    ("journal", "journal_tab", "Журнал"),
+    ("watch", "watch_tab", "Папка-наблюдатель"),
+    ("qr", "qr_tab", "QR PDF (SSCC)"),
+    ("xml", "xml_tab", "Агрегация"),
+    ("accept", "accept_tab", "Приёмка УПД"),
+    ("scan", "scan_tab", "Сканирование"),
+    ("pending", "pending_tab", "Зависшие документы"),
+    ("bot", "bot_tab", "Telegram-бот"),
+    ("expiry", "expiry_tab", "Сроки годности"),
+    ("withdraw", "withdraw_tab", "Вывод из оборота"),
+]
 
 # Без tkinter (Python без Tk, режим --cli) окно не строится, но модуль должен импортироваться
 _CanvasBase = tk.Canvas if tk is not None else object
@@ -28083,6 +28112,68 @@ class PageHeader(ttk.Frame):
         self.chz.configure(text=" " + text, image=icon if icon is not None else "")
 
 
+def _settings_section(settings: Dict[str, Any], key: str) -> Dict[str, Any]:
+    section = settings.get(key)
+    return section if isinstance(section, dict) else {}
+
+
+def scanner_runtime(settings: Dict[str, Any], tab=None) -> Tuple[int, str]:
+    """Сколько процессов и какие коды искать: с открытой страницы «Сканер» или из настроек, если её ещё не собирали."""
+    if tab is not None:
+        return int(tab.workers), str(tab.formats)
+    section = _settings_section(settings, "scanner")
+    workers = _ask_int(section.get("workers", DEFAULT_WORKERS), DEFAULT_WORKERS, 1, MAX_WORKERS)
+    formats = section.get("formats")
+    if formats not in FORMAT_MODES:
+        formats = DEFAULT_FORMAT_MODE
+    return workers, str(formats)
+
+
+def journal_keep_from_settings(settings: Dict[str, Any]) -> int:
+    """Сколько дней хранить журнал, не открывая страницу «Журнал». Как у списка на этой странице: по умолчанию год."""
+    keep = _settings_section(settings, "journal").get("keep_days")
+    known = [days for _label, days in JournalTab.KEEP]
+    if keep in known:
+        return int(keep)
+    return int(JournalTab.KEEP[1][1])
+
+
+def journal_enabled_from_settings(settings: Dict[str, Any], available: bool) -> bool:
+    enabled = _settings_section(settings, "journal").get("enabled")
+    if isinstance(enabled, bool):
+        return enabled and available
+    return bool(available)
+
+
+def accept_keep_from_settings(settings: Dict[str, Any]) -> int:
+    """Сколько дней хранить состав поставок. Как у страницы «Приёмка УПД»: по умолчанию 90."""
+    keep = _settings_section(settings, "accept").get("keep_days")
+    known = [days for _label, days in ACCEPT_KEEP]
+    if keep in known:
+        return int(keep)
+    return 90
+
+
+def deferred_tab_keys(settings: Dict[str, Any]) -> List[str]:
+    """Страницы, которые работают сами, даже если их в этот запуск не открывали."""
+    keys: List[str] = []
+    watch = _settings_section(settings, "watch")
+    if watch.get("on") and str(watch.get("folder") or "").strip():
+        keys.append("watch")
+    if _settings_section(settings, "pending").get("auto"):
+        keys.append("pending")
+    return keys
+
+
+def withdrawal_needs_follow() -> bool:
+    """Есть отправленный документ, у которого Честный знак ещё не сказал итог."""
+    try:
+        rows = wd_journal(100)
+    except Exception:
+        return False
+    return any(r.get("doc_id") and str(r.get("status") or "") not in CHZ_DOC_FINAL for r in rows)
+
+
 # =========================
 # Главное окно
 # =========================
@@ -28107,7 +28198,7 @@ class MainApp:
             self._enable_dnd(root)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         if initial_files:
-            root.after(250, lambda: self.scanner_tab.start(initial_files))
+            root.after(250, lambda: self.ensure_tab("scanner").start(initial_files))
         root.after(1500, lambda: self.check_for_update(manual=False))
 
     def px(self, v) -> int:
@@ -28151,42 +28242,15 @@ class MainApp:
         self.notebook = ttk.Notebook(main, style="Shell.TNotebook")
         self.notebook.pack(fill="both", expand=True, pady=(self.px(4), 0))
         self.chz = ChzSession(self)
-        self.scanner_tab = ScannerTab(self.notebook, self)
-        self.gis_tab = GisTab(self.notebook, self)
-        self.error_tab = ErrorTab(self.notebook, self)
-        self.upd_tab = UpdTab(self.notebook, self)
-        self.check_tab = CheckTab(self.notebook, self)
-        self.reconcile_tab = ReconcileTab(self.notebook, self)
-        self.print_tab = PrintTab(self.notebook, self)
-        self.lk_tab = LkTab(self.notebook, self)
-        self.journal_tab = JournalTab(self.notebook, self)
-        self.watch_tab = WatchTab(self.notebook, self)
-        self.qr_tab = QRPdfFrame(self.notebook, self)
-        self.xml_tab = XmlPackFrame(self.notebook, self)
-        self.accept_tab = AcceptTab(self.notebook, self)
-        self.scan_tab = ScanSessionTab(self.notebook, self)
-        self.pending_tab = PendingDocsTab(self.notebook, self)
-        self.bot_tab = BotTab(self.notebook, self)
-        self.expiry_tab = ExpiryTab(self.notebook, self)
-        self.withdraw_tab = WithdrawTab(self.notebook, self)
-        self.notebook.add(self.scanner_tab, text="Сканер")
-        self.notebook.add(self.gis_tab, text="Статусы ЧЗ")
-        self.notebook.add(self.error_tab, text="Разбор ошибки")
-        self.notebook.add(self.upd_tab, text="УПД")
-        self.notebook.add(self.check_tab, text="Проверка кодов")
-        self.notebook.add(self.reconcile_tab, text="Сверка")
-        self.notebook.add(self.print_tab, text="Печать DataMatrix")
-        self.notebook.add(self.lk_tab, text="Файлы для ЛК")
-        self.notebook.add(self.journal_tab, text="Журнал")
-        self.notebook.add(self.watch_tab, text="Папка-наблюдатель")
-        self.notebook.add(self.qr_tab, text="QR PDF (SSCC)")
-        self.notebook.add(self.xml_tab, text="Агрегация")
-        self.notebook.add(self.accept_tab, text="Приёмка УПД")      # в конце: номера прежних вкладок не меняются
-        self.notebook.add(self.scan_tab, text="Сканирование")
-        self.notebook.add(self.pending_tab, text="Зависшие документы")
-        self.notebook.add(self.bot_tab, text="Telegram-бот")
-        self.notebook.add(self.expiry_tab, text="Сроки годности")      # тоже в конце — номера прежних не меняются
-        self.notebook.add(self.withdraw_tab, text="Вывод из оборота")
+        # Пустые страницы сразу, в прежнем порядке номеров. Сама страница собирается при первом открытии.
+        self._pages: Dict[str, ttk.Frame] = {}
+        self._built: Dict[str, Any] = {}
+        self._warm: List[str] = []
+        for key, attr, title in NOTEBOOK_ORDER:
+            page = ttk.Frame(self.notebook)
+            self.notebook.add(page, text=title)
+            self._pages[key] = page
+            setattr(self, attr, None)
         self.sidebar = Sidebar(shell, self)
         self.sidebar.pack(side="left", fill="y")
         self.side_border = tk.Frame(shell, width=1, bg=THEME.color("side_border"))
@@ -28195,10 +28259,6 @@ class MainApp:
         self.notebook.bind("<<NotebookTabChanged>>", self._on_page_changed, add="+")
         self.chz.state_var.trace_add("write", lambda *_: self.header.update_chz())
         THEME.listen(self._on_theme)
-        for tab in self._tabs().values():
-            status = getattr(tab, "status", None)
-            if isinstance(status, ttk.Label):
-                autowrap(status, pad=self.px(24))
         self._on_page_changed()
         self.header.update_chz()
         r.after(60_000, self._tick)
@@ -28208,12 +28268,18 @@ class MainApp:
 
     # ── страницы, тема ──
     def page_key(self, tab) -> Optional[str]:
-        return next((key for key, attr, *_ in PAGES if getattr(self, attr, None) is tab), None)
+        if tab is None:
+            return None
+        for key, page in self._pages.items():
+            if page is tab or self._built.get(key) is tab:
+                return key
+        return None
 
     def show_page(self, key: str) -> None:
-        attr = next((a for k, a, *_ in PAGES if k == key), None)
-        if attr is not None:
-            self.select_tab(getattr(self, attr))
+        if key not in self._pages:
+            return
+        self.ensure_tab(key)
+        self.select_tab(self._pages[key])
 
     def cycle_page(self, step: int) -> None:
         key = self.page_key(self.current_tab()) or NAV_ORDER[0]
@@ -28227,8 +28293,8 @@ class MainApp:
             return
         self.header.show(page[2], page[4])
         self.sidebar.set_active(key)
-        if key == "scan":
-            self.root.after_idle(self.scan_tab.focus_entry)
+        if key == "scan" and "scan" in self._built:
+            self.root.after_idle(self._built["scan"].focus_entry)
 
     def set_badge(self, tab, count: int) -> None:
         key = self.page_key(tab)
@@ -28407,7 +28473,8 @@ class MainApp:
                 ("reportlab", version(lazy_module("reportlab"), "Version"))]
         rows = [("Python и Tk", f"{sys.version.split()[0]} · Tk {self.root.tk.call('info', 'patchlevel')}"),
                 ("Библиотеки", " · ".join(f"{n} {v}" for n, v in libs)),
-                ("Распознавание", f"процессов до {self.scanner_tab.workers} (ядер процессора: {CPU_COUNT}; "
+                ("Распознавание", f"процессов до {scanner_runtime(self.settings, self.tab_if_ready('scanner'))[0]} "
+                                  f"(ядер процессора: {CPU_COUNT}; "
                                   f"памяти свободно {memory_gb()[0]:.1f} из {memory_gb()[1]:.1f} ГБ)"),
                 ("Настройки и журнал", str(APP_HOME)),
                 ("Лог", str(LOG_FILE))]
@@ -28438,23 +28505,76 @@ class MainApp:
         win.bind("<Escape>", lambda e: win.destroy())
         win.focus_set()
 
+    def _tab_classes(self) -> Dict[str, Any]:
+        return {"scanner": ScannerTab, "gis": GisTab, "errors": ErrorTab, "upd": UpdTab, "check": CheckTab,
+                "reconcile": ReconcileTab, "print": PrintTab, "lk": LkTab, "journal": JournalTab,
+                "watch": WatchTab, "qr": QRPdfFrame, "xml": XmlPackFrame, "accept": AcceptTab,
+                "scan": ScanSessionTab, "pending": PendingDocsTab, "bot": BotTab, "expiry": ExpiryTab,
+                "withdraw": WithdrawTab}
+
+    def tab_if_ready(self, key: str):
+        return self._built.get(key)
+
+    def scanner_hits(self):
+        tab = self.tab_if_ready("scanner")
+        return tab.shown_hits() if tab is not None else []
+
+    def ensure_tab(self, key: str):
+        """Собрать страницу, если её ещё не открывали. Повторный вызов возвращает уже готовую."""
+        ready = self._built.get(key)
+        if ready is not None:
+            return ready
+        page = self._pages.get(key)
+        factory = self._tab_classes().get(key)
+        if page is None or factory is None:
+            raise KeyError(key)
+        try:
+            tab = factory(page, self)
+            tab.pack(fill="both", expand=True)
+        except Exception:
+            for child in list(page.winfo_children()):
+                try:
+                    child.destroy()
+                except Exception:
+                    pass
+            raise
+        self._built[key] = tab
+        setattr(self, next(attr for k, attr, _title in NOTEBOOK_ORDER if k == key), tab)
+        section = self.settings.get(key)
+        if isinstance(section, dict):
+            try:
+                tab.apply_settings(section)
+            except Exception as exc:
+                log_event("settings_apply_error", {"tab": key}, error=str(exc))
+        status = getattr(tab, "status", None)
+        if isinstance(status, ttk.Label):
+            autowrap(status, pad=self.px(24))
+        if self.dnd:
+            self._enable_dnd(tab)
+        return tab
+
     def _tabs(self) -> Dict[str, Any]:
-        return {"scanner": self.scanner_tab, "gis": self.gis_tab, "errors": self.error_tab, "upd": self.upd_tab,
-                "check": self.check_tab,
-                "reconcile": self.reconcile_tab, "print": self.print_tab, "lk": self.lk_tab,
-                "journal": self.journal_tab, "watch": self.watch_tab, "qr": self.qr_tab, "xml": self.xml_tab,
-                "accept": self.accept_tab, "scan": self.scan_tab, "pending": self.pending_tab, "bot": self.bot_tab,
-                "expiry": self.expiry_tab, "withdraw": self.withdraw_tab, "chz": self.chz}
+        tabs = dict(self._built)
+        tabs["chz"] = self.chz
+        return tabs
 
     def current_tab(self):
         try:
-            return self.notebook.nametowidget(self.notebook.select())
+            page = self.notebook.nametowidget(self.notebook.select())
         except Exception:
             return None
+        key = self.page_key(page)
+        if key and key in self._built:
+            return self._built[key]
+        return page
 
     def select_tab(self, tab):
+        key = self.page_key(tab)
+        page = self._pages.get(key) if key else None
+        if page is None:
+            return
         try:
-            self.notebook.select(tab)
+            self.notebook.select(page)
         except Exception:
             pass
 
@@ -28465,23 +28585,26 @@ class MainApp:
                 load_zxingcpp(auto_install=True)
             if pymupdf is None:
                 load_pymupdf(auto_install=True)
-            return ScanRunner(files, workers=self.scanner_tab.workers, formats=self.scanner_tab.formats,
+            workers, formats = scanner_runtime(self.settings, self.tab_if_ready("scanner"))
+            return ScanRunner(files, workers=workers, formats=formats,
                               pool_manager=self.pool_manager, report=report, isolate=True)
         return make
 
     def send_to_check(self, hits: List[Hit]):
         if not hits:
             return
-        self.check_tab.set_entries(_entries_from_hits(hits), f"Из сканера: {len(hits)}")
-        self.select_tab(self.check_tab)
-        self.check_tab.run_check()
+        tab = self.ensure_tab("check")
+        tab.set_entries(_entries_from_hits(hits), f"Из сканера: {len(hits)}")
+        self.select_tab(tab)
+        tab.run_check()
 
     def send_to_reconcile(self, items, side: str):
         if not items:
             return
+        tab = self.ensure_tab("reconcile")
         entries = _entries_from_hits(items) if isinstance(items[0], Hit) else list(items)
-        self.reconcile_tab.receive(entries, side, "из сканера" if isinstance(items[0], Hit) else "из проверки")
-        self.select_tab(self.reconcile_tab)
+        tab.receive(entries, side, "из сканера" if isinstance(items[0], Hit) else "из проверки")
+        self.select_tab(tab)
 
     def _as_entries(self, items) -> List[ListEntry]:
         return _entries_from_hits(items) if items and isinstance(items[0], Hit) else list(items or [])
@@ -28490,27 +28613,30 @@ class MainApp:
         """Коды → вкладка «Печать DataMatrix»."""
         entries = self._as_entries(items)
         if entries:
-            self.print_tab.receive(entries)
-            self.select_tab(self.print_tab)
+            tab = self.ensure_tab("print")
+            tab.receive(entries)
+            self.select_tab(tab)
 
     def send_to_lk(self, items):
         """Коды → вкладка «Файлы для ЛК»."""
         entries = self._as_entries(items)
         if entries:
-            self.lk_tab.receive(entries)
-            self.select_tab(self.lk_tab)
+            tab = self.ensure_tab("lk")
+            tab.receive(entries)
+            self.select_tab(tab)
 
     def send_to_gis(self, items):
         """Коды (из сканера, проверки, сверки, УПД) → вкладка «Статусы ЧЗ» и сразу запрос в Честный знак."""
         if not items:
             return
+        tab = self.ensure_tab("gis")
         entries = _entries_from_hits(items) if isinstance(items[0], Hit) else list(items)
-        self.gis_tab.receive(entries, f"Кодов для проверки: {len(entries)}")
-        self.select_tab(self.gis_tab)
+        tab.receive(entries, f"Кодов для проверки: {len(entries)}")
+        self.select_tab(tab)
         if self.chz.selected_thumb():
-            self.gis_tab.run_check()
+            tab.run_check()
         else:
-            self.gis_tab.status.configure(text="Выберите сертификат и нажмите «Проверить в Честном знаке».")
+            tab.status.configure(text="Выберите сертификат и нажмите «Проверить в Честном знаке».")
 
     def _apply_settings(self) -> None:
         for key, tab in self._tabs().items():
@@ -28520,6 +28646,7 @@ class MainApp:
                     tab.apply_settings(section)
                 except Exception as exc:
                     log_event("settings_apply_error", {"tab": key}, error=str(exc))
+        self.journal.enabled = journal_enabled_from_settings(self.settings, self.journal.available)
         if not re.sub(r"\D", "", self.chz.inn_var.get()):
             legacy = self.settings.get("xml")
             inn = str(legacy.get("inn") or "") if isinstance(legacy, dict) else ""
@@ -28531,14 +28658,49 @@ class MainApp:
             self.notebook.select(int(self.settings.get("active_tab", 0)))
         except Exception:
             pass
-        if self.page_key(self.current_tab()) not in NAV_ORDER:
+        key = self.page_key(self.current_tab())
+        if key not in NAV_ORDER:
             self.show_page(NAV_ORDER[0])
-        self.root.after(2000, self.bot_tab.autostart)
-        keep = self.journal_tab.keep_days()
+        else:
+            self.ensure_tab(key)
+            self._on_page_changed()
+        self._schedule_background_tabs()
+        keep = journal_keep_from_settings(self.settings)
         if keep:
             threading.Thread(target=self.journal.purge, args=(keep,), daemon=True).start()
-        if self.accept_tab.keep_days:
-            threading.Thread(target=self.accept_cache.purge, args=(self.accept_tab.keep_days,), daemon=True).start()
+        accept_keep = accept_keep_from_settings(self.settings)
+        if accept_keep:
+            threading.Thread(target=self.accept_cache.purge, args=(accept_keep,), daemon=True).start()
+
+    def _schedule_background_tabs(self) -> None:
+        """Папка, зависшие документы и недочитанный вывод из оборота включаются сами, как раньше.
+        Бот — через две секунды, только если в настройках стоит автозапуск и есть ключ."""
+        self._warm = [k for k in deferred_tab_keys(self.settings) if k not in self._built]
+        if "withdraw" not in self._built and withdrawal_needs_follow():
+            self._warm.append("withdraw")
+        if self._warm:
+            self.root.after(1200, self._warm_next)
+        self.root.after(2000, self._bot_autostart)
+
+    def _warm_next(self) -> None:
+        if not self._warm:
+            return
+        key = self._warm.pop(0)
+        try:
+            self.ensure_tab(key)
+        except Exception as exc:
+            log_event("tab_warm_error", {"tab": key}, error=str(exc))
+        if self._warm:
+            self.root.after(400, self._warm_next)
+
+    def _bot_autostart(self) -> None:
+        section = _settings_section(self.settings, "bot")
+        if not (section.get("autostart") and str(section.get("token") or "").strip()):
+            return
+        try:
+            self.ensure_tab("bot").autostart()
+        except Exception as exc:
+            log_event("tab_warm_error", {"tab": "bot"}, error=str(exc))
 
     # ── клавиатура и перетаскивание ──
     def _on_tk_error(self, exc, val, tb):
@@ -28701,10 +28863,15 @@ class MainApp:
 
     def on_close(self):
         try:
-            for tab in (self.scanner_tab, self.gis_tab, self.upd_tab, self.print_tab, self.watch_tab, self.accept_tab,
-                        self.scan_tab, self.pending_tab, self.expiry_tab, self.withdraw_tab):
-                tab.stop_flag.set()
-            self.bot_tab.shutdown()
+            for key in ("scanner", "gis", "upd", "print", "watch", "accept", "scan", "pending", "expiry",
+                        "withdraw"):
+                tab = self._built.get(key)
+                flag = getattr(tab, "stop_flag", None)
+                if flag is not None:
+                    flag.set()
+            bot = self._built.get("bot")
+            if bot is not None:
+                bot.shutdown()
             data = dict(self.settings)
             data.update({key: tab.collect_settings() for key, tab in self._tabs().items()})
             data["active_tab"] = self.notebook.index(self.notebook.select())
@@ -29824,6 +29991,34 @@ def run_selftest(args: List[str]) -> int:
         kind = "шифрование Windows" if secret.startswith("dpapi:") else "без шифрования (не Windows)"
         return f"сертификаты Минцифры для GigaChat, хранение ключа: {kind}"
 
+    def lazy_pages():
+        keys = [key for key, _attr, _title in NOTEBOOK_ORDER]
+        if len(keys) != 18 or keys[0] != "scanner" or keys[3] != "upd" or keys[12] != "accept":
+            raise RuntimeError(f"порядок страниц сдвинулся: {keys}")
+        if keys[16] != "expiry" or keys[17] != "withdraw":
+            raise RuntimeError("сохранённая страница «Сроки годности» откроется не туда")
+        if journal_keep_from_settings({}) != 365 or journal_keep_from_settings({"journal": {"keep_days": 90}}) != 90:
+            raise RuntimeError("срок хранения журнала")
+        if not journal_enabled_from_settings({}, True) or journal_enabled_from_settings(
+                {"journal": {"enabled": False}}, True):
+            raise RuntimeError("выключатель журнала")
+        if accept_keep_from_settings({}) != 90 or accept_keep_from_settings({"accept": {"keep_days": 0}}) != 0:
+            raise RuntimeError("срок хранения приёмки")
+        if deferred_tab_keys({"watch": {"on": True, "folder": "C:/входящие"}, "pending": {"auto": True}}) != [
+                "watch", "pending"]:
+            raise RuntimeError("фоновые страницы")
+        if deferred_tab_keys({"watch": {"on": True, "folder": "  "}, "pending": {}}) != []:
+            raise RuntimeError("пустая папка не должна запускать наблюдение")
+        workers, formats = scanner_runtime({"scanner": {"workers": 2, "formats": "marking"}})
+        if workers != 2 or formats != "marking":
+            raise RuntimeError(f"настройки сканера: {workers} {formats}")
+        if scanner_runtime({})[1] != DEFAULT_FORMAT_MODE:
+            raise RuntimeError("сканер без настроек")
+        if not isinstance(withdrawal_needs_follow(), bool):
+            raise RuntimeError("проверка недочитанных документов")
+        return "при запуске одна страница; номера прежних страниц на месте"
+
+    step("страницы собираются при открытии", lazy_pages)
     step("подсказка ИИ (сертификаты, хранение ключа)", ai_check, required=False)
     lines.append("ИТОГ: " + ("всё работает" if state["ok"] else "есть ошибки"))
     text = "\n".join(lines) + "\n"
@@ -29878,7 +30073,8 @@ def run_gui(initial: List[str]):
         log_event("startup", {"seconds": round(time.perf_counter() - APP_T0, 2),
                               "kind": "exe" if IS_FROZEN else "portable" if IS_PORTABLE else "script",
                               "cpu": CPU_COUNT, "ram_free_gb": round(avail, 1), "ram_gb": round(total, 1),
-                              "workers": app.scanner_tab.workers, "scale": round(app.k, 2), "theme": THEME.name})
+                              "workers": scanner_runtime(app.settings, app.tab_if_ready("scanner"))[0],
+                              "scale": round(app.k, 2), "theme": THEME.name})
     root.after_idle(startup_log)
     if missing:
         names = [p[1] for p in missing]
