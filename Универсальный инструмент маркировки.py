@@ -46,6 +46,7 @@
                       фильтры «срок истёк», «скоро истечёт», «не введены в оборот»;
   • Сверка          — сравнение двух списков кодов (УПД, факт, выгрузка ЛК, скан этикеток)
                       по коду идентификации (КИ): что совпало, чего не хватает, дубли;
+                      Excel открывается на списке кодов: результат, полный код из списка А и из списка Б;
   • Печать DataMatrix — перепечатка кодов (GS1 DataMatrix) под размер этикеток: термопринтер
                       или лист A4; размер «как у поставщика» — страница 20×20 мм, символ 13×13 мм
                       и номер 1/N под кодом; в таблице — тот же порядок печати; каждый символ
@@ -557,10 +558,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.29"
+APP_VERSION = "4.9.30"
 WHATS_NEW = (
-    "Если общий журнал кодов не записал операцию, это видно внизу окна.",
-    "Скан, печать и проверка при этом не отменяются.",
+    "Excel сверки открывается на списке кодов: какой совпал, какого нет, полные коды из обоих списков.",
+    "Счётчики остались на втором листе.",
 )
 
 if IS_FROZEN:
@@ -6676,6 +6677,7 @@ class ReconcileTab(ttk.Frame):
         self.rows: List[ReconRow] = []
         self.view: List[int] = []
         self.last_dir = ""
+        self._saving = False
         self._build()
 
     def _build(self):
@@ -6854,17 +6856,29 @@ class ReconcileTab(ttk.Frame):
         if not self.rows:
             self.status.configure(text="Сначала выполните сверку.")
             return
+        if self._saving:
+            self.status.configure(text="Excel уже сохраняется.")
+            return
         path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".xlsx",
                                             filetypes=[("Excel", "*.xlsx")],
                                             initialfile="сверка_кодов.xlsx", initialdir=self.last_dir or None)
         if not path:
             return
-        try:
-            write_reconcile_xlsx(path, self.rows)
-        except Exception as exc:
+        self.last_dir = os.path.dirname(path)
+        rows = self.rows
+        self._saving = True
+        self.status.configure(text="Сохраняю Excel…")
+
+        def done(note: str):
+            self._saving = False
+            self.status.configure(text=f"Сохранено → {path}" + (f" {note}" if note else ""))
+
+        def failed(exc: BaseException):
+            self._saving = False
             show_error(APP_TITLE, f"Не удалось сохранить:\n{exc}", parent=self.root)
-            return
-        self.status.configure(text=f"Сохранено → {path}")
+
+        BackgroundTask(self, lambda progress: write_reconcile_xlsx(path, rows, progress), done, failed,
+                       on_progress=lambda _frac, text: self.status.configure(text=text))
 
     def collect_settings(self) -> Dict[str, Any]:
         return {"by": self.by_var.get(), "format": self._fmt(), "last_dir": self.last_dir}
@@ -6877,46 +6891,94 @@ class ReconcileTab(ttk.Frame):
         self.last_dir = str(s.get("last_dir") or "")
 
 
-def write_reconcile_xlsx(path: str, rows: List[ReconRow]) -> None:
+def write_reconcile_xlsx(path: str, rows: List[ReconRow],
+                         progress: Optional[Callable[[float, str], None]] = None) -> str:
+    """Лист «Коды» открывается первым: один уникальный код — одна строка, результат и оба полных кода.
+    Лист «Итог» — счётчики. Запись потоком, чтобы большой список не держал вторую копию в памяти.
+    → фраза, если коды не влезли на один лист Excel, иначе пусто."""
     openpyxl = lazy_module("openpyxl")
     if openpyxl is None:
         raise ImportError(missing_library_text("openpyxl", "Excel"))
-    wb = openpyxl.Workbook()
-    summary = wb.active
-    summary.title = "Итог"
-    cnt = Counter(r.status for r in rows)
-    summary.append(["Показатель", "Количество"])
-    for label, value in (("Совпало", cnt.get("совпал", 0)), ("Только в списке А", cnt.get("только в А", 0)),
-                         ("Только в списке Б", cnt.get("только в Б", 0)),
-                         ("Кодов с повторами внутри списка", sum(1 for r in rows if r.dup)),
-                         ("Всего уникальных кодов", len(rows))):
-        summary.append([label, value])
-    _xlsx_header(summary, (36, 14))
-
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    wb = openpyxl.Workbook(write_only=True)
+    bold, fill = Font(bold=True), PatternFill("solid", fgColor="E8EEF4")
     head = ["№", "Результат", "КИ / код", "В А", "В Б", "Полный код в А", "Полный код в Б",
             "Где в А", "Где в Б", "Доп. данные А", "Доп. данные Б"]
-    widths = (7, 12, 36, 6, 6, 44, 44, 28, 28, 40, 40)
+    widths = (7, 14, 36, 8, 8, 44, 44, 28, 28, 40, 40)
 
-    def sheet(title, items):
+    def clean(value: str) -> str:
+        return ILLEGAL_CHARACTERS_RE.sub("", value)
+
+    def sheet(title: str, header: Sequence[str], cols: Sequence[float]):
         ws = wb.create_sheet(title)
-        ws.append(head)
-        for pos, r in enumerate(items, 1):
-            ea = r.a[0] if r.a else None
-            eb = r.b[0] if r.b else None
-            ws.append([pos, r.status, r.key, len(r.a) or None, len(r.b) or None,
-                       ea.raw.replace(GS, "") if ea else "", eb.raw.replace(GS, "") if eb else "",
-                       ea.source if ea else "", eb.source if eb else "",
-                       ea.extra if ea else "", eb.extra if eb else ""])
-        _xlsx_safe(ws)
-        _xlsx_header(ws, widths)
+        for i, width in enumerate(cols, 1):
+            ws.column_dimensions[get_column_letter(i)].width = width
+        ws.freeze_panes = "A2"
+        cells = []
+        for name in header:
+            cell = WriteOnlyCell(ws, value=name)
+            cell.font, cell.fill = bold, fill
+            cells.append(cell)
+        ws.append(cells)
+        return ws
 
-    sheet("Сверка", rows)
-    sheet("Только в А", [r for r in rows if r.status == "только в А"])
-    sheet("Только в Б", [r for r in rows if r.status == "только в Б"])
-    dups = [r for r in rows if r.dup]
-    if dups:
-        sheet("Повторы", dups)
+    def code_cell(ws, value: str):
+        cell = WriteOnlyCell(ws, value=clean(value.replace(GS, "")))
+        cell.data_type = "s"              # длинный SSCC не превращать в число (Excel портит цифры после 15-й)
+        cell.number_format = "@"
+        return cell
+
+    def finish(ws, written: int) -> None:
+        if written:
+            ws.auto_filter.ref = f"A1:{get_column_letter(len(head))}{written + 1}"
+
+    total = len(rows)
+    limit = XLSX_MAX_DATA_ROWS
+    ws = sheet("Коды", head, widths)
+    on_sheet = 0
+    part = 1
+    for pos, row in enumerate(rows, 1):
+        if on_sheet >= limit:
+            finish(ws, on_sheet)
+            part += 1
+            ws = sheet(f"Коды {part}", head, widths)
+            on_sheet = 0
+        ea = row.a[0] if row.a else None
+        eb = row.b[0] if row.b else None
+        ws.append([pos, clean(row.status), code_cell(ws, row.key), len(row.a) or None, len(row.b) or None,
+                   code_cell(ws, ea.raw) if ea else "", code_cell(ws, eb.raw) if eb else "",
+                   clean(ea.source) if ea else "", clean(eb.source) if eb else "",
+                   clean(ea.extra) if ea else "", clean(eb.extra) if eb else ""])
+        on_sheet += 1
+        if pos % 2000 == 0:
+            time.sleep(0.001)             # отпустить окно на большом списке
+        if progress is not None and (pos % 20000 == 0 or pos == total):
+            progress(pos / total, f"Записываю коды: {pos} из {total}…")
+    finish(ws, on_sheet)
+
+    cnt = Counter(r.status for r in rows)
+    summary = sheet("Итог", ["Показатель", "Количество"], (42, 22))
+    lines: List[Tuple[str, Any]] = [
+        ("Совпало", cnt.get("совпал", 0)),
+        ("Только в списке А", cnt.get("только в А", 0)),
+        ("Только в списке Б", cnt.get("только в Б", 0)),
+        ("Кодов с повторами внутри списка", sum(1 for r in rows if r.dup)),
+        ("Всего уникальных кодов", total),
+        ("Строк в списке А", sum(len(r.a) for r in rows)),
+        ("Строк в списке Б", sum(len(r.b) for r in rows)),
+    ]
+    note = ""
+    if part > 1:
+        note = (f"На одном листе Excel помещается {limit} кодов, остальные — на листах «Коды 2» и далее.")
+        lines.append(("Листов с кодами", part))
+        lines.append(("Почему несколько листов", note))
+    for label, value in lines:
+        summary.append([label, value])
     wb.save(path)
+    return note
 
 
 # =========================
@@ -29339,6 +29401,67 @@ def run_selftest(args: List[str]) -> int:
     step("печать DataMatrix и проверка чтения", datamatrix)
     step("сканер PDF", scanner)
     step("Excel", excel)
+
+    def reconcile_excel():
+        c0, c1, c2 = codes[0], codes[1], codes[2]
+        sscc = generate_sscc("4623108", 0, 1, 1, with_ai=False)[0]
+        sscc_key = check_code(sscc).key
+        if not sscc_key or len(sscc) < 18:
+            raise RuntimeError(f"SSCC для сверки разобран не так: {sscc!r} → {sscc_key!r}")
+        found = reconcile([
+            ListEntry(c0.code, "упд: стр. 1", "товар"),
+            ListEntry(c0.code, "упд: стр. 2", ""),
+            ListEntry(c1.code, "упд: стр. 3", ""),
+            ListEntry(sscc, "упд: стр. 4", ""),
+        ], [
+            ListEntry(c0.plain, "скан", "факт"),
+            ListEntry(c2.code, "скан", ""),
+            ListEntry(sscc, "скан", ""),
+        ], "ki")
+        by = {r.key: r for r in found}
+        if by[c0.key].status != "совпал" or by[c1.key].status != "только в А" or by[c2.key].status != "только в Б":
+            raise RuntimeError("сверка разошлась: " + ", ".join(f"{r.key}:{r.status}" for r in found))
+        if not by[c0.key].dup or by[sscc_key].status != "совпал":
+            raise RuntimeError("повтор или SSCC в сверке потерялись")
+        path = os.path.join(tmp, "reconcile.xlsx")
+        note = write_reconcile_xlsx(path, found)
+        if note:
+            raise RuntimeError(note)
+        book = lazy_module("openpyxl").load_workbook(path)
+        try:
+            if book.sheetnames != ["Коды", "Итог"]:
+                raise RuntimeError("листы: " + ", ".join(book.sheetnames))
+            table = list(book["Коды"].iter_rows(values_only=False))
+            head = [c.value for c in table[0]]
+            if head[1] != "Результат" or head[5] != "Полный код в А" or head[6] != "Полный код в Б":
+                raise RuntimeError(f"шапка: {head}")
+            body = {row[2].value: row for row in table[1:]}
+            if len(body) != 4:
+                raise RuntimeError(f"в файле {len(body)} кодов, ждали 4")
+            match = body[c0.key]
+            if (match[1].value != "совпал" or match[5].value != c0.code.replace(GS, "")
+                    or match[6].value != c0.plain.replace(GS, "")):
+                raise RuntimeError(f"совпавший код: {[c.value for c in match]}")
+            only_a, only_b = body[c1.key], body[c2.key]
+            if only_a[1].value != "только в А" or only_a[5].value != c1.code.replace(GS, "") or only_a[6].value:
+                raise RuntimeError(f"только А: {[c.value for c in only_a]}")
+            if only_b[1].value != "только в Б" or only_b[6].value != c2.code.replace(GS, ""):
+                raise RuntimeError(f"только Б: {[c.value for c in only_b]}")
+            sscc_row = body[sscc_key]
+            if (sscc_row[2].data_type != "s" or sscc_row[2].number_format != "@"
+                    or sscc_row[5].data_type != "s" or sscc_row[5].number_format != "@"
+                    or sscc_row[5].value != sscc or sscc_row[1].value != "совпал"):
+                raise RuntimeError(f"SSCC записан не текстом: ключ {sscc_row[2].value!r}, "
+                                   f"код {sscc_row[5].value!r} ({sscc_row[5].data_type})")
+            summary = [tuple(c.value for c in row) for row in book["Итог"].iter_rows()]
+            if ("Совпало", 2) not in summary or ("Только в списке А", 1) not in summary \
+                    or ("Только в списке Б", 1) not in summary or ("Строк в списке А", 4) not in summary:
+                raise RuntimeError(f"итог: {summary}")
+        finally:
+            book.close()
+        return f"кодов {len(found)}, лист «Коды» первый, SSCC текстом"
+
+    step("сверка: Excel с кодами", reconcile_excel)
     step("журнал кодов (SQLite)", journal)
     step("разбор ошибок", errors_text)
 
