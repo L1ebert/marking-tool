@@ -557,10 +557,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.28"
+APP_VERSION = "4.9.29"
 WHATS_NEW = (
-    "При запуске собирается только открытая страница. Остальные — когда в них заходят.",
-    "Папка-наблюдатель, бот и проверка зависших документов по-прежнему включаются сами, если были включены.",
+    "Если общий журнал кодов не записал операцию, это видно внизу окна.",
+    "Скан, печать и проверка при этом не отменяются.",
 )
 
 if IS_FROZEN:
@@ -5206,11 +5206,14 @@ class ScannerTab(ttk.Frame):
         except Exception as exc:
             logger.error("Сканирование:\n%s", traceback.format_exc())
             hits, errors = [], [str(exc)]
+        journal_note = ""
         try:
-            journal_mark_hits(self.app.journal, hits, "scan")
+            _marked, journal_note = journal_mark_hits(self.app.journal, hits, "scan")
         except Exception as exc:
             log_event("journal_scan_error", error=str(exc))
-        self.q.put(("done", hits, errors, self.stop_flag.is_set(), runner.parallel, list(runner.no_codes)))
+            journal_note = "В журнал кодов записать не удалось: " + _short(str(exc), 180)
+        self.q.put(("done", hits, errors, self.stop_flag.is_set(), runner.parallel, list(runner.no_codes),
+                    journal_note))
 
     def _poll(self):
         try:
@@ -5226,7 +5229,7 @@ class ScannerTab(ttk.Frame):
             pass
         self.after(100, self._poll)
 
-    def _finish(self, hits, errors, stopped, parallel, no_codes=()):
+    def _finish(self, hits, errors, stopped, parallel, no_codes=(), journal_note: str = ""):
         self._set_busy(False)
         self.hits = hits
         self.no_codes = list(no_codes)
@@ -5262,6 +5265,8 @@ class ScannerTab(ttk.Frame):
                     "двойной щелчок — «Битый код по фото».")
         if errors:
             msg += " Не прочитано: " + "; ".join(errors[:3])
+        if journal_note:
+            msg += " " + journal_note
         self.set_status(msg)
         log_event("scan_done", {"files": nf, "codes": n, "seconds": round(time.time() - self.t0, 2),
                                 "parallel": parallel, "workers": self.workers, "formats": self.formats,
@@ -7528,8 +7533,9 @@ class XmlPackFrame(ttk.Frame):
         def done(out: Dict[str, Any]):
             self._set_busy(False)
             dres = out.get("disagg")
+            disagg_note = ""
             if dres is not None:
-                self._journal_disagg(dres[0], disagg)
+                disagg_note = self._journal_disagg(dres[0], disagg)
                 log_event("disagg_sent", {"id": dres[0].doc_id, "pg": pg, "packs": len(packs),
                                           "status": dres[0].status, "errors": dres[0].errors[:5]})
             if "agg" not in out:
@@ -7539,6 +7545,7 @@ class XmlPackFrame(ttk.Frame):
                 self.last_doc, self.last_saved, self.last_kind = (d_res.doc_id, pg), d_saved, "disagg"
                 self._set_busy(False)
                 self._show_result(d_res, None, kind="disagg")
+                self._warn_journal(disagg_note)
                 if with_agg:
                     self._add_report_line("Агрегация не отправлена: сначала должно пройти расформирование. "
                                           "Когда оно будет обработано — нажмите «Отправить» ещё раз.", "warn")
@@ -7550,6 +7557,7 @@ class XmlPackFrame(ttk.Frame):
             self.last_doc, self.last_saved, self.last_kind = (result.doc_id, pg), saved, "agg"
             self._set_busy(False)
             self._show_result(result, plan, prefix=dres[0] if dres else None)
+            self._warn_journal(disagg_note)
             log_event("agg_sent", {"id": result.doc_id, "pg": pg, "format": "MANUAL", "units": len(plan.units),
                                    "codes": plan.items, "status": result.status, "errors": result.errors[:5]})
 
@@ -7589,22 +7597,26 @@ class XmlPackFrame(ttk.Frame):
             lines += [(f"{u.source}: вложено {len(u.items)}", "") for u in plan.units[:50]]
             if len(plan.units) > 50:
                 lines.append((f"… и ещё {len(plan.units) - 50} упаковок", "muted"))
-            self._journal(result, plan)
+            self._warn_journal(self._journal(result, plan))
         self._report(lines)
 
-    def _journal_disagg(self, result: DocResult, packs: List["ParentPack"]) -> None:
-        if not result.ok:
+    def _warn_journal(self, note: str) -> None:
+        if not note:
             return
+        current = str(self.status.cget("text") or "")
+        self.status.configure(text=(current + " " + note).strip(), style="Warn.TLabel")
+        self._add_report_line(note, "warn")
+
+    def _journal_disagg(self, result: DocResult, packs: List["ParentPack"]) -> str:
+        if not result.ok:
+            return ""
         doc = f"Расформирование {result.doc_id}"
         rows = []
         for pk in packs:
             code = pk.info.cis if pk.info is not None and pk.info.cis else pk.code
             key = journal_key(check_code(code, fix_layout=False)) or code
             rows.append((key, code, "", "disagg", doc, result.doc_id, "", "расформирована"))
-        try:
-            self.app.journal.add(rows)
-        except Exception as exc:
-            log_event("journal_disagg_error", error=str(exc))
+        return journal_add(self.app.journal, rows)
 
     # ── отдельное расформирование ──
     def open_disaggregation(self):
@@ -7612,8 +7624,9 @@ class XmlPackFrame(ttk.Frame):
             return
         DisaggregationDialog(self)
 
-    def _journal(self, result: DocResult, plan: AggPlan) -> None:
-        """Упаковки и их вложения — в журнал кодов (видно, в какую коробку и каким документом вложен код)."""
+    def _journal(self, result: DocResult, plan: AggPlan) -> str:
+        """Упаковки и их вложения — в журнал кодов (видно, в какую коробку и каким документом вложен код).
+        → текст сбоя записи или пусто."""
         doc = f"Агрегация {result.doc_id}"
         rows = []
         for u in plan.units:
@@ -7622,10 +7635,7 @@ class XmlPackFrame(ttk.Frame):
                 chk = check_code(item, fix_layout=False)
                 rows.append((journal_key(chk) or item, item, chk.gtin, "agg", doc, result.doc_id,
                              f"в упаковке {u.source}", ""))
-        try:
-            self.app.journal.add(rows)
-        except Exception as exc:
-            log_event("journal_agg_error", error=str(exc))
+        return journal_add(self.app.journal, rows)
 
     def refresh_status(self):
         if self.busy or not self.last_doc:
@@ -8032,7 +8042,7 @@ class DisaggregationDialog:
             self.tab.last_doc, self.tab.last_saved, self.tab.last_kind = (result.doc_id, pg), saved, "disagg"
             self.tab._set_busy(False)
             self.tab._show_result(result, None, kind="disagg")
-            self.tab._journal_disagg(result, sel)
+            disagg_note = self.tab._journal_disagg(result, sel)
             log_event("disagg_sent", {"id": result.doc_id, "pg": pg, "packs": len(packs), "status": result.status,
                                       "errors": result.errors[:5], "standalone": True})
             if not self.win.winfo_exists():
@@ -8046,7 +8056,11 @@ class DisaggregationDialog:
             else:
                 self.status.configure(text=f"Документ {result.doc_id} ещё проверяется — статус можно обновить "
                                            "на вкладке.", style="Warn.TLabel")
+            if disagg_note:
+                self.status.configure(text=str(self.status.cget("text") or "") + " " + disagg_note,
+                                      style="Warn.TLabel")
             self._report([(f"Документ {result.doc_id}: {result.status_ru}", "ok" if result.ok else "warn")]
+                         + ([(disagg_note, "warn")] if disagg_note else [])
                          + [("• " + e, "bad") for e in result.errors]
                          + [(f"{pk.cis} — расформирована", "ok") for pk in sel if result.ok]
                          + [(f"Не тронута: {pk.cis} — {pk.reason or 'не отмечена'} (владелец {pk.owner_text})",
@@ -12820,6 +12834,10 @@ def file_doc_id(path: str) -> str:
     return "file:" + h.hexdigest()
 
 
+class JournalWriteError(Exception):
+    """Запись в общий журнал кодов не легла. Текст уже можно показать в строке состояния."""
+
+
 class Journal:
     """Все коды, что проходили через программу: скан, печать, УПД, проверки в ЧЗ."""
 
@@ -12868,10 +12886,12 @@ class Journal:
                         " VALUES (?,?,?,?,?,?,?,?,?)",
                         [(ki, code, gtin, ts, kind, doc, doc_id, place or "", info)
                          for ki, code, gtin, kind, doc, doc_id, place, info in rows if ki])
+                    self.error = ""
                     return con.total_changes - before
             except Exception as exc:
                 log_event("journal_add_error", error=str(exc))
-                return 0
+                self.error = "В журнал кодов записать не удалось: " + _short(str(exc), 180)
+                raise JournalWriteError(self.error) from exc
 
     def _select(self, sql: str, keys: Sequence[str], params: Sequence[Any] = ()) -> List[JournalRow]:
         out: List[JournalRow] = []
@@ -12993,6 +13013,18 @@ class Journal:
                 log_event("journal_watch_error", error=str(exc))
 
 
+def journal_add(journal: Optional["Journal"], rows) -> str:
+    """Записать строки. Пусто — записалось или журнал выключен.
+    Иначе текст для строки состояния: скан, печать и проверка при этом не отменяются."""
+    if journal is None or not journal.enabled or not rows:
+        return ""
+    try:
+        journal.add(rows)
+    except JournalWriteError as exc:
+        return str(exc)
+    return ""
+
+
 def journal_key(check: CodeCheck) -> str:
     """Ключ журнала: коды маркировки, SSCC и КИТУ (штрихкоды товара повторяются законно)."""
     if check.errors or not (check.kind in ("КМ", "SSCC", "КИТУ") or check.kind.startswith("КМ без AI")):
@@ -13000,12 +13032,13 @@ def journal_key(check: CodeCheck) -> str:
     return check.key
 
 
-def journal_mark_hits(journal: Journal, hits: List[Hit], kind: str = "scan") -> int:
-    """Записать найденное в журнал и отметить у кодов прежние встречи в других файлах (h.prev)."""
+def journal_mark_hits(journal: Journal, hits: List[Hit], kind: str = "scan") -> Tuple[int, str]:
+    """Записать найденное в журнал и отметить у кодов прежние встречи в других файлах (h.prev).
+    → (сколько кодов уже встречались, текст сбоя записи или пусто)."""
     for h in hits:
         h.prev = ""
     if not journal.enabled or not hits:
-        return 0
+        return 0, ""
     doc_ids: Dict[str, str] = {}
     keyed: List[Tuple[int, str]] = []
     rows = []
@@ -13030,8 +13063,7 @@ def journal_mark_hits(journal: Journal, hits: List[Hit], kind: str = "scan") -> 
                 more = f" (и ещё {len(earlier) - 1})" if len(earlier) > 1 else ""
                 hits[i].prev = earlier[0].describe() + more
                 marked += 1
-    journal.add(rows)
-    return marked
+    return marked, journal_add(journal, rows)
 
 
 # =========================
@@ -13541,10 +13573,12 @@ def _write_simple_list(path: str, fmt: str, values: List[str], header: bool) -> 
 # =========================
 # УПД и журнал: один и тот же код в разных документах
 # =========================
-def upd_journal(journal: Journal, docs: List[UpdDoc]) -> None:
-    """Прежние УПД с этими кодами (из журнала) → code.history; сами документы записываются в журнал."""
+def upd_journal(journal: Journal, docs: List[UpdDoc]) -> str:
+    """Прежние УПД с этими кодами (из журнала) → code.history; сами документы записываются в журнал.
+    → текст сбоя записи или пусто."""
     if not journal.enabled:
-        return
+        return ""
+    note = ""
     for doc in docs:
         doc_id = f"upd:{doc.number}|{doc.date}|{doc.seller_inn}"
         codes = [c for c in doc.codes if journal_key(c.check) and c.kind != "ИдентТрансУпак"]
@@ -13552,8 +13586,10 @@ def upd_journal(journal: Journal, docs: List[UpdDoc]) -> None:
         for c in codes:
             c.history = prev.get(c.check.key, [])
         info = json.dumps({"seller": doc.seller_inn, "buyer": doc.buyer_inn}, ensure_ascii=False)
-        journal.add([(c.check.key, c.check.plain, c.check.gtin, "upd", f"УПД {doc.title}", doc_id,
-                      f"стр. {c.line.number}", info) for c in codes])
+        got = journal_add(journal, [(c.check.key, c.check.plain, c.check.gtin, "upd", f"УПД {doc.title}", doc_id,
+                                     f"стр. {c.line.number}", info) for c in codes])
+        note = note or got
+    return note
 
 
 def upd_history_notes(code: UpdCode) -> Tuple[List[str], List[str]]:
@@ -14114,6 +14150,7 @@ class AcceptResult:
     acceptance: Optional[UpdAcceptance] = None             # покупатель уже подписал УПД (титул покупателя)
     signed_docs: int = 0                                   # сколько УПД из проверки подписаны покупателем
     raw_codes: bool = True                                 # коды точные (у проверки из кэша версии 4.3 — без скобок)
+    journal_error: str = ""                                # общий журнал не записал проверку; сама проверка при этом есть
 
     @property
     def title(self) -> str:
@@ -14778,11 +14815,9 @@ def accept_check(client: "ChzClient", docs: List[Any], journal: Optional["Journa
                  rps: float = ACCEPT_RPS) -> AcceptResult:
     """Проверка УПД перед приёмкой: весь состав из ЧЗ и замечания. Вызывать из фонового потока."""
     t0 = time.time()
+    journal_note = ""
     if journal is not None:
-        try:
-            upd_journal(journal, docs)          # прежние УПД с этими кодами (повторная отгрузка)
-        except Exception as exc:
-            log_event("journal_upd_error", error=str(exc))
+        journal_note = upd_journal(journal, docs)          # прежние УПД с этими кодами (повторная отгрузка)
     check_upd_docs(docs)                        # формат кодов и повторы — без Честного знака
     roots: Dict[str, List[str]] = {}
     for d in docs:
@@ -14808,15 +14843,17 @@ def accept_check(client: "ChzClient", docs: List[Any], journal: Optional["Journa
         except Exception as exc:
             log_event("accept_cache_error", error=str(exc))
     if journal is not None:
-        accept_journal(journal, res)
+        journal_note = accept_journal(journal, res) or journal_note
+    res.journal_error = journal_note
     log_event("accept_check", {"docs": len(docs), "codes": len(res.nodes), "units": res.counts.get("units", 0),
                                "requests": res.requests, "seconds": round(res.seconds, 1), "verdict": res.verdict,
                                "problems": len(res.problems)})
     return res
 
 
-def accept_journal(journal: "Journal", res: AcceptResult) -> None:
-    """Коды с замечаниями — в журнал (история: когда и что не так было по ЧЗ). Остальные — только в кэш состава."""
+def accept_journal(journal: "Journal", res: AcceptResult) -> str:
+    """Коды с замечаниями — в журнал (история: когда и что не так было по ЧЗ). Остальные — только в кэш состава.
+    → текст сбоя записи или пусто."""
     stamp = datetime.now()
     rows = []
     for p in res.problems[:20000]:
@@ -14827,10 +14864,7 @@ def accept_journal(journal: "Journal", res: AcceptResult) -> None:
         rows.append((_acc_code_out(node), node.code, node.gtin, "chz", f"приёмка {res.title}",
                      f"accept:{stamp:%Y%m%d%H%M%S}",
                      p.line.short if p.line else "", _short(text, 300)))
-    try:
-        journal.add(rows)
-    except Exception as exc:
-        log_event("journal_accept_error", error=str(exc))
+    return journal_add(journal, rows)
 
 
 def accept_order(res: AcceptResult) -> List[Tuple[int, str]]:
@@ -16006,7 +16040,9 @@ def watch_process_file(path: str, runner_factory, journal: Journal, save_xlsx: b
         write_txt(out, hits)
         result["outputs"].append(out)
     if hits:
-        result["repeats"] = journal_mark_hits(journal, hits, "watch")
+        result["repeats"], note = journal_mark_hits(journal, hits, "watch")
+        if note:
+            result["journal_error"] = note
     if hits and chz_client is not None and chz_client.logged_in:
         checks = [check_code(h.raw, fix_layout=False) for h in hits]
         infos = chz_lookup(chz_client, [c for c in checks if chz_candidates(c)])
@@ -16844,9 +16880,9 @@ class GisTab(ttk.Frame):
             infos, contents = result
             self._set_busy(False)
             self.owner_inn = self.app.chz.client.inn
-            self._journal(infos)
+            journal_note = self._journal(infos)
             if contents is not None:
-                self._journal(contents.infos)
+                journal_note = self._journal(contents.infos) or journal_note
             self._set_contents(contents, want_contents)
             self.results = []
             for e, c in zip(entries, checks):
@@ -16870,7 +16906,8 @@ class GisTab(ttk.Frame):
                 if contents is not None and contents.truncated:
                     extra += f" Показаны первые {CHZ_CONTENT_LIMIT} вложений."
             self.status.configure(text=f"Проверено в Честном знаке за {time.time() - t0:.1f} с{stopped}. "
-                                       "Двойной щелчок — подробности, правая кнопка — копирование." + extra)
+                                       "Двойной щелчок — подробности, правая кнопка — копирование." + extra
+                                       + ((" " + journal_note) if journal_note else ""))
 
         def failed(exc):
             self._set_busy(False)
@@ -16881,8 +16918,8 @@ class GisTab(ttk.Frame):
         self.status.configure(text="Обращаюсь к Честному знаку…")
         self.app.chz.run(self, work, done, failed, self._on_progress)
 
-    def _journal(self, infos: Dict[str, ChzInfo]) -> None:
-        """Статусы — в журнал кодов (история: когда и какой статус был)."""
+    def _journal(self, infos: Dict[str, ChzInfo]) -> str:
+        """Статусы — в журнал кодов (история: когда и какой статус был). → текст сбоя или пусто."""
         stamp = datetime.now()
         rows = []
         for key, info in infos.items():
@@ -16891,10 +16928,7 @@ class GisTab(ttk.Frame):
                 text += f"; владелец {info.owner_text}"
             rows.append((key, info.cis, info.gtin, "chz", f"проверка ЧЗ {stamp:%d.%m.%Y %H:%M}",
                          f"chz:{stamp:%Y%m%d%H%M%S}", "", text))
-        try:
-            self.app.journal.add(rows)
-        except Exception as exc:
-            log_event("journal_chz_error", error=str(exc))
+        return journal_add(self.app.journal, rows)
 
     def _summary(self):
         levels = Counter(r[3] for r in self.results)
@@ -17374,7 +17408,7 @@ class UpdTab(ttk.Frame):
 
         def done(result):
             self._set_busy(False)
-            docs, errors = result
+            docs, errors, journal_note = result
             # в папке ЭДО рядом с УПД лежат card.xml, meta.xml и т. п. — о них не сообщаем
             skipped = [e for e in errors if from_folder and ("это не УПД" in e or "в архиве нет УПД" in e)]
             errors = [e for e in errors if e not in skipped]
@@ -17385,6 +17419,8 @@ class UpdTab(ttk.Frame):
                 msg += f" Пропущено других XML: {len(skipped)}."
             if errors:
                 msg += " Не прочитано: " + "; ".join(errors[:3]) + (" …" if len(errors) > 3 else "")
+            if journal_note:
+                msg += " " + journal_note
             self.status.configure(text=msg)
             if not docs and errors:
                 show_error(APP_TITLE, "УПД не загружены:\n\n" + "\n".join(errors[:15]), parent=self.root)
@@ -17395,11 +17431,7 @@ class UpdTab(ttk.Frame):
 
         def work(progress):
             docs, errors = load_upd_files(files, known)
-            try:
-                upd_journal(self.app.journal, docs)
-            except Exception as exc:
-                log_event("journal_upd_error", error=str(exc))
-            return docs, errors
+            return docs, errors, upd_journal(self.app.journal, docs)
 
         BackgroundTask(self, work, done, failed)
 
@@ -17957,7 +17989,8 @@ class AcceptTab(ttk.Frame):
             warns = res.level_count("warn")
             self.status.configure(text=f"Проверено за {format_duration(res.seconds)}: кодов {len(res.nodes)}, "
                                        f"запросов к ЧЗ {res.requests}. Ошибок {errors}, внимание {warns}. "
-                                       "Двойной щелчок — подробности, правая кнопка — копирование.")
+                                       "Двойной щелчок — подробности, правая кнопка — копирование."
+                                       + ((" " + res.journal_error) if res.journal_error else ""))
 
         def failed(exc):
             self._set_busy(False)
@@ -19167,13 +19200,14 @@ class PrintTab(ttk.Frame):
             doc_id = f"print:{os.path.abspath(path)}:{datetime.now():%Y%m%d%H%M%S}"
             keys = [journal_key(c) for c in checks]
             prev = journal.earlier([k for k in keys if k], PHYSICAL_KINDS, doc_id)
-            journal.add([(k, c.plain, c.gtin, "print", os.path.basename(path), doc_id, f"этикетка {i + 1}", "")
-                         for i, (k, c) in enumerate(zip(keys, checks)) if k])
-            return places, results, {k: prev.get(k, []) for k in keys if k}
+            journal_note = journal_add(journal, [(k, c.plain, c.gtin, "print", os.path.basename(path), doc_id,
+                                                   f"этикетка {i + 1}", "")
+                                                  for i, (k, c) in enumerate(zip(keys, checks)) if k])
+            return places, results, {k: prev.get(k, []) for k in keys if k}, journal_note
 
         def done(result):
             self._set_busy(False)
-            places, results, prev = result
+            places, results, prev, journal_note = result
             copies = max(1, spec.copies)
             for n, it in enumerate(printable):
                 own = results[n * copies:(n + 1) * copies]
@@ -19192,6 +19226,8 @@ class PrintTab(ttk.Frame):
             msg += "Все символы читаются. " if not bad else f"Не читаются: {bad} — см. таблицу. "
             if seen_before:
                 msg += f"Уже встречались раньше: {seen_before}. "
+            if journal_note:
+                msg += journal_note + " "
             msg += "Печатайте в масштабе 100% («Фактический размер»)."
             self.set_status(msg)
             self.scan_entry.focus_set()
@@ -19406,6 +19442,8 @@ class JournalTab(ttk.Frame):
             return
         events, codes, size = j.stats()
         text = f"записей {events}, кодов {codes}, файл {size / 1024 / 1024:.1f} МБ"
+        if j.error:
+            text = j.error + " · " + text
         cache = getattr(self.app, "accept_cache", None)
         if cache is not None and cache.available:
             docs, nodes, csize = cache.stats()
@@ -19786,14 +19824,17 @@ class WatchTab(ttk.Frame):
                 n = r["repeats"]
                 word = plural(n, "код уже встречался", "кода уже встречались", "кодов уже встречались")
                 problems.append(f"{n} {word} (см. «Журнал»)")
+            if r.get("journal_error"):
+                problems.append(r["journal_error"])
             text = "; ".join(problems + ([outs] if outs else []))
-            tag = "warn" if (r.get("repeats") or r.get("chz_bad") or problems) else "ok"
+            tag = "warn" if (r.get("repeats") or r.get("chz_bad") or r.get("journal_error") or problems) else "ok"
         self.tree.insert("", 0, iid=str(i), tags=(tag,),
                          values=(r["time"], os.path.basename(r["path"]), r.get("codes", 0),
                                  r.get("repeats") or "", "" if r.get("chz_bad") is None else r["chz_bad"], text))
         self.status.configure(text=f"Обработан {os.path.basename(r['path'])}: кодов {r.get('codes', 0)}"
                                    + (f", раньше встречались {r['repeats']}" if r.get("repeats") else "")
-                                   + (f", замечаний ЧЗ {r['chz_bad']}" if r.get("chz_bad") else "") + ".")
+                                   + (f", замечаний ЧЗ {r['chz_bad']}" if r.get("chz_bad") else "")
+                                   + (". " + r["journal_error"] if r.get("journal_error") else "."))
         if self.app.current_tab() is not self:
             self.unseen += 1
             self._title()
@@ -22221,8 +22262,8 @@ class TelegramBot(threading.Thread):
                 pass
 
 
-def _journal_chz(app, infos: Dict[str, ChzInfo], label: str = "проверка ЧЗ") -> None:
-    """Статусы — в журнал кодов (как в «Статусах ЧЗ»)."""
+def _journal_chz(app, infos: Dict[str, ChzInfo], label: str = "проверка ЧЗ") -> str:
+    """Статусы — в журнал кодов (как в «Статусах ЧЗ»). → текст сбоя записи или пусто."""
     stamp = datetime.now()
     rows = []
     for key, info in infos.items():
@@ -22231,10 +22272,7 @@ def _journal_chz(app, infos: Dict[str, ChzInfo], label: str = "проверка 
             text += f"; владелец {info.owner_text}"
         rows.append((key, info.cis, info.gtin, "chz", f"{label} {stamp:%d.%m.%Y %H:%M}",
                      f"chz:{stamp:%Y%m%d%H%M%S}", "", text))
-    try:
-        app.journal.add(rows)
-    except Exception as exc:
-        log_event("journal_chz_error", error=str(exc))
+    return journal_add(app.journal, rows)
 
 
 def _beep(root, level: str) -> None:
@@ -22533,7 +22571,7 @@ class ScanSessionTab(ttk.Frame):
             self.busy = False
             self.btn_stop.configure(state="disabled")
             self.infos.update({k: v for k, v in infos.items() if not v.error.startswith("не проверен")})
-            _journal_chz(self.app, infos, "сканирование, проверка ЧЗ")
+            journal_note = _journal_chz(self.app, infos, "сканирование, проверка ЧЗ")
             problem = ""
             for row in self.rows:
                 if row["key"] in infos:
@@ -22548,7 +22586,8 @@ class ScanSessionTab(ttk.Frame):
                 _beep(self.root, problem)
             self._update_counts()
             self.status.configure(text=f"Честный знак ответил по {_plural_codes(len(infos))} "
-                                       f"({datetime.now():%H:%M:%S}). Двойной щелчок — подробности.")
+                                       f"({datetime.now():%H:%M:%S}). Двойной щелчок — подробности."
+                                       + ((" " + journal_note) if journal_note else ""))
             if self.pending and not self.paused:
                 self._schedule_flush()
 
@@ -29146,7 +29185,22 @@ def run_selftest(args: List[str]) -> int:
         if not j.available or j.add([(c.ki, c.plain, c.gtin, "scan", "labels.pdf", "file:x", "", "")
                                      for c in codes]) != len(codes):
             raise RuntimeError(j.error or "журнал не записался")
-        return ""
+        target = Path(tmp) / "journal-write.sqlite3"
+        broken = Journal(target)
+        if not broken.available:
+            raise RuntimeError(broken.error or "журнал для проверки сбоя не открылся")
+        target.unlink()
+        target.mkdir()
+        try:
+            broken.add([("k", "p", "g", "scan", "d", "id", "", "")])
+            raise RuntimeError("сбой записи журнала скрыт")
+        except JournalWriteError as exc:
+            if "записать не удалось" not in str(exc):
+                raise
+        note = journal_add(broken, [("k", "p", "g", "scan", "d", "id2", "", "")])
+        if "записать не удалось" not in note:
+            raise RuntimeError(note or "текст сбоя пуст")
+        return "сбой записи виден"
 
     def errors_text():
         an = analyze_error_text(f"КИ {codes[0].ki} не найден")
