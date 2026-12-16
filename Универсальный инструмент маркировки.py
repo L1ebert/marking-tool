@@ -46,6 +46,7 @@
                       фильтры «срок истёк», «скоро истечёт», «не введены в оборот»;
   • Сверка          — сравнение двух списков кодов (УПД, факт, выгрузка ЛК, скан этикеток)
                       по коду идентификации (КИ): что совпало, чего не хватает, дубли;
+                      итог в окне сразу, таблица дорисовывается частями, полный список — в Excel;
                       Excel открывается на списке кодов: результат, полный код из списка А и из списка Б;
   • Печать DataMatrix — перепечатка кодов (GS1 DataMatrix) под размер этикеток: термопринтер
                       или лист A4; размер «как у поставщика» — страница 20×20 мм, символ 13×13 мм
@@ -558,10 +559,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.30"
+APP_VERSION = "4.9.31"
 WHATS_NEW = (
-    "Excel сверки открывается на списке кодов: какой совпал, какого нет, полные коды из обоих списков.",
-    "Счётчики остались на втором листе.",
+    "Сверка показывает итог сразу, а строки таблицы дорисовывает частями, чтобы окно не замирало.",
+    "Все коды по-прежнему в Excel: кнопка «Сохранить Excel…».",
 )
 
 if IS_FROZEN:
@@ -3400,10 +3401,34 @@ class ReconRow:
         return len(self.a) > 1 or len(self.b) > 1
 
 
-def reconcile(list_a: List[ListEntry], list_b: List[ListEntry], by: str = "ki") -> List[ReconRow]:
-    """Сравнение по КИ (без криптохвоста) или по полному коду. Порядок: как в списке А, затем Б."""
+RECONCILE_TREE_CHUNK = 200          # строк таблицы за один заход, чтобы окно успевало дышать
+RECONCILE_PROGRESS_EVERY = 2000     # как часто сверка сообщает ход, не на каждый код
+
+
+def reconcile_view(rows: Sequence[ReconRow], kind: Optional[str]) -> List[int]:
+    """Индексы строк под фильтр окна: None — все, «dup» — повторы внутри списка."""
+    if kind is None:
+        return list(range(len(rows)))
+    if kind == "dup":
+        return [i for i, row in enumerate(rows) if row.dup]
+    return [i for i, row in enumerate(rows) if row.status == kind]
+
+
+def reconcile_draw_slices(count: int, chunk: int = RECONCILE_TREE_CHUNK) -> List[Tuple[int, int]]:
+    """Границы частей таблицы: (начало, конец) по count строкам."""
+    if count <= 0 or chunk <= 0:
+        return []
+    return [(i, min(i + chunk, count)) for i in range(0, count, chunk)]
+
+
+def reconcile(list_a: List[ListEntry], list_b: List[ListEntry], by: str = "ki",
+              progress: Optional[Callable[[float, str], None]] = None) -> List[ReconRow]:
+    """Сравнение по КИ (без криптохвоста) или по полному коду. Порядок: как в списке А, затем Б.
+    progress — ход длинной сверки; правила совпадения от него не зависят."""
     rows: Dict[str, ReconRow] = {}
     order: List[str] = []
+    total = len(list_a) + len(list_b)
+    seen = 0
 
     def put(entry: ListEntry, side: str):
         chk = check_code(entry.raw)
@@ -3416,10 +3441,18 @@ def reconcile(list_a: List[ListEntry], list_b: List[ListEntry], by: str = "ki") 
             order.append(key)
         (row.a if side == "a" else row.b).append(entry)
 
+    def tick():
+        nonlocal seen
+        seen += 1
+        if progress is not None and seen % RECONCILE_PROGRESS_EVERY == 0:
+            progress(min(0.99, seen / total) if total else 0.99, f"Сверяю коды: {seen} из {total}…")
+
     for e in list_a:
         put(e, "a")
+        tick()
     for e in list_b:
         put(e, "b")
+        tick()
     out = []
     for key in order:
         row = rows[key]
@@ -6604,6 +6637,13 @@ class ListPanel(ttk.LabelFrame):
             return self.entries
         return entries_from_text(text, "", codes_only=True)
 
+    def snapshot(self) -> Tuple[Optional[List[ListEntry]], str]:
+        """Уже разобранный список или сырой текст. Текст разбирается в фоне, не в окне."""
+        text = self.txt.get("1.0", "end")
+        if self.entries is not None and hash(text) == self._hash:
+            return list(self.entries), ""
+        return None, text
+
     def paste(self):
         try:
             text = self.app.root.clipboard_get()
@@ -6678,6 +6718,9 @@ class ReconcileTab(ttk.Frame):
         self.view: List[int] = []
         self.last_dir = ""
         self._saving = False
+        self._reconciling = False
+        self._job = 0
+        self._fill_token: object = object()
         self._build()
 
     def _build(self):
@@ -6686,7 +6729,9 @@ class ReconcileTab(ttk.Frame):
         autowrap(ttk.Label(top, style="Muted.TLabel", justify="left",
                   text="Сравнение двух списков по коду идентификации (КИ): хвост 91/92/93, разделители GS, "
                        "скобки и раскладка не мешают. Списки — из буфера, TXT/CSV/Excel/XML (УПД, выгрузки ЛК), "
-                       "PDF/DOCX/картинок или со вкладки «Сканер»."
+                       "PDF/DOCX/картинок или со вкладки «Сканер». "
+                       "На большом списке итог появляется сразу, строки таблицы дорисовываются частями, "
+                       "полный список — в Excel."
                   )).pack(anchor="w", fill="x")
 
         pw = ttk.PanedWindow(self, orient="vertical")
@@ -6754,13 +6799,34 @@ class ReconcileTab(ttk.Frame):
         panel = self.panel_a if not self.panel_a.get_entries() else self.panel_b
         panel.load_file(files[0])
 
-    def run(self):
-        a, b = self.panel_a.get_entries(), self.panel_b.get_entries()
-        if not a and not b:
-            self.status.configure(text="Оба списка пусты.")
-            return
-        t0 = time.time()
-        self.rows = reconcile(a, b, self.by_var.get())
+    def _side_blank(self, ready: Optional[List[ListEntry]], text: str) -> bool:
+        if ready is not None:
+            return not ready
+        return not text.strip()
+
+    def _drop_tree(self) -> None:
+        """Убрать старые строки. Большую таблицу стирает частями, чтобы окно не замерло."""
+        token = self._fill_token
+        tree = self.tree
+        kids = list(tree.get_children())
+
+        def clear(left: List[str]) -> None:
+            if self._fill_token is not token or not self.winfo_exists():
+                return
+            if not left:
+                return
+            tree.delete(*left[:RECONCILE_TREE_CHUNK])
+            rest = left[RECONCILE_TREE_CHUNK:]
+            if rest:
+                self.after(1, lambda left=rest: clear(left))
+
+        if len(kids) <= RECONCILE_TREE_CHUNK:
+            if kids:
+                tree.delete(*kids)
+        else:
+            clear(kids)
+
+    def _set_summary(self) -> None:
         cnt = Counter(r.status for r in self.rows)
         dup_a = sum(len(r.a) - 1 for r in self.rows if len(r.a) > 1)
         dup_b = sum(len(r.b) - 1 for r in self.rows if len(r.b) > 1)
@@ -6769,37 +6835,131 @@ class ReconcileTab(ttk.Frame):
                  f"только в Б: {cnt.get('только в Б', 0)}"
                  + (f" · повторов: А {dup_a}, Б {dup_b}" if dup_a or dup_b else ""),
             style="Ok.TLabel" if cnt.get("совпал", 0) == len(self.rows) else "Bad.TLabel")
-        self.apply_filter()
-        self.status.configure(text=f"Сверено за {time.time() - t0:.1f} с: в списке А {len(a)} строк, "
-                                   f"в списке Б {len(b)}. Двойной щелчок — скопировать код.")
+
+    def _announce_table(self, n: int, done: bool) -> None:
+        cur = self.status.cget("text")
+        if not cur.startswith("Сверено за"):
+            return
+        base = cur.split(" Таблица ")[0].rstrip()
+        phrase = (f"Таблица в окне готова ({n} строк)." if done
+                  else "Таблица в окне дорисовывается частями.")
+        if cur == f"{base} {phrase}":
+            return
+        self.status.configure(text=f"{base} {phrase}")
+
+    def run(self):
+        a_ready, a_text = self.panel_a.snapshot()
+        b_ready, b_text = self.panel_b.snapshot()
+        self._job += 1
+        job = self._job
+        self._fill_token = object()
+        if self._side_blank(a_ready, a_text) and self._side_blank(b_ready, b_text):
+            self._reconciling = False
+            self.rows = []
+            self.view = []
+            self._drop_tree()
+            self.lbl_summary.configure(text="", style="Muted.TLabel")
+            self.status.configure(text="Оба списка пусты.")
+            return
+        self._reconciling = True
+        self.view = []
+        self._drop_tree()
+        self.lbl_summary.configure(text="Сверяю…", style="Muted.TLabel")
+        self.status.configure(text="Сверяю списки… итог появится здесь, окно можно двигать.")
+        by = self.by_var.get()
+        t0 = time.time()
+
+        def work(progress):
+            a = a_ready if a_ready is not None else entries_from_text(a_text, "", codes_only=True)
+            b = b_ready if b_ready is not None else entries_from_text(b_text, "", codes_only=True)
+            rows = reconcile(a, b, by, progress)
+            return a, b, rows, time.time() - t0
+
+        def done(result):
+            if job != self._job:
+                return
+            self._reconciling = False
+            a, b, rows, seconds = result
+            if not rows and not a and not b:
+                self.rows = []
+                self.view = []
+                self._drop_tree()
+                self.lbl_summary.configure(text="", style="Muted.TLabel")
+                self.status.configure(text="Оба списка пусты.")
+                return
+            self.rows = rows
+            self._set_summary()
+            self.status.configure(
+                text=f"Сверено за {seconds:.1f} с: в списке А {len(a)} строк, "
+                     f"в списке Б {len(b)}. Все коды — «Сохранить Excel…». "
+                     f"Двойной щелчок — скопировать код.")
+            self.apply_filter()
+
+        def failed(exc):
+            if job != self._job:
+                return
+            self._reconciling = False
+            self.apply_filter()
+            show_error(APP_TITLE, f"Не удалось сверить списки:\n{exc}", parent=self.root)
+
+        def on_progress(_frac, text):
+            if job != self._job or self._saving:
+                return
+            self.status.configure(text=text)
+
+        BackgroundTask(self, work, done, failed, on_progress=on_progress)
 
     def apply_filter(self):
+        if self._reconciling:
+            return
         kind = self.FILTERS[max(0, self.cmb.current())][1]
-        if kind is None:
-            idx = list(range(len(self.rows)))
-        elif kind == "dup":
-            idx = [i for i, r in enumerate(self.rows) if r.dup]
-        else:
-            idx = [i for i, r in enumerate(self.rows) if r.status == kind]
-        self.show(idx)
+        self.show(reconcile_view(self.rows, kind))
 
     def show(self, idxs):
-        t = self.tree
-        children = t.get_children()
-        if children:
-            t.delete(*children)
-        for pos, i in enumerate(idxs, 1):
-            r = self.rows[i]
-            tag = "only_a" if r.status == "только в А" else "only_b" if r.status == "только в Б" else (
-                "dup" if r.dup else "")
-            ea = r.a[0] if r.a else None
-            eb = r.b[0] if r.b else None
-            extra = " | ".join(x for x in ((ea.extra if ea else ""), (eb.extra if eb else "")) if x)
-            t.insert("", "end", iid=str(i), tags=(tag,) if tag else (),
-                     values=(pos, r.status, to_display_text(r.key), len(r.a) or "", len(r.b) or "",
-                             to_display_text(ea.raw) if ea else "", to_display_text(eb.raw) if eb else "",
-                             ea.source if ea else "", eb.source if eb else "", extra))
         self.view = list(idxs)
+        self._fill_token = token = object()
+        tree = self.tree
+        pending = list(tree.get_children())
+        rows = self.rows
+        n = len(idxs)
+        self._announce_table(n, done=(n <= RECONCILE_TREE_CHUNK and len(pending) <= RECONCILE_TREE_CHUNK))
+
+        def pump(i: int = 0) -> None:
+            if self._fill_token is not token or not self.winfo_exists():
+                return
+            end = min(i + RECONCILE_TREE_CHUNK, n)
+            for pos in range(i, end):
+                row_i = idxs[pos]
+                r = rows[row_i]
+                tag = "only_a" if r.status == "только в А" else "only_b" if r.status == "только в Б" else (
+                    "dup" if r.dup else "")
+                ea = r.a[0] if r.a else None
+                eb = r.b[0] if r.b else None
+                extra = " | ".join(x for x in ((ea.extra if ea else ""), (eb.extra if eb else "")) if x)
+                tree.insert("", "end", iid=str(row_i), tags=(tag,) if tag else (),
+                            values=(pos + 1, r.status, to_display_text(r.key), len(r.a) or "", len(r.b) or "",
+                                    to_display_text(ea.raw) if ea else "", to_display_text(eb.raw) if eb else "",
+                                    ea.source if ea else "", eb.source if eb else "", extra))
+            if end < n:
+                self.after(1, lambda i=end: pump(i))
+            else:
+                self._announce_table(n, done=True)
+
+        def clear(left: List[str]) -> None:
+            if self._fill_token is not token or not self.winfo_exists():
+                return
+            if left:
+                tree.delete(*left[:RECONCILE_TREE_CHUNK])
+                rest = left[RECONCILE_TREE_CHUNK:]
+                if rest:
+                    self.after(1, lambda left=rest: clear(left))
+                    return
+            if n:
+                pump()
+            else:
+                self._announce_table(0, done=True)
+
+        clear(pending)
 
     def on_select(self, _event=None):
         sel = self.tree.selection()
@@ -6820,7 +6980,10 @@ class ReconcileTab(ttk.Frame):
                 self.copy_selected()
                 return True
             if key == "a":
-                self.tree.selection_set([str(i) for i in self.view])
+                have = set(self.tree.get_children())
+                ids = [str(i) for i in self.view if str(i) in have]
+                if ids:
+                    self.tree.selection_set(ids)
                 return True
         return False
 
@@ -29462,6 +29625,38 @@ def run_selftest(args: List[str]) -> int:
         return f"кодов {len(found)}, лист «Коды» первый, SSCC текстом"
 
     step("сверка: Excel с кодами", reconcile_excel)
+
+    def reconcile_window():
+        found = reconcile([
+            ListEntry(codes[0].code, "упд: стр. 1", ""),
+            ListEntry(codes[0].code, "упд: стр. 2", ""),
+            ListEntry(codes[1].code, "упд: стр. 3", ""),
+        ], [
+            ListEntry(codes[0].plain, "скан", ""),
+            ListEntry(codes[2].code, "скан", ""),
+        ], "ki")
+        if reconcile_view(found, None) != list(range(len(found))):
+            raise RuntimeError("фильтр «все» потерял строки")
+        only_a = reconcile_view(found, "только в А")
+        dups = reconcile_view(found, "dup")
+        if len(only_a) != 1 or found[only_a[0]].key != codes[1].key:
+            raise RuntimeError(f"фильтр «только в А»: {only_a}")
+        if len(dups) != 1 or found[dups[0]].key != codes[0].key:
+            raise RuntimeError(f"фильтр повторов: {dups}")
+        if reconcile_draw_slices(450) != [(0, 200), (200, 400), (400, 450)]:
+            raise RuntimeError(f"части таблицы: {reconcile_draw_slices(450)}")
+        if reconcile_draw_slices(0) != [] or reconcile_draw_slices(200) != [(0, 200)]:
+            raise RuntimeError("границы частей пустого и ровного списка")
+        seen = []
+        long_rows = reconcile([ListEntry(codes[0].code, "а", "")] * RECONCILE_PROGRESS_EVERY, [], "ki",
+                              lambda frac, text: seen.append((frac, text)))
+        if not seen or seen[0][0] <= 0 or "Сверяю коды" not in seen[0][1]:
+            raise RuntimeError(f"ход сверки: {seen}")
+        if len(long_rows) != 1 or long_rows[0].status != "только в А" or not long_rows[0].dup:
+            raise RuntimeError("длинная сверка изменила результат")
+        return f"фильтр и части по {RECONCILE_TREE_CHUNK}"
+
+    step("сверка: итог и части таблицы", reconcile_window)
     step("журнал кодов (SQLite)", journal)
     step("разбор ошибок", errors_text)
 
