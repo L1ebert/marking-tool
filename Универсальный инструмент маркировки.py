@@ -559,10 +559,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.31"
+APP_VERSION = "4.9.32"
 WHATS_NEW = (
-    "Сверка показывает итог сразу, а строки таблицы дорисовывает частями, чтобы окно не замирало.",
-    "Все коды по-прежнему в Excel: кнопка «Сохранить Excel…».",
+    "В настройках четыре новые темы: Бумага, Море, Ночь и Лес.",
+    "Светлая, Тёмная и «Как в Windows» на месте. Тема применяется сразу.",
 )
 
 if IS_FROZEN:
@@ -3711,8 +3711,13 @@ def generate_pdf_qr(codes: List[str], output_pdf: Path, layout: str = "a4_single
 # =========================
 # Своя тема на основе «clam»: скруглённые кнопки, поля, флажки, переключатели и полосы
 # прокрутки нарисованы картинками (Pillow), поэтому одинаково выглядят на Windows 10/11.
-# Светлая и тёмная палитры переключаются на лету, без перезапуска.
-THEME_NAMES = {"light": "Светлая", "dark": "Тёмная", "system": "Как в Windows"}
+# Палитры переключаются на лету, без перезапуска. «Как в Windows» выбирает светлую или тёмную.
+THEME_NAMES = {
+    "light": "Светлая", "paper": "Бумага", "sea": "Море",
+    "dark": "Тёмная", "night": "Ночь", "forest": "Лес",
+    "system": "Как в Windows",
+}
+THEME_IS_DARK = frozenset({"dark", "night", "forest"})
 
 PALETTES: Dict[str, Dict[str, str]] = {
     "light": dict(
@@ -3746,6 +3751,70 @@ PALETTES: Dict[str, Dict[str, str]] = {
         scroll="#4a5260", scroll_hover="#667081", track="#2a3039",
         tip_bg="#e6e9ef", tip_text="#15181d", menu="#232831",
         dot_ok="#3fb96f", dot_off="#6b7482", dot_busy="#e3a33a",
+    ),
+    "paper": dict(  # тёплый светлый: бумага и янтарь
+        bg="#fbf7f0", side="#f3ece1", side_hover="#e9dfd0", side_active="#ead9bc", side_border="#e6dccb",
+        surface="#fbf7f0", surface_alt="#f6f0e6", field="#fffdf8", field_disabled="#f3ece1",
+        border="#d9ccb8", border_hover="#b5a48c", divider="#e8dfd0",
+        text="#2c2416", text2="#4a3f30", muted="#6b5e4e", faint="#8f7d68",
+        primary="#8a5a12", accent="#7a4b0c", accent_hover="#68400a", accent_pressed="#523208",
+        accent_text="#ffffff", accent_disabled="#d7c4a4",
+        focus="#a56b16", select="#f0e0c4", select_text="#2c2416",
+        btn="#fffdf8", btn_hover="#f3ece1", btn_pressed="#e7dcc8",
+        ok="#1a7f37", bad="#b42318", warn="#9a4d08", info="#175cd3",
+        row_bad="#f8e4df", row_warn="#f8edd4", row_ok="#e4f0e2", row_ok2="#d0e6cd", row_info="#f3e6cc",
+        row_seen="#efe4d4", row_dup="#f6e2cf", row_neutral="#efe6d8",
+        scroll="#c9bba6", scroll_hover="#a89880", track="#ebe3d6",
+        tip_bg="#3a3124", tip_text="#fbf7f0", menu="#fffdf8",
+        dot_ok="#1f8a45", dot_off="#b5a48c", dot_busy="#c4841a",
+    ),
+    "sea": dict(  # светлый, кнопки и боковое меню — бирюза
+        bg="#f3fafa", side="#e5f3f3", side_hover="#d4ebeb", side_active="#c5e4e2", side_border="#d3e6e6",
+        surface="#f3fafa", surface_alt="#eaf6f6", field="#ffffff", field_disabled="#e5f3f3",
+        border="#c3d9d9", border_hover="#8fb3b1", divider="#d9eeee",
+        text="#102f36", text2="#27464e", muted="#4f6b6e", faint="#6f8c8f",
+        primary="#0f766e", accent="#0c5f59", accent_hover="#0a524d", accent_pressed="#08403c",
+        accent_text="#ffffff", accent_disabled="#b7d4d1",
+        focus="#12867c", select="#cfe8e5", select_text="#102f36",
+        btn="#ffffff", btn_hover="#e5f3f3", btn_pressed="#d3e8e8",
+        ok="#1a7f37", bad="#b42318", warn="#9a4d08", info="#175cd3",
+        row_bad="#f8e4e4", row_warn="#f8efd4", row_ok="#dcf3e6", row_ok2="#c6ead6", row_info="#d7eef4",
+        row_seen="#e3eef2", row_dup="#f6e4d4", row_neutral="#e6f2f2",
+        scroll="#b4caca", scroll_hover="#88aaaa", track="#deeeee",
+        tip_bg="#102f36", tip_text="#f3fafa", menu="#ffffff",
+        dot_ok="#1f8a45", dot_off="#8fb3b1", dot_busy="#c4841a",
+    ),
+    "night": dict(  # тёмно-синий фон, голубые кнопки и значки
+        bg="#0f172a", side="#0b1220", side_hover="#162033", side_active="#1e3a5f", side_border="#1e293b",
+        surface="#0f172a", surface_alt="#162033", field="#152036", field_disabled="#121b2d",
+        border="#334155", border_hover="#52627a", divider="#1e293b",
+        text="#e8eef7", text2="#cbd5e1", muted="#a8b6c8", faint="#7b8ba3",
+        primary="#7dd3fc", accent="#0369a1", accent_hover="#0284c7", accent_pressed="#075985",
+        accent_text="#ffffff", accent_disabled="#1e3a5f",
+        focus="#7dd3fc", select="#1e3a5f", select_text="#f8fafc",
+        btn="#1e293b", btn_hover="#273549", btn_pressed="#334155",
+        ok="#4ade80", bad="#fca5a5", warn="#fbbf24", info="#7dd3fc",
+        row_bad="#4a2a30", row_warn="#463c24", row_ok="#14382c", row_ok2="#1b4a38", row_info="#16344e",
+        row_seen="#2e2848", row_dup="#45301f", row_neutral="#1e293b",
+        scroll="#475569", scroll_hover="#64748b", track="#1e293b",
+        tip_bg="#e8eef7", tip_text="#0f172a", menu="#152036",
+        dot_ok="#4ade80", dot_off="#64748b", dot_busy="#fbbf24",
+    ),
+    "forest": dict(  # тёмно-зелёный фон, зелёные кнопки и значки
+        bg="#121a14", side="#0d1410", side_hover="#1a2620", side_active="#1c3a28", side_border="#1c2820",
+        surface="#121a14", surface_alt="#18211c", field="#1a2420", field_disabled="#151d19",
+        border="#314038", border_hover="#4e6658", divider="#223028",
+        text="#e7f2ea", text2="#c9d9ce", muted="#a3b8aa", faint="#748678",
+        primary="#86efac", accent="#166534", accent_hover="#15803d", accent_pressed="#14532d",
+        accent_text="#ffffff", accent_disabled="#1c3a28",
+        focus="#86efac", select="#1c4a32", select_text="#f0fdf4",
+        btn="#1c2822", btn_hover="#26362c", btn_pressed="#314438",
+        ok="#4ade80", bad="#fca5a5", warn="#fbbf24", info="#7dd3c0",
+        row_bad="#4a2c30", row_warn="#453c22", row_ok="#184832", row_ok2="#1f5a3c", row_info="#1a3834",
+        row_seen="#2c3424", row_dup="#45321e", row_neutral="#223028",
+        scroll="#3f5648", scroll_hover="#5c7566", track="#1c2822",
+        tip_bg="#e7f2ea", tip_text="#0d1410", menu="#1a2420",
+        dot_ok="#4ade80", dot_off="#5c7566", dot_busy="#fbbf24",
     ),
 }
 
@@ -4052,7 +4121,7 @@ class Theme:
 
     @property
     def dark(self) -> bool:
-        return self.name == "dark"
+        return self.name in THEME_IS_DARK
 
     def setup(self, root, k: float = 1.0, mode: str = "light", dpi: float = 1.0) -> None:
         self.root, self.k = root, min(3.0, max(0.4, float(k)))
@@ -4169,7 +4238,8 @@ class Theme:
         if not self._cache_dirty:
             return
         try:
-            images = self._cache if len(self._cache) < 800 else {}
+            # несколько палитр копят картинки; порог выше, чтобы переключение тем не стирало кэш
+            images = self._cache if len(self._cache) < 2000 else {}
             THEME_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
             tmp = THEME_CACHE_FILE.with_suffix(".tmp")
             tmp.write_text(json.dumps({"rev": self._cache_rev(), "images": images}), encoding="utf-8")
@@ -4280,10 +4350,10 @@ class Theme:
 
     def logo(self, size: float = 28, badge: bool = False):
         px = self.s(size)
-        return self._image(f"logo:{px}:{badge}", lambda: _logo_image(px, "#1f5fae", badge))
+        return self._image(f"logo:{px}:{badge}", lambda: _logo_image(px, self.color("accent"), badge))
 
     def app_icons(self) -> List[Any]:
-        return [img for img in (self._image(f"appicon:{px}", lambda px=px: _logo_image(px, "#1f5fae", True))
+        return [img for img in (self._image(f"appicon:{px}", lambda px=px: _logo_image(px, self.color("accent"), True))
                                 for px in (16, 32, 48, 64)) if img is not None]
 
     def _element_images(self):
@@ -28585,11 +28655,16 @@ class MainApp:
         theme = tk.StringVar(value=THEME.mode)
         row = ttk.Frame(body)
         row.pack(anchor="w", pady=(s(6), s(14)))
+        col = line = 0
         for mode, label in THEME_NAMES.items():
             if mode == "system" and sys.platform != "win32":
                 continue
             ttk.Radiobutton(row, text=label, value=mode, variable=theme,
-                            command=lambda m=mode: self.set_theme(m)).pack(side="left", padx=(0, s(14)))
+                            command=lambda m=mode: self.set_theme(m)).grid(
+                row=line, column=col, sticky="w", padx=(0, s(16)), pady=s(2))
+            col += 1
+            if col == 3:
+                col, line = 0, line + 1
 
         ttk.Label(body, text="Размер окна", style="Section.TLabel").pack(anchor="w")
         ttk.Label(body, text="Автоматически — под этот экран, окно открывается целиком. "
@@ -29472,6 +29547,50 @@ def run_selftest(args: List[str]) -> int:
     def cryptopro():
         return f"csptest: {find_cryptopro_tool('csptest') or 'не найден'}; PowerShell: {find_powershell() or 'нет'}"
 
+    def theme_palettes():
+        """У каждой схемы тот же набор цветов, текст читается на фоне, белая галочка — на кнопке."""
+        def channel(value: int) -> float:
+            c = value / 255
+            return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+        def contrast(a: str, b: str) -> float:
+            def lum(h: str) -> float:
+                r, g, b = int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
+                return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+            hi, lo = lum(a), lum(b)
+            if hi < lo:
+                hi, lo = lo, hi
+            return (hi + 0.05) / (lo + 0.05)
+
+        keys = set(PALETTES["light"])
+        if list(THEME_NAMES) != ["light", "paper", "sea", "dark", "night", "forest", "system"]:
+            raise RuntimeError("порядок тем в настройках изменился")
+        if THEME_IS_DARK != frozenset({"dark", "night", "forest"}):
+            raise RuntimeError("тёмные схемы: ночь и лес должны красить заголовок окна")
+        if Theme.effective("paper") != "paper" or Theme.effective("нет такой") != "light":
+            raise RuntimeError("незнакомая тема должна открываться светлой")
+        if Theme.effective("system") not in ("light", "dark"):
+            raise RuntimeError("«Как в Windows» выбирает только светлую или тёмную")
+        rows = ("row_bad", "row_warn", "row_ok", "row_ok2", "row_info", "row_seen", "row_dup", "row_neutral")
+        for name, pal in PALETTES.items():
+            if set(pal) != keys:
+                raise RuntimeError(f"{name}: другой набор цветов")
+            for token, value in pal.items():
+                if not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+                    raise RuntimeError(f"{name}.{token} = {value}")
+            pairs = [("text", "bg"), ("text", "field"), ("text", "side"), ("text", "btn"),
+                     ("accent_text", "accent"), ("select_text", "select"), ("tip_text", "tip_bg")]
+            pairs += [("text", row) for row in rows]
+            for left, right in pairs:
+                if contrast(pal[left], pal[right]) < 4.5:
+                    raise RuntimeError(f"{name}: {left} плохо читается на {right}")
+            if contrast("#ffffff", pal["accent"]) < 4.5:
+                raise RuntimeError(f"{name}: белая галочка не видна на кнопке")
+            for token in ("muted", "ok", "bad", "warn", "info", "primary"):
+                if contrast(pal[token], pal["bg"]) < 3:
+                    raise RuntimeError(f"{name}: {token} сливается с фоном")
+        return f"схем {len(PALETTES)}, тёмных {len(THEME_IS_DARK)}"
+
     def theme_check():
         if tk is None:
             raise RuntimeError("нет tkinter")
@@ -29488,7 +29607,15 @@ def run_selftest(args: List[str]) -> int:
             THEME.setup(root, k, "light")
             if not THEME.has_images:
                 raise RuntimeError("картинки элементов не созданы (нет Pillow или PNG в Tk)")
-            THEME.set_mode("dark")
+            for mode in ("dark", "paper", "sea", "night", "forest"):
+                THEME.set_mode(mode)
+                if THEME.name != mode or THEME.c["bg"] != PALETTES[mode]["bg"]:
+                    raise RuntimeError(f"тема «{mode}» не применилась")
+                if THEME.dark != (mode in THEME_IS_DARK):
+                    raise RuntimeError(f"заголовок окна для «{mode}»")
+            THEME.set_mode("nope")
+            if THEME.mode != "light" or THEME.name != "light":
+                raise RuntimeError("незнакомая тема не стала светлой")
             THEME.save_cache()      # первое открытие окна не тратит время на рисование оформления
             return f"картинок {len(THEME.images)}, масштаб {k:.2f}, шрифт {THEME.fonts['ui'].cget('family')}"
         finally:
@@ -30352,6 +30479,7 @@ def run_selftest(args: List[str]) -> int:
     step("вывод из оборота: проверка, нумерация, документ (имитация ЧЗ)", withdraw_check)
     step("сканер: снимок с телефона (глубокий поиск)", photo_scan)
     step("битый DataMatrix по фото: восстановление", dm_repair_check)
+    step("оформление: палитры тем", theme_palettes)
     step("оформление: светлая и тёмная темы", theme_check, required=False)
     step("КриптоПро и PowerShell (для входа в ЧЗ)", cryptopro, required=False)
 
