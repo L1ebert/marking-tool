@@ -559,10 +559,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.33"
+APP_VERSION = "4.9.34"
 WHATS_NEW = (
-    "В «Выводе из оборота» у каждой товарной группы свой номер, свой список документов и своё имя файла.",
-    "Счёт уже отправленных документов пива не сбрасывается. Папку для сохранения по-прежнему выбираете сами.",
+    "Номер «Вывода из оборота» сверяется с документами в Честном знаке, поэтому несколько компьютеров видят один счёт.",
+    "Уже записанный номер не уменьшается. Без входа в Честный знак остаётся номер этого компьютера, а отправка без сверки не идёт.",
 )
 
 if IS_FROZEN:
@@ -9228,11 +9228,13 @@ class ChzClient:
 
 
     def document_list(self, date_from: datetime, date_to: datetime, pg: str,
-                      limit: int = DOC_SEARCH_LIMIT) -> List[Dict[str, Any]]:
+                      limit: int = DOC_SEARCH_LIMIT, doc_type: str = "") -> List[Dict[str, Any]]:
         """Документы организации в ГИС МТ за период (как в ЛК: «Документы»)."""
         import urllib.parse
-        params = urllib.parse.urlencode({"dateFrom": _iso_utc(date_from), "dateTo": _iso_utc(date_to), "pg": pg,
-                                         "limit": str(limit)})
+        query = {"dateFrom": _iso_utc(date_from), "dateTo": _iso_utc(date_to), "pg": pg, "limit": str(limit)}
+        if doc_type:
+            query["documentType"] = doc_type
+        params = urllib.parse.urlencode(query)
         templates = sorted(CHZ_DOC_LIST, key=lambda t: t != getattr(self, "_doc_list_template", ""))
         last = ""
         for template in templates:
@@ -16396,6 +16398,7 @@ class ChzSession:
         self.saved_thumb = ""
         self.auto_inn = ""
         self._note = ""
+        self._was_logged_in = False
         self._after_certs: List[Callable[[], None]] = []    # что сделать, когда список сертификатов прочитан
         self._queue: List[Callable[[], None]] = []          # запросы, ждущие окончания текущего обмена
         self._low_stop: Optional[threading.Event] = None    # как остановить текущий фоновый (необязательный) запрос
@@ -16475,6 +16478,12 @@ class ChzSession:
         else:
             text = "Вход не выполнен. Выберите сертификат и нажмите «Войти» (понадобится ПИН-код токена)."
         self.state_var.set(f"{self._note}   ·   {text}" if self._note else text)
+        logged = c.logged_in
+        if logged and not self._was_logged_in and hasattr(self.app, "tab_if_ready"):
+            tab = self.app.tab_if_ready("withdraw")
+            if tab is not None and self.app.page_key(self.app.current_tab()) == "withdraw":
+                self.app.root.after_idle(tab.sync_number)
+        self._was_logged_in = logged
 
     def params(self) -> Tuple[str, str]:
         """(отпечаток, ИНН) из полей — вызывать из главного потока."""
@@ -26249,7 +26258,9 @@ class ExpiryTab(ttk.Frame):
 # на каждую товарную группу: {"inn", "action", "action_date", "document_type": "OTHER", "document_number",
 # "document_date", "primary_document_custom_name", "fias_id", "kpp", "products": [{"cis"}]} → подпись УКЭП →
 # lk/documents/create (type LK_RECEIPT) → ожидание статуса. Номер первичного документа — свой счётчик программы
-# по каждой товарной группе (начальный номер задаёт пользователь, после отправки +1). Вывод упаковки выводит и вложения;
+# по каждой товарной группе (начальный номер задаёт пользователь, после отправки +1). Перед отправкой номер
+# сверяется с документами вывода в Честном знаке: так несколько компьютеров не берут один и тот же номер.
+# Вывод упаковки выводит и вложения;
 # короб/паллета расформировывается,
 # вложения выбывают. Отменить — в ЛК: документ → «Аннулировать».
 WD_DOC_TYPE = "LK_RECEIPT"
@@ -26265,6 +26276,8 @@ WD_CONFIRM_SHOW = 400          # столько кодов рисует окно
 WD_FOLLOW_MS = 45_000          # как часто тихо дочитывать статус уже отправленного документа
 WD_CHECK_CHUNK = 2000                        # кодов на один заход проверки (сведения ЧЗ в памяти — не больше)
 WD_COUNTER_FILE = APP_HOME / "withdraw_numbers.json"   # счётчик номеров по группам: {"beer": {"last": 4, …}}
+WD_CHZ_NUMBERS_FILE = APP_HOME / "withdraw_chz_numbers.json"  # уже прочитанные номера документов ЧЗ, чтобы не открывать их снова
+WD_CHZ_LOOKBACK_DAYS = 1826          # Честный знак принимает дату вывода не старше пяти лет
 WD_KIND_RU = {"UNIT": "штука", "GROUP": "упаковка", "BOX": "короб", "LEVEL1": "упаковка", "LEVEL2": "короб",
               "LEVEL3": "паллета", "ATK": "АТК", "SET": "набор", "BUNDLE": "комплект"}
 WD_SHELF_MONTHS = 3                      # до конца срока больше этого — в документ вывода код не берём
@@ -26715,8 +26728,138 @@ def wd_next_number(pg: str) -> Tuple[Optional[int], str]:
     if last is None:
         return None, (f"для «{name}» номер ещё не задан — впишите номер, с которого начать, и нажмите «Запомнить»")
     when = str(rec.get("updated", ""))[:16] if isinstance(rec, dict) else ""
-    src = f"записан {_ru_date(when[:10])} {when[11:16]}".strip() if when else "по журналу программы"
+    why = str(rec.get("why") or "") if isinstance(rec, dict) else ""
+    if "Честн" in why:
+        src = "по Честному знаку"
+    elif when:
+        src = f"записан {_ru_date(when[:10])} {when[11:16]}".strip()
+    else:
+        src = "по журналу программы"
     return last + 1, f"последний — №{last} ({src})"
+
+
+def wd_doc_primary_number(info: Optional[Dict[str, Any]]) -> Optional[int]:
+    """Номер первичного документа из сведений Честного знака. Поле number в списке — это номер документа ЧЗ, его не берём."""
+    if not isinstance(info, dict):
+        return None
+    places: List[Dict[str, Any]] = [info]
+    for key in ("body", "content", "document"):
+        val = info.get(key)
+        if isinstance(val, str):
+            text = val.strip()
+            if text.startswith("{"):
+                try:
+                    val = json.loads(text)
+                except ValueError:
+                    val = None
+            elif "<" in text:
+                found = re.search(r"<(?:document_number|primary_document_number)>\s*([^<]+?)\s*</", text)
+                if found:
+                    number = _wd_int(found.group(1))
+                    if number is not None:
+                        return number
+                continue
+        if isinstance(val, dict):
+            places.append(val)
+    for place in places:
+        raw = _pick(place, "document_number", "documentNumber", "primary_document_number", "primaryDocumentNumber")
+        number = _wd_int(raw)
+        if number is not None:
+            return number
+    return None
+
+
+def _wd_chz_cache() -> Dict[str, Dict[str, int]]:
+    try:
+        data = json.loads(WD_CHZ_NUMBERS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: Dict[str, Dict[str, int]] = {}
+    for pg, rows in data.items():
+        if isinstance(rows, dict):
+            out[str(pg)] = {str(k): int(v) for k, v in rows.items() if isinstance(v, int)}
+    return out
+
+
+def _wd_chz_cache_save(data: Dict[str, Dict[str, int]]) -> None:
+    WD_CHZ_NUMBERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = WD_CHZ_NUMBERS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, WD_CHZ_NUMBERS_FILE)
+
+
+def wd_chz_withdrawals(client: "ChzClient", pg: str, stop: Optional[threading.Event] = None) -> List[Dict[str, Any]]:
+    """Документы вывода из оборота этой группы за срок, который принимает Честный знак."""
+    end = datetime.now() + timedelta(days=1)
+    start = end - timedelta(days=WD_CHZ_LOOKBACK_DAYS)
+    found: Dict[str, Dict[str, Any]] = {}
+    for doc_type in WD_DOC_TYPES_SEEN:
+        for doc in _wd_chz_list_span(client, pg, doc_type, start, end, stop):
+            brief = _doc_brief(doc)
+            kind = brief["type"].upper()
+            if kind and kind not in WD_DOC_TYPES_SEEN:
+                continue
+            key = brief["id"] or json.dumps(doc, sort_keys=True, ensure_ascii=False)
+            found[key] = doc
+    return list(found.values())
+
+
+def _wd_chz_list_span(client: "ChzClient", pg: str, doc_type: str, start: datetime, end: datetime,
+                      stop: Optional[threading.Event], depth: int = 0) -> List[Dict[str, Any]]:
+    if stop is not None and stop.is_set():
+        return []
+    items = client.document_list(start, end, pg, DOC_SEARCH_LIMIT, doc_type)
+    if len(items) >= DOC_SEARCH_LIMIT and depth < 14 and (end - start) > timedelta(minutes=10):
+        mid = start + (end - start) / 2
+        return (_wd_chz_list_span(client, pg, doc_type, start, mid, stop, depth + 1)
+                + _wd_chz_list_span(client, pg, doc_type, mid, end, stop, depth + 1))
+    return items
+
+
+def wd_sync_from_chz(client: "ChzClient", pg: str,
+                     progress: Optional[Callable[[float, str], None]] = None,
+                     stop: Optional[threading.Event] = None) -> Optional[int]:
+    """Последний номер первичного документа этой группы по Честному знаку. Счётчик только поднимает, не уменьшает."""
+    say = progress or (lambda frac, text: None)
+    say(-1.0, "Сверяю номер вывода с Честным знаком…")
+    docs = wd_chz_withdrawals(client, pg, stop)
+    cache = _wd_chz_cache()
+    known = dict(cache.get(pg) or {})
+    unread = 0
+    last: Optional[int] = None
+    for i, doc in enumerate(docs):
+        if stop is not None and stop.is_set():
+            raise ChzError("Сверка номера остановлена.")
+        brief = _doc_brief(doc)
+        doc_id = brief["id"]
+        say(i / max(1, len(docs)), f"Номер документа вывода {i + 1} из {len(docs)}…")
+        if doc_id and doc_id in known:
+            number = known[doc_id]
+        else:
+            info = client.document_content(doc_id, pg) if doc_id else None
+            number = wd_doc_primary_number(info)
+            if number is None:
+                status = str(brief.get("status") or "").upper()
+                if info is None or status in ("CHECKED_OK", "WAIT_ACCEPTANCE", "IN_PROGRESS", ""):
+                    unread += 1
+                continue
+            if doc_id:
+                known[doc_id] = number
+        last = number if last is None else max(last, number)
+    cache[pg] = known
+    try:
+        _wd_chz_cache_save(cache)
+    except OSError as exc:
+        log_event("withdrawal_chz_cache_error", error=str(exc))
+    if unread:
+        raise ChzError(f"Честный знак не отдал номер у {unread} документов вывода. "
+                       "Сверку не закончил, чтобы не взять уже занятый номер.")
+    local = wd_counter_last(pg)
+    if last is not None and (local is None or last > local):
+        wd_counter_set(pg, last, "сверено с Честным знаком")
+    return last
 
 
 # ── документ и отправка ──
@@ -26787,6 +26930,16 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
         out.append(sent)
         codes = [it.cis for it in items if it.ok and it.cis]   # вычеркнутые в документ не попадают
         try:
+            say(-1.0, f"«{name}»: сверяю номер с Честным знаком…")
+            try:
+                chz_last = wd_sync_from_chz(client, pg, progress, stop)
+            except ChzError as exc:
+                raise ChzError("Не удалось сверить номер с Честным знаком. Документ не отправлен, "
+                               "чтобы номер не повторился на другом компьютере.\n\n" + str(exc)) from exc
+            n_want = _wd_int(number)
+            if chz_last is not None and n_want is not None and n_want <= chz_last:
+                raise ChzError(f"Номер {n_want} уже есть в Честном знаке у группы «{name}». "
+                               f"Следующий свободный — №{chz_last + 1}. Документ не отправлен.")
             say(-1.0, f"«{name}»: подписываю документ №{number} ({len(codes)} кодов)…")
             document = wd_document_json(check.inn, p, number, codes, fias_key=fias_key)
             try:
@@ -27051,6 +27204,7 @@ class WithdrawTab(ttk.Frame):
         self.last_dir = ""
         self._journal_rows: List[Dict[str, Any]] = []
         self._following = False
+        self._number_sync = False
         self._build()
         self.load_number()
         self.after(1500, self.refresh_journal)
@@ -27114,6 +27268,9 @@ class WithdrawTab(ttk.Frame):
         ttk.Button(nf, text="Запомнить", command=self.save_number).pack(side="left", padx=(6, 0))
         Tooltip(nf.winfo_children()[-1], lambda: "Запомнить номер в поле как следующий для выбранной группы "
                                                   "(например, начальный). После каждой отправки счётчик сам +1.")
+        ttk.Button(nf, text="Сверить с ЧЗ", command=lambda: self.sync_number(True)).pack(side="left", padx=(6, 0))
+        Tooltip(nf.winfo_children()[-1], lambda: "Посмотреть в Честном знаке последний номер вывода этой группы. "
+                                                  "Так номер совпадает на нескольких компьютерах.")
         self.lbl_number = ttk.Label(nf, text="", style="Muted.TLabel")
         self.lbl_number.pack(side="left", padx=(8, 0))
 
@@ -27222,12 +27379,49 @@ class WithdrawTab(ttk.Frame):
         self.lbl_summary.configure(text="Группа сменилась — проверьте коды заново.")
         self.load_number()
         self.refresh_journal()
+        self.sync_number()
 
     def load_number(self):
-        """Номер по счётчику выбранной группы (без запросов в ЧЗ)."""
+        """Номер по счётчику выбранной группы. Сверку с Честным знаком делает sync_number."""
         n, note = wd_next_number(self._pg())
         self.number_var.set(str(n) if n is not None else "")
+        if not self.app.chz.client.logged_in:
+            note = (note + ". " if note else "") + "Войдите в Честный знак, чтобы сверить номер с другими компьютерами"
         self.lbl_number.configure(text=note)
+
+    def sync_number(self, ask_login: bool = False):
+        """Фоном поднять номер группы до последнего документа вывода в Честном знаке."""
+        if self.busy or getattr(self, "_number_sync", False):
+            return
+        if not self.app.chz.client.logged_in and not ask_login:
+            self.load_number()
+            return
+        pg = self._pg()
+        previous = self.number_var.get().strip()
+        self._number_sync = True
+
+        def work(progress):
+            wd_sync_from_chz(self.app.chz.client, pg, progress, self.stop_flag)
+            return pg
+
+        def done(synced_pg):
+            self._number_sync = False
+            if synced_pg != self._pg():
+                return
+            n, note = wd_next_number(synced_pg)
+            current = self.number_var.get().strip()
+            if not current or current == previous:
+                self.number_var.set(str(n) if n is not None else "")
+            self.lbl_number.configure(text=note)
+            self.status.configure(text=note or "Номер сверен с Честным знаком.")
+
+        def failed(exc):
+            self._number_sync = False
+            self.load_number()
+            self.status.configure(text=f"Номер с Честным знаком не сверен: {_short(str(exc), 220)}")
+
+        if not self.app.chz.run(self, work, done, failed, self._on_progress):
+            self._number_sync = False
 
     def save_number(self):
         """Номер в поле → следующий номер группы (счётчик запоминает «последний» = номер − 1)."""
@@ -27442,6 +27636,7 @@ class WithdrawTab(ttk.Frame):
 
         def work(progress):
             check = withdrawal_check(self.app.chz.client, codes, criteria, progress, self.stop_flag, pg=pg)
+            wd_sync_from_chz(self.app.chz.client, pg, progress, self.stop_flag)
             check.number, check.number_note = wd_next_number(pg)
             return check
 
@@ -28656,6 +28851,8 @@ class MainApp:
         self.sidebar.set_active(key)
         if key == "scan" and "scan" in self._built:
             self.root.after_idle(self._built["scan"].focus_entry)
+        if key == "withdraw" and "withdraw" in self._built:
+            self.root.after_idle(self._built["withdraw"].sync_number)
 
     def set_badge(self, tab, count: int) -> None:
         key = self.page_key(tab)
@@ -30410,9 +30607,10 @@ def run_selftest(args: List[str]) -> int:
         old = wd_statement_view({"codes": 3, "units": 12, "number": "2"})
         if old["has_lines"] or (old["packs"], old["units"], old["codes"]) != (0, 12, 3):
             raise RuntimeError(f"выписка без позиций неверна: {old}")
-        saved = WD_JOURNAL_FILE, WD_COUNTER_FILE
+        saved = WD_JOURNAL_FILE, WD_COUNTER_FILE, WD_CHZ_NUMBERS_FILE
         globals()["WD_JOURNAL_FILE"] = Path(tmp) / "withdrawals.jsonl"
         globals()["WD_COUNTER_FILE"] = Path(tmp) / "withdraw_numbers.json"
+        globals()["WD_CHZ_NUMBERS_FILE"] = Path(tmp) / "withdraw_chz_numbers.json"
         try:
             empty, _note = wd_next_number("beer")
             wd_counter_set("beer", 4, "проверка")
@@ -30450,9 +30648,58 @@ def run_selftest(args: List[str]) -> int:
             finally:
                 globals()["WD_JOURNAL_FILE"] = keep
         finally:
-            globals()["WD_JOURNAL_FILE"], globals()["WD_COUNTER_FILE"] = saved
+            globals()["WD_JOURNAL_FILE"], globals()["WD_COUNTER_FILE"], globals()["WD_CHZ_NUMBERS_FILE"] = saved
         if (empty, number, other) != (None, 5, None):
             raise RuntimeError(f"счётчик номеров неверен: {empty}, {number}, {other}")
+        if wd_doc_primary_number({"number": "00bec0ce-000b-0ad0-a000-a0ef000000c0",
+                                  "body": {"document_number": "12"}}) != 12:
+            raise RuntimeError("номер первичного документа взят не из тела")
+        if wd_doc_primary_number({"number": "12", "body": {}}) is not None:
+            raise RuntimeError("номер документа Честного знака принят за номер первичного документа")
+        if wd_doc_primary_number({"content": "{\"document_number\": \"8\"}"}) != 8:
+            raise RuntimeError("номер из строки content не прочитан")
+        if wd_doc_primary_number({"body": "<primary_document_number>4</primary_document_number>"}) != 4:
+            raise RuntimeError("номер из XML не прочитан")
+
+        class FakeWithdrawDocs:
+            def __init__(self):
+                self.opened = []
+
+            def document_list(self, date_from, date_to, pg, limit=1000, doc_type=""):
+                if pg != "beer" or doc_type != "LK_RECEIPT":
+                    return []
+                return [{"number": "beer-doc-12", "type": "LK_RECEIPT", "status": "CHECKED_OK"},
+                        {"number": "water-should-not", "type": "LK_RECEIPT", "status": "CHECKED_OK"}]
+
+            def document_content(self, doc_id, pg):
+                self.opened.append(doc_id)
+                if doc_id == "beer-doc-12":
+                    return {"body": {"document_number": "12"}}
+                return {"body": {"document_number": "3"}}
+
+        fake = FakeWithdrawDocs()
+        saved_sync = WD_JOURNAL_FILE, WD_COUNTER_FILE, WD_CHZ_NUMBERS_FILE
+        globals()["WD_JOURNAL_FILE"] = Path(tmp) / "withdrawals-sync.jsonl"
+        globals()["WD_COUNTER_FILE"] = Path(tmp) / "withdraw-sync.json"
+        globals()["WD_CHZ_NUMBERS_FILE"] = Path(tmp) / "withdraw-chz-sync.json"
+        try:
+            wd_counter_set("beer", 4, "проверка")
+            wd_counter_set("water", 1, "проверка")
+            last = wd_sync_from_chz(fake, "beer")
+            if last != 12 or wd_counter_last("beer") != 12 or wd_next_number("beer")[0] != 13:
+                raise RuntimeError(f"сверка с Честным знаком не подняла номер пива: {last}")
+            if wd_counter_last("water") != 1:
+                raise RuntimeError("сверка пива сбила номер воды")
+            opened = len(fake.opened)
+            wd_sync_from_chz(fake, "beer")
+            if len(fake.opened) != opened:
+                raise RuntimeError("повторная сверка снова открыла уже прочитанные документы")
+            wd_counter_set("beer", 20, "проверка")
+            wd_sync_from_chz(fake, "beer")
+            if wd_counter_last("beer") != 20:
+                raise RuntimeError("сверка уменьшила уже записанный номер")
+        finally:
+            globals()["WD_JOURNAL_FILE"], globals()["WD_COUNTER_FILE"], globals()["WD_CHZ_NUMBERS_FILE"] = saved_sync
         if chz_may_resend(ChzError("signature invalid", status=400)) is not True:
             raise RuntimeError("явно отклонённый документ нельзя отправить другим способом")
         if any(chz_may_resend(err) for err in (
