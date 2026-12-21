@@ -559,10 +559,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.32"
+APP_VERSION = "4.9.33"
 WHATS_NEW = (
-    "В настройках четыре новые темы: Бумага, Море, Ночь и Лес.",
-    "Светлая, Тёмная и «Как в Windows» на месте. Тема применяется сразу.",
+    "В «Выводе из оборота» у каждой товарной группы свой номер, свой список документов и своё имя файла.",
+    "Счёт уже отправленных документов пива не сбрасывается. Папку для сохранения по-прежнему выбираете сами.",
 )
 
 if IS_FROZEN:
@@ -26565,8 +26565,8 @@ def _wd_int(number: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
-def wd_journal(limit: int = 300) -> List[Dict[str, Any]]:
-    """Журнал отправленных программой документов (новые сверху)."""
+def wd_journal(limit: int = 300, pg: str = "") -> List[Dict[str, Any]]:
+    """Журнал отправленных программой документов (новые сверху). pg — только эта товарная группа."""
     out: List[Dict[str, Any]] = []
     try:
         with open(WD_JOURNAL_FILE, encoding="utf-8") as f:
@@ -26582,7 +26582,16 @@ def wd_journal(limit: int = 300) -> List[Dict[str, Any]]:
         last[rec.get("doc_id") or json.dumps(rec, sort_keys=True)] = {**last.get(rec.get("doc_id", ""), {}), **rec}
     rows = sorted(last.values(), key=lambda r: (r.get("sent_at", ""), _wd_int(str(r.get("number", ""))) or 0),
                   reverse=True)
+    if pg:
+        rows = [r for r in rows if str(r.get("pg") or "") == pg]
     return rows[:limit]
+
+
+def wd_file_slug(pg: str) -> str:
+    """Короткое имя группы для файла: без пробелов, чтобы выписки разных групп не затирали друг друга."""
+    name = dict(CHZ_PRODUCT_GROUPS).get(pg, pg or "группа")
+    slug = re.sub(r"[^\w.-]+", "_", str(name), flags=re.U).strip("_")
+    return slug or "группа"
 
 
 def wd_positions(items: Sequence["WdItem"]) -> List[Dict[str, Any]]:
@@ -26681,7 +26690,7 @@ def wd_counter_last(pg: str) -> Optional[int]:
     rec = _wd_counters().get(pg)
     if isinstance(rec, dict) and isinstance(rec.get("last"), int):
         return rec["last"]
-    nums = [_wd_int(str(r.get("number", ""))) for r in wd_journal(1000) if r.get("pg") == pg and r.get("doc_id")]
+    nums = [_wd_int(str(r.get("number", ""))) for r in wd_journal(1000, pg) if r.get("doc_id")]
     nums = [n for n in nums if n is not None]
     return max(nums) if nums else None
 
@@ -26765,11 +26774,17 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
     out: List[WdSent] = []
     groups = check.by_pg()
     fias_key = getattr(client, "_wd_fias_key", "fias_id")      # какое имя поля ФИАС Честный знак принял
+    wanted = check.pg
     for i, (pg, items) in enumerate(groups.items()):
-        number = str(p.number + i)
+        name = dict(CHZ_PRODUCT_GROUPS).get(pg, pg)
+        if wanted and pg != wanted:
+            sent = WdSent(pg, "", len(items), sum(max(0, it.units) for it in items))
+            sent.error = f"группа «{name}» не совпадает с выбранной — документ не отправлен"
+            out.append(sent)
+            continue
+        number = str(p.number if wanted else p.number + i)
         sent = WdSent(pg, number, len(items), sum(max(0, it.units) for it in items))
         out.append(sent)
-        name = dict(CHZ_PRODUCT_GROUPS).get(pg, pg)
         codes = [it.cis for it in items if it.ok and it.cis]   # вычеркнутые в документ не попадают
         try:
             say(-1.0, f"«{name}»: подписываю документ №{number} ({len(codes)} кодов)…")
@@ -26863,6 +26878,7 @@ def write_withdrawal_positions_xlsx(path: str, check: WdCheck, p: WdParams) -> N
     info = wb.create_sheet("Сведения")
     info.append(["Параметр", "Значение"])
     for line in (
+            ["Группа", dict(CHZ_PRODUCT_GROUPS).get(check.pg, check.pg) or "—"],
             ["Причина", _wd_reason_text(p)],
             ["Дата вывода", _ru_date(p.action_date)],
             ["Первичный документ", p.doc_name],
@@ -26980,9 +26996,11 @@ def _write_positions_pdf(path: str, title: str, intro: str, rows: List[Dict[str,
 def write_withdrawal_positions_pdf(path: str, check: WdCheck, p: WdParams) -> None:
     """Лист A4: какие позиции выводятся из оборота и сколько в них упаковок и штук."""
     rows = wd_positions(check.items)
+    group = dict(CHZ_PRODUCT_GROUPS).get(check.pg, check.pg)
+    head = f"Группа: {group}. " if group else ""
     _write_positions_pdf(
         path, "Позиции к выводу из оборота",
-        f"Причина: {_wd_reason_text(p)}. Дата вывода: {_ru_date(p.action_date)}. "
+        f"{head}Причина: {_wd_reason_text(p)}. Дата вывода: {_ru_date(p.action_date)}. "
         f"Документ «{p.doc_name}» №{p.number} от {_ru_date(p.doc_date)}.",
         rows, sum(r["packs"] for r in rows), sum(r["units"] for r in rows), sum(r["codes"] for r in rows))
 
@@ -27152,6 +27170,8 @@ class WithdrawTab(ttk.Frame):
         f2 = ttk.Frame(nb)
         self.page_journal = f2
         nb.add(f2, text="Отправленные документы")
+        self.lbl_journal = ttk.Label(f2, text="", style="Muted.TLabel", padding=(2, 4))
+        self.lbl_journal.pack(fill="x")
         jb = ttk.Frame(f2, padding=(0, 4))
         jb.pack(fill="x")
         ttk.Button(jb, text="Обновить статусы из ЧЗ", command=self.update_statuses).pack(side="left")
@@ -27201,6 +27221,7 @@ class WithdrawTab(ttk.Frame):
         self.lbl_positions.configure(text="")
         self.lbl_summary.configure(text="Группа сменилась — проверьте коды заново.")
         self.load_number()
+        self.refresh_journal()
 
     def load_number(self):
         """Номер по счётчику выбранной группы (без запросов в ЧЗ)."""
@@ -27708,7 +27729,7 @@ class WithdrawTab(ttk.Frame):
             return
         path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".xlsx",
                                             filetypes=[("Excel", "*.xlsx")],
-                                            initialfile=f"сверка_вывода_{datetime.now():%Y-%m-%d_%H%M}.xlsx",
+                                            initialfile=f"сверка_вывода_{wd_file_slug(self.check.pg or self._pg())}_{datetime.now():%Y-%m-%d_%H%M}.xlsx",
                                             initialdir=self.last_dir or None)
         if not path:
             return
@@ -27732,12 +27753,12 @@ class WithdrawTab(ttk.Frame):
             if kind == "pdf":
                 path = filedialog.asksaveasfilename(
                     parent=owner, defaultextension=".pdf", filetypes=[("PDF", "*.pdf")],
-                    initialfile=f"позиции_вывода_{datetime.now():%Y-%m-%d_%H%M}.pdf",
+                    initialfile=f"позиции_вывода_{wd_file_slug(self.check.pg or self._pg())}_{datetime.now():%Y-%m-%d_%H%M}.pdf",
                     initialdir=self.last_dir or None)
             else:
                 path = filedialog.asksaveasfilename(
                     parent=owner, defaultextension=".xlsx", filetypes=[("Excel", "*.xlsx")],
-                    initialfile=f"позиции_вывода_{datetime.now():%Y-%m-%d_%H%M}.xlsx",
+                    initialfile=f"позиции_вывода_{wd_file_slug(self.check.pg or self._pg())}_{datetime.now():%Y-%m-%d_%H%M}.xlsx",
                     initialdir=self.last_dir or None)
         finally:
             try:
@@ -27798,8 +27819,13 @@ class WithdrawTab(ttk.Frame):
             self._following = False
 
     def refresh_journal(self):
-        rows = wd_journal()
+        pg = self._pg()
+        name = dict(CHZ_PRODUCT_GROUPS).get(pg, pg)
+        rows = wd_journal(pg=pg)
         self._journal_rows = rows
+        if hasattr(self, "lbl_journal"):
+            self.lbl_journal.configure(
+                text=f"Документы группы «{name}»: {len(rows)}. Номер и список у каждой группы свои.")
         tree = self.jtree
         tree.delete(*tree.get_children())
         for i, r in enumerate(rows):
@@ -27815,7 +27841,7 @@ class WithdrawTab(ttk.Frame):
     def update_statuses(self):
         rows = [r for r in self._journal_rows if r.get("doc_id") and r.get("status") not in CHZ_DOC_FINAL]
         if not rows:
-            self.status.configure(text="Все документы уже обработаны.")
+            self.status.configure(text="У выбранной группы все документы уже обработаны.")
             return
 
         def work(progress):
@@ -27872,7 +27898,7 @@ class WithdrawTab(ttk.Frame):
         sent = str(rec.get("sent_at") or "")[:10].replace("-", "") or datetime.now().strftime("%Y%m%d")
         path = filedialog.asksaveasfilename(
             parent=self.root, defaultextension=".pdf", filetypes=[("PDF", "*.pdf")],
-            initialfile=f"выписка_вывода_{number}_{sent}.pdf",
+            initialfile=f"выписка_вывода_{wd_file_slug(str(rec.get('pg') or ''))}_{number}_{sent}.pdf",
             initialdir=self.last_dir or None)
         if not path:
             return
@@ -27897,6 +27923,7 @@ class WithdrawTab(ttk.Frame):
             self.reason_var.set(label)
         self._set_pg(str(s.get("pg") or ""))
         self.load_number()
+        self.refresh_journal()
         for key, var in (("fias", self.fias_var), ("kpp", self.kpp_var), ("doc_name", self.doc_name_var)):
             if str(s.get(key) or "").strip():
                 var.set(str(s[key]))
@@ -30393,6 +30420,20 @@ def run_selftest(args: List[str]) -> int:
             other, _note = wd_next_number("water")
             _wd_journal_add({"doc_id": "selftest-wd", "pg": "beer", "number": "5", "status": "CHECKED_OK",
                              "positions": pos})
+            _wd_journal_add({"doc_id": "selftest-water", "pg": "water", "number": "1", "status": "CHECKED_OK"})
+            beer_rows = wd_journal(pg="beer")
+            water_rows = wd_journal(pg="water")
+            if (not any(r.get("doc_id") == "selftest-wd" for r in beer_rows)
+                    or any(r.get("pg") != "beer" for r in beer_rows)
+                    or not any(r.get("doc_id") == "selftest-water" for r in water_rows)
+                    or any(r.get("pg") != "water" for r in water_rows)):
+                raise RuntimeError("журнал вывода смешал товарные группы")
+            if wd_counter_last("beer") != 4 or wd_next_number("beer")[0] != 5:
+                raise RuntimeError("счёт пива сбился после документа другой группы")
+            if wd_next_number("water")[0] != 2:
+                raise RuntimeError("номер воды не пошёл от своего документа")
+            if "вод" not in wd_file_slug("water").lower() or wd_file_slug("beer") == wd_file_slug("water"):
+                raise RuntimeError(f"имя файла не отличает группу: {wd_file_slug('beer')}, {wd_file_slug('water')}")
             wrote = wd_written_off().get(("beer", gtu), {})
             if wrote.get("units") != 6:
                 raise RuntimeError(f"списание по журналу не сошлось: {wrote}")
