@@ -1,0 +1,11 @@
+# Облачная база ходит в Google через стандартную библиотеку Python.
+# Отдельный пакет для входа Google не нужен.
+# Остальные библиотеки программа ставит сама при первом запуске, если их нет.
+openpyxl
+Pillow
+PyMuPDF
+zxing-cpp
+qrcode
+reportlab
+python-docx
+tkinterdnd2
