@@ -559,10 +559,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.34"
+APP_VERSION = "4.9.35"
 WHATS_NEW = (
-    "Номер «Вывода из оборота» сверяется с документами в Честном знаке, поэтому несколько компьютеров видят один счёт.",
-    "Уже записанный номер не уменьшается. Без входа в Честный знак остаётся номер этого компьютера, а отправка без сверки не идёт.",
+    "«Статусы ЧЗ» проверяют содержимое упаковок и больше чем для 20 000 кодов.",
+    "Запрос в Честный знак по-прежнему не больше 500 кодов. «Стоп» останавливает проверку, уже полученные статусы остаются.",
 )
 
 if IS_FROZEN:
@@ -10172,8 +10172,9 @@ def chz_lookup(client: ChzClient, checks: List[CodeCheck],
     return out
 
 
-CHZ_CONTENT_LIMIT = 20000      # сколько вложений упаковок спрашивать за одну проверку, не больше
+CHZ_CONTENT_LIMIT = 0          # 0 — без потолка по числу вложений; запросы всё равно пачками CHZ_BATCH
 CHZ_CONTENT_DEPTH = 3          # паллета → короб → упаковка → товар
+CHZ_CONTENT_RAM_MB = 350       # если свободной памяти меньше, содержимое дальше не спрашиваем
 
 
 def _sscc_alternative(code: str) -> str:
@@ -10190,8 +10191,9 @@ class PackageContents:
     """Содержимое упаковок по данным ГИС МТ."""
     tree: Dict[str, List[str]] = field(default_factory=dict)     # код упаковки → коды вложений
     infos: Dict[str, ChzInfo] = field(default_factory=dict)      # сведения о вложениях
-    truncated: bool = False                                      # упёрлись в предел CHZ_CONTENT_LIMIT
+    truncated: bool = False                                      # проверка содержимого не дошла до конца
     stopped: bool = False
+    low_memory: bool = False                                     # остановились, потому что мало памяти
 
     def count(self, code: str) -> int:
         """Сколько кодов внутри упаковки (на всех уровнях)."""
@@ -10210,7 +10212,8 @@ def chz_package_contents(client: ChzClient, roots: Sequence[ChzInfo],
                          progress: Optional[Callable[[float, str], None]] = None,
                          stop: Optional[threading.Event] = None, depth: int = CHZ_CONTENT_DEPTH,
                          limit: int = CHZ_CONTENT_LIMIT) -> PackageContents:
-    """Что внутри упаковок (паллет, коробов, групповых упаковок): коды вложений и их сведения, по уровням."""
+    """Что внутри упаковок (паллет, коробов, групповых упаковок): коды вложений и их сведения, по уровням.
+    limit 0 — спрашивать все вложения. Один запрос к Честному знаку по-прежнему не больше CHZ_BATCH кодов."""
     res = PackageContents()
     level = [(package_key(info), info) for info in roots if info.found and info.child_codes]
     for depth_i in range(depth):
@@ -10222,33 +10225,53 @@ def chz_package_contents(client: ChzClient, roots: Sequence[ChzInfo],
             need += [c for c in info.child_codes if c not in res.infos and c not in need]
         if not need:
             break
-        room = limit - len(res.infos)
-        if room <= 0:
-            res.truncated = True
-            break
-        if len(need) > room:
-            need, res.truncated = need[:room], True
-        if stop is not None and stop.is_set():
-            res.stopped = True
-            break
+        if limit:
+            room = limit - len(res.infos)
+            if room <= 0:
+                res.truncated = True
+                break
+            if len(need) > room:
+                need, res.truncated = need[:room], True
+        records: Dict[str, Dict[str, Any]] = {}
+        asked: List[str] = []
+        for start in range(0, len(need), CHZ_BATCH):
+            if available_ram_mb() < CHZ_CONTENT_RAM_MB:
+                res.truncated = True
+                res.low_memory = True
+                break
+            if stop is not None and stop.is_set():
+                res.stopped = True
+                break
+            chunk = need[start:start + CHZ_BATCH]
 
-        def prog(frac, text, _d=depth_i, _n=len(need)):
-            if progress is not None:
-                progress(frac, f"Содержимое упаковок (уровень {_d + 1}): {text.split(': ', 1)[-1]}")
+            def prog(frac, text, _d=depth_i, _s=start, _n=len(need)):
+                if progress is not None:
+                    done_n = min(_n, _s + int(frac * CHZ_BATCH))
+                    progress(done_n / max(1, _n),
+                             f"Содержимое упаковок (уровень {_d + 1}): {done_n} из {_n}…")
 
-        records = client.cises_info(need, prog, stop)
-        retry = {c: alt for c in need if not _record_found(records.get(c)) for alt in [_sscc_alternative(c)] if alt}
-        if retry and not (stop is not None and stop.is_set()):
-            more = client.cises_info(list(retry.values()), None, stop)
+            records.update(client.cises_info(chunk, prog, stop) or {})
+            asked.extend(chunk)
+            if stop is not None and stop.is_set():
+                res.stopped = True
+                break
+        retry = {c: alt for c in asked if not _record_found(records.get(c)) for alt in [_sscc_alternative(c)] if alt}
+        if retry and not res.stopped and not res.low_memory:
+            alts = list(retry.values())
+            more: Dict[str, Dict[str, Any]] = {}
+            for start in range(0, len(alts), CHZ_BATCH):
+                if stop is not None and stop.is_set():
+                    res.stopped = True
+                    break
+                more.update(client.cises_info(alts[start:start + CHZ_BATCH], None, stop) or {})
             for c, alt in retry.items():
                 if _record_found(more.get(alt)):
                     records[c] = more[alt]
-        for c in need:
+        for c in asked:
             res.infos[c] = ChzInfo.from_record(c, records.get(c))
-        if stop is not None and stop.is_set():
-            res.stopped = True
+        if res.stopped or res.low_memory:
             break
-        level = [(c, res.infos[c]) for c in need if res.infos[c].found and res.infos[c].child_codes]
+        level = [(c, res.infos[c]) for c in asked if res.infos[c].found and res.infos[c].child_codes]
     return res
 
 
@@ -16954,6 +16977,7 @@ class GisTab(ttk.Frame):
         self._rows: Dict[str, Tuple[ListEntry, CodeCheck, Optional[ChzInfo], str, str]] = {}   # строка таблицы
         self._order: List[str] = []                                                            # порядок строк
         self.contents_var = tk.StringVar(value=self.CONTENTS_DEPTH[1][1])
+        self._show_gen = 0
         self._build()
 
     def _build(self):
@@ -17131,6 +17155,8 @@ class GisTab(ttk.Frame):
         self.set_entries(entries, label)
 
     def clear(self):
+        self._show_gen += 1
+        self._after_draw = ""
         self.entries = None
         self.txt.delete("1.0", "end")
         self.results, self.view = [], []
@@ -17160,17 +17186,16 @@ class GisTab(ttk.Frame):
         if not entries:
             self.status.configure(text="Вставьте коды (по одному в строке) или откройте файл.")
             return
-        checks = [check_code(e.raw) for e in entries]
-        to_send = [c for c in checks if chz_candidates(c)]
-        if not to_send:
-            self.status.configure(text="Среди строк нет кодов маркировки, SSCC и КИТУ — проверять в Честном знаке нечего.")
-            return
         self.stop_flag.clear()
         t0 = time.time()
         depth = self._contents_depth()
         want_contents = depth > 0
 
         def work(progress):
+            checks = [check_code(e.raw) for e in entries]
+            to_send = [c for c in checks if chz_candidates(c)]
+            if not to_send:
+                return None, None, checks
             client = self.app.chz.client
             infos = chz_lookup(client, to_send, progress, self.stop_flag)
             contents = None
@@ -17178,11 +17203,14 @@ class GisTab(ttk.Frame):
                 roots = [i for i in infos.values() if i.found and i.child_codes]
                 if roots:
                     contents = chz_package_contents(client, roots, progress, self.stop_flag, depth=depth)
-            return infos, contents
+            return infos, contents, checks
 
         def done(result):
-            infos, contents = result
-            self._set_busy(False)
+            infos, contents, checks = result
+            if infos is None:
+                self._set_busy(False)
+                self.status.configure(text="Среди строк нет кодов маркировки, SSCC и КИТУ — проверять в Честном знаке нечего.")
+                return
             self.owner_inn = self.app.chz.client.inn
             journal_note = self._journal(infos)
             if contents is not None:
@@ -17199,7 +17227,6 @@ class GisTab(ttk.Frame):
                     level, text = "error", "; ".join(c.errors) + (f"; {text}" if info is not None else "")
                 row = (e, c, info, level, text)
                 self.results.append(self._annotate(row, package_key(info)) if info is not None else row)
-            self.apply_filter()
             self._summary()
             stopped = " (остановлено)" if self.stop_flag.is_set() else ""
             extra = ""
@@ -17207,11 +17234,15 @@ class GisTab(ttk.Frame):
                 extra = {1: " Показаны прямые вложения (у паллеты — короба, внутрь коробов не заходили).",
                          2: " Показаны два уровня вложений.",
                          }.get(depth, " Содержимое паллет и коробов — под ними (стрелка слева от строки).")
-                if contents is not None and contents.truncated:
-                    extra += f" Показаны первые {CHZ_CONTENT_LIMIT} вложений."
-            self.status.configure(text=f"Проверено в Честном знаке за {time.time() - t0:.1f} с{stopped}. "
-                                       "Двойной щелчок — подробности, правая кнопка — копирование." + extra
-                                       + ((" " + journal_note) if journal_note else ""))
+                if contents is not None and contents.low_memory:
+                    extra += " Содержимое дальше не спрашивали: мало свободной памяти. Уже полученные статусы на месте."
+                elif contents is not None and contents.truncated:
+                    extra += " Проверка содержимого не закончена. Уже полученные статусы на месте."
+            done_text = (f"Проверено в Честном знаке за {time.time() - t0:.1f} с{stopped}. "
+                         "Двойной щелчок — подробности, правая кнопка — копирование." + extra
+                         + ((" " + journal_note) if journal_note else ""))
+            self._after_draw = done_text
+            self.apply_filter()
 
         def failed(exc):
             self._set_busy(False)
@@ -17262,8 +17293,13 @@ class GisTab(ttk.Frame):
             for code in codes:
                 info = data.infos.get(code)
                 if info is None:
-                    level, text = "warn", ("не проверен: проверка остановлена" if data.stopped else
-                                           f"не проверен: больше {CHZ_CONTENT_LIMIT} вложений")
+                    if data.stopped:
+                        why = "не проверен: проверка остановлена"
+                    elif data.low_memory:
+                        why = "не проверен: мало свободной памяти"
+                    else:
+                        why = "не проверен: проверка содержимого не закончена"
+                    level, text = "warn", why
                 else:
                     level, text = chz_verdict(info, [self.owner_inn])
                 self._base_level[code] = level
@@ -17368,6 +17404,8 @@ class GisTab(ttk.Frame):
         self.show([i for i, row in enumerate(self.results) if self._match(row, kind)])
 
     def show(self, idxs):
+        self._show_gen += 1
+        gen = self._show_gen
         t = self.tree
         children = t.get_children()
         if children:
@@ -17375,16 +17413,36 @@ class GisTab(ttk.Frame):
         self._rows, self._order = {}, []
         first = sum(len(self.contents.get(package_key(self.results[i][2]), [])) for i in idxs
                     if self.results[i][2] is not None)
-        open_top = first <= 300               # небольшие паллеты раскрыты сразу, большие — по стрелке
-        for pos, i in enumerate(idxs, 1):
+        self._draw_open = first <= 300               # небольшие паллеты раскрыты сразу, большие — по стрелке
+        self._draw_idxs = list(idxs)
+        self._draw_pos = 0
+        self.view = list(idxs)
+        self._draw_chunk(gen)
+
+    def _draw_chunk(self, gen: int) -> None:
+        if gen != self._show_gen:
+            return
+        end = min(self._draw_pos + 250, len(self._draw_idxs))
+        for pos in range(self._draw_pos, end):
+            i = self._draw_idxs[pos]
             row = self.results[i]
             info = row[2]
             key = package_key(info) if info is not None else ""
             has = bool(key and self.contents.get(key))
-            self._insert("", str(i), row, str(pos), c_text=None, open_=has and open_top)
+            self._insert("", str(i), row, str(pos + 1), c_text=None, open_=has and self._draw_open)
             if has:
                 self._insert_contents(str(i), key, {key})
-        self.view = list(idxs)
+        self._draw_pos = end
+        if end < len(self._draw_idxs):
+            self.status.configure(text=f"Показываю таблицу: {end} из {len(self._draw_idxs)}…")
+            self.after(1, lambda: self._draw_chunk(gen))
+            return
+        if self.busy:
+            self._set_busy(False)
+        text = getattr(self, "_after_draw", "")
+        if text:
+            self.status.configure(text=text)
+            self._after_draw = ""
 
     def _insert(self, parent: str, iid: str, row, num: str, c_text: Optional[str], open_: bool = False) -> None:
         e, c, info, level, text = row
@@ -17533,6 +17591,9 @@ class GisTab(ttk.Frame):
     def save_xlsx(self):
         if not self.view:
             self.status.configure(text="Таблица пуста.")
+            return
+        if self._draw_pos < len(getattr(self, "_draw_idxs", [])):
+            self.status.configure(text="Таблица ещё заполняется. Подождите и сохраните снова.")
             return
         path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".xlsx",
                                             filetypes=[("Excel", "*.xlsx")],
@@ -30765,6 +30826,45 @@ def run_selftest(args: List[str]) -> int:
     step("зависшие документы и ответ Telegram-бота", pending_and_bot)
     step("сроки годности: коды на балансе (имитация ЧЗ)", expiry_check)
     step("вывод из оборота: проверка, нумерация, документ (имитация ЧЗ)", withdraw_check)
+
+    def gis_contents_over_limit():
+        if CHZ_BATCH > 1000:
+            raise RuntimeError(f"пачка запроса больше того, что принимает Честный знак: {CHZ_BATCH}")
+        kids = [f"01{'0'*14}21k{i:05d}" for i in range(20050)]
+        pack = "00146231086900547916"
+
+        class FakeGis:
+            def __init__(self):
+                self.calls = []
+
+            def cises_info(self, codes, progress=None, stop=None):
+                self.calls.append(len(codes))
+                if stop is not None and stop.is_set():
+                    return {}
+                out = {}
+                for code in codes:
+                    out[code] = {"cisInfo": {"cis": code, "status": "INTRODUCED", "ownerInn": "7700123456",
+                                             "child": []}}
+                return out
+
+        root = ChzInfo.from_record(pack, {"cisInfo": {"cis": pack, "status": "INTRODUCED", "child": kids}})
+        fake = FakeGis()
+        got = chz_package_contents(fake, [root], depth=1)
+        if got.truncated or len(got.infos) != 20050:
+            raise RuntimeError(f"содержимое обрезалось на {len(got.infos)} из 20050")
+        if any(n > CHZ_BATCH for n in fake.calls):
+            raise RuntimeError(f"в одном запросе оказалось больше {CHZ_BATCH} кодов: {fake.calls[:5]}")
+        stop = threading.Event()
+        stop.set()
+        stopped = chz_package_contents(FakeGis(), [root], stop=stop, depth=1)
+        if not stopped.stopped or stopped.infos:
+            raise RuntimeError("Стоп не остановил проверку содержимого")
+        old = chz_package_contents(FakeGis(), [root], depth=1, limit=20000)
+        if not old.truncated or len(old.infos) != 20000:
+            raise RuntimeError("явный предел перестал обрезать проверку")
+        return "20050 вложений проверены, пачка не больше 500, Стоп работает"
+
+    step("статусы ЧЗ: содержимое больше 20 000", gis_contents_over_limit)
     step("сканер: снимок с телефона (глубокий поиск)", photo_scan)
     step("битый DataMatrix по фото: восстановление", dm_repair_check)
     step("оформление: палитры тем", theme_palettes)
