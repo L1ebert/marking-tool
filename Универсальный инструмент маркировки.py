@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.55"
+APP_VERSION = "4.9.56"
 WHATS_NEW = (
+    "Выписка по выводу показывает товары и GTIN по содержимому КИТУ, включая смешанные короба.",
     "«Вывод из оборота» показывает состав упаковок и сверяет статусы вложений после успешной обработки.",
     "Для пива номер вывода продолжается с последнего успешного документа по дате ЧЗ. Занятые номера пропускаются.",
     "«Вывод из оборота» учитывает номер первичного документа в строках товаров при сверке с ЧЗ.",
@@ -26831,6 +26832,7 @@ class WdItem:
     covered_by: str = ""           # уже внутри другого кода из списка
     contents: List[str] = field(default_factory=list)   # только штучные коды
     incomplete: bool = False
+    contents_by_product: Counter = field(default_factory=Counter)
 
     @property
     def kind_ru(self) -> str:
@@ -27026,6 +27028,7 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
             for child in item.contents:
                 inside_of.setdefault(_cis_alias(child), item.cis)
     boxes = [i for i in res.items if i.ok and i.units == -1]
+    unit_meta = {i.cis: (i.gtin, i.product) for i in res.items if i.kind == "UNIT" and i.cis} if boxes else {}
     for n, box in enumerate(boxes):
         if stop is not None and stop.is_set():
             res.stopped = True
@@ -27054,6 +27057,9 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
                 if kind in ("UNIT", "LEVEL0"):
                     units += 1
                     box.contents.append(child)
+                    if child_info.found and child_info.cis == child:
+                        old_gtin, old_name = unit_meta.get(child, ("", ""))
+                        unit_meta[child] = (child_info.gtin or old_gtin, child_info.product or old_name)
                 elif kind in ("GROUP", "LEVEL1"):
                     units += len(child_info.child_codes) or int(child_info.children or 0)
                     box.contents.extend(child_info.child_codes)
@@ -27069,6 +27075,11 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
         box.contents = list(dict.fromkeys(box.contents))
         box.incomplete |= bool(level) or not units or units != len(box.contents)
         box.units = units
+    if boxes:
+        _wd_resolve_products(client, boxes, unit_meta, say, stop)
+        if stop is not None and stop.is_set():
+            res.stopped = True
+            return res
     for item in res.items:                   # вложенные коды учитываем один раз
         owner = inside_of.get(_cis_alias(item.cis)) if item.cis else None
         if item.ok and owner and owner != item.cis:
@@ -27273,27 +27284,134 @@ def wd_file_slug(pg: str) -> str:
     return slug or "группа"
 
 
+def _wd_unit_gtin(code):
+    match = re.match(r"^01([0-9]{14})21", code)
+    if match and gs1_check_digit(match[1][:-1]) == match[1][-1]:
+        return match[1]
+    return ""
+
+
+def _wd_resolve_products(client, boxes, meta, say, stop=None):
+    """Для вложенных групп запрашиваем штучные коды, которых не было в ответах по коробам."""
+    missing = list(dict.fromkeys(c for box in boxes for c in box.contents if c not in meta))
+    for start in range(0, len(missing), CHZ_BATCH):
+        if stop is not None and stop.is_set():
+            return
+        say(start / len(missing), f"Определяю товары внутри КИТУ · {start} из {len(missing)}…")
+        chunk = missing[start:start + CHZ_BATCH]
+        records = client.cises_info(chunk, None, stop)
+        for code in chunk:
+            info = ChzInfo.from_record(code, records.get(code))
+            if info.found and info.cis == code:
+                meta[code] = info.gtin, info.product
+    names = {}
+    for code, (gtin, label) in meta.items():
+        key = gtin or _wd_unit_gtin(code)
+        if key and label:
+            names.setdefault(key, label)
+    for box in boxes:
+        counts = Counter()
+        for code in box.contents:
+            gtin, label = meta.get(code, ("", ""))
+            gtin = gtin or _wd_unit_gtin(code)
+            counts[gtin, label or names.get(gtin, "")] += 1
+        if box.units > len(box.contents):
+            counts["", ""] += box.units - len(box.contents)
+        box.contents_by_product = counts
+        if len(counts) == 1:
+            gtin, label = next(iter(counts))
+            box.gtin, box.product = gtin, label or "Название не получено из ЧЗ"
+        elif counts:
+            box.gtin, box.product = "", "Смешанная КИТУ"
+
+
 def wd_positions(items: Sequence["WdItem"]) -> List[Dict[str, Any]]:
-    """Коды, которые пойдут в документ, сгруппированные по товару: сколько кодов и сколько штук выбудет."""
-    buckets: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    """Штуки относим к GTIN вложений. Общий код смешанной КИТУ учитываем один раз."""
+    buckets = {}
+
+    def position(gtin, product, shared=False):
+        key = (gtin, "" if gtin else product, shared)
+        row = buckets.setdefault(key, {"gtin": gtin, "product": product or "—", "codes": 0,
+                                       "units": 0, "pieces": 0, "packs": 0, "boxes": 0})
+        if shared:
+            row["shared"] = True
+        if product and row["product"] in ("—", "Название не получено из ЧЗ"):
+            row["product"] = product
+        return row
+
     for it in items:
         if not it.ok:
             continue
-        key = (it.gtin or "", it.product or "")
-        row = buckets.get(key)
-        if row is None:
-            row = {"gtin": it.gtin or "", "product": it.product or "—", "codes": 0, "units": 0,
-                   "pieces": 0, "packs": 0, "boxes": 0}
-            buckets[key] = row
+        if it.contents_by_product:
+            parts = {}
+            for (gtin, product), count in it.contents_by_product.items():
+                target = position(gtin, product or "Название не получено из ЧЗ")
+                target["units"] += count
+                parts[(gtin, "" if gtin else target["product"])] = target
+            if len(parts) == 1:
+                row = next(iter(parts.values()))
+            else:
+                row = position("", "Смешанные КИТУ (штуки учтены по товарам)", True)
+        else:
+            row = position(it.gtin or (_wd_unit_gtin(it.cis) if it.kind == "UNIT" else ""), it.product or "")
+            row["units"] += max(0, it.units)
         row["codes"] += 1
-        row["units"] += max(0, it.units)
         if it.kind == "UNIT":
             row["pieces"] += 1
         elif it.kind in ("GROUP", "LEVEL1"):
             row["packs"] += 1
         else:
             row["boxes"] += 1
-    return sorted(buckets.values(), key=lambda r: ((r["product"] or "").lower(), r["gtin"]))
+    return sorted(buckets.values(), key=lambda r: (bool(r.get("shared")), r["product"].lower(), r["gtin"]))
+
+
+def _wd_product_count(rows):
+    return sum(not row.get("shared") for row in rows)
+
+
+def _wd_missing_box_row(rec):
+    """У 4.9.55 общий снимок для коробов и групп. Подменяем только полностью сопоставимый набор."""
+    rows = rec.get("positions") or []
+    if not rec.get("has_contents") or any(r.get("packs") or r.get("shared") for r in rows):
+        return None
+    boxed = [r for r in rows if r.get("boxes")]
+    if len(boxed) == 1:
+        row = boxed[0]
+        if (not row.get("gtin") and row.get("product") in ("", "—", None)
+                and row["boxes"] == row.get("codes") and not row.get("pieces")):
+            return row
+    return None
+
+
+def _wd_restore_statement(client, rec, say):
+    blank = _wd_missing_box_row(rec)
+    if blank is None:
+        return rec
+    snap = _wd_snapshot(rec["doc_id"])
+    if snap.get("inn") and snap["inn"] != client.inn:
+        raise ChzError("Войдите за организацию документа.")
+    boxes = []
+    seen = set()
+    for parent, saved in snap["boxes"].items():
+        codes = saved["codes"]
+        if saved.get("incomplete") or not codes or len(codes) != saved["units"] or seen.intersection(codes):
+            return rec
+        seen.update(codes)
+        boxes.append(WdItem(parent, cis=parent, ok=True, kind="BOX", contents=codes, units=len(codes)))
+    if len(boxes) != blank["boxes"] or len(seen) != blank["units"]:
+        return rec
+    _wd_resolve_products(client, boxes, {}, say)
+    rows = [dict(r) for r in rec["positions"] if r is not blank]
+    for part in wd_positions(boxes):
+        match = next((r for r in rows if part["gtin"] and r.get("gtin") == part["gtin"]), None)
+        if match is None:
+            rows.append(part)
+        else:
+            for field in ("codes", "boxes", "units"):
+                match[field] = match.get(field, 0) + part[field]
+            if match.get("product") in ("", "—", None):
+                match["product"] = part["product"]
+    return dict(rec, positions=rows)
 
 
 def wd_written_off() -> Dict[Tuple[str, str], Dict[str, Any]]:
@@ -27305,6 +27423,8 @@ def wd_written_off() -> Dict[Tuple[str, str], Dict[str, Any]]:
         pg = str(rec.get("pg") or "")
         for pos in rec.get("positions") or []:
             if not isinstance(pos, dict):
+                continue
+            if pos.get("shared"):
                 continue
             gtin = str(pos.get("gtin") or "")
             key = (pg, gtin)
@@ -27872,13 +27992,13 @@ def write_withdrawal_positions_xlsx(path: str, check: WdCheck, p: WdParams) -> N
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Позиции"
-    ws.append(["Товар", "GTIN", "Упаковок", "Штук", "Кодов"])
+    ws.append(["Товар", "GTIN", "Упаковок", "Штук", "Кодов", "КИТУ"])
     for row in rows:
-        ws.append([row["product"], row["gtin"], row["packs"], row["units"], row["codes"]])
+        ws.append([row["product"], row["gtin"], row["packs"], row["units"], row["codes"], row["boxes"]])
     ws.append(["Итого", "", sum(r["packs"] for r in rows), sum(r["units"] for r in rows),
-               sum(r["codes"] for r in rows)])
+               sum(r["codes"] for r in rows), sum(r["boxes"] for r in rows)])
     _xlsx_safe(ws)
-    _xlsx_header(ws, (54, 16, 14, 12, 12))
+    _xlsx_header(ws, (54, 18, 14, 12, 12, 12))
     info = wb.create_sheet("Сведения")
     info.append(["Параметр", "Значение"])
     for line in (
@@ -27888,7 +28008,8 @@ def write_withdrawal_positions_xlsx(path: str, check: WdCheck, p: WdParams) -> N
             ["Первичный документ", p.doc_name],
             ["Номер", str(p.number)],
             ["Дата документа", _ru_date(p.doc_date)],
-            ["Позиций", str(len(rows))],
+            ["Позиций", str(_wd_product_count(rows))],
+            ["КИТУ", str(sum(r["boxes"] for r in rows))],
             ["Упаковок", str(sum(r["packs"] for r in rows))],
             ["Штук", str(sum(r["units"] for r in rows))],
             ["Сформировано", datetime.now().strftime("%d.%m.%Y %H:%M")]):
@@ -27904,6 +28025,7 @@ def wd_statement_view(rec: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(pos, dict):
             continue
         rows.append({"product": str(pos.get("product") or "—"), "gtin": str(pos.get("gtin") or ""),
+                     "boxes": int(pos.get("boxes") or 0), "shared": bool(pos.get("shared")),
                      "packs": int(pos.get("packs") or 0), "units": int(pos.get("units") or 0),
                      "codes": int(pos.get("codes") or 0)})
     if rows:
@@ -27970,12 +28092,16 @@ def _write_positions_pdf(path: str, title: str, intro: str, rows: List[Dict[str,
             y -= 14
         y -= 4
     c.setFont(bold, 11)
-    c.drawString(left, y, f"Позиций: {len(rows)}. Упаковок: {packs}. Штук: {units}. Кодов: {codes_n}.")
+    boxes = sum(r.get("boxes", 0) for r in rows)
+    c.drawString(left, y, f"Позиций: {_wd_product_count(rows)}. Упаковок: {packs}. КИТУ: {boxes}. Штук: {units}. Кодов: {codes_n}.")
     y -= 20
     if rows:
         header_row()
     for i, row in enumerate(rows):
-        name_lines = _wrap_text(row["product"] or "—", font, 8, prod_w - 8) or ["—"]
+        label = row["product"] or "—"
+        if row.get("boxes"):
+            label += f" · КИТУ {row['boxes']}"
+        name_lines = _wrap_text(label, font, 8, prod_w - 8) or ["—"]
         height = 12 * len(name_lines) + 6
         need(height)
         if i % 2:
@@ -27993,7 +28119,7 @@ def _write_positions_pdf(path: str, title: str, intro: str, rows: List[Dict[str,
     need(20)
     y -= 6
     c.setFont(bold, 11)
-    c.drawString(left, y, f"Итого: упаковок {packs}, штук {units}.")
+    c.drawString(left, y, f"Итого: упаковок {packs}, КИТУ {boxes}, штук {units}.")
     c.save()
 
 
@@ -28631,7 +28757,7 @@ class WithdrawTab(ttk.Frame):
         units = sum(r["units"] for r in rows)
         if rows:
             self.lbl_positions.configure(
-                text=f"В документ пойдёт позиций: {len(rows)}, кодов {sum(r['codes'] for r in rows)}, "
+                text=f"В документ пойдёт позиций: {_wd_product_count(rows)}, кодов {sum(r['codes'] for r in rows)}, "
                      f"штук {units}. Упаковка и короб считаются по штукам внутри, а не второй строкой товара.")
         else:
             self.lbl_positions.configure(text="В документ ничего не идёт: нет кодов, которые прошли проверку.")
@@ -28668,7 +28794,7 @@ class WithdrawTab(ttk.Frame):
         units_n = sum(r["units"] for r in positions)
         lead = ttk.Frame(frm)
         lead.pack(fill="x")
-        ttk.Label(lead, text=f"К списанию: {len(positions)} позиций, {packs_n} упаковок, {units_n} штук.",
+        ttk.Label(lead, text=f"К списанию: {_wd_product_count(positions)} позиций, {packs_n} упак., КИТУ {sum(r['boxes'] for r in positions)}, {units_n} шт.",
                   font=self.app.bold).pack(side="left")
         ttk.Button(lead, text="Позиции в PDF…",
                    command=lambda: self.save_positions_file("pdf", p, win)).pack(side="right")
@@ -29082,8 +29208,29 @@ class WithdrawTab(ttk.Frame):
         def failed(exc):
             show_error(APP_TITLE, f"Не удалось сохранить выписку:\n{exc}", parent=self.root)
 
-        BackgroundTask(self, lambda progress: write_withdrawal_statement_pdf(path, rec),
-                       lambda _r: self.status.configure(text=f"Выписка сохранена → {path}.{note}"), failed)
+        def work(progress):
+            prepared = rec
+            warning = note
+            if _wd_missing_box_row(rec) is not None:
+                warning = " Не удалось восстановить состав КИТУ. Сохранены исходные позиции."
+                try:
+                    prepared = _wd_restore_statement(self.app.chz.client, rec, progress)
+                    if prepared is not rec:
+                        warning = " Позиции восстановлены по сохранённым вложениям."
+                except Exception as exc:
+                    log_event("withdrawal_pdf_contents_error", error=type(exc).__name__)
+            write_withdrawal_statement_pdf(path, prepared)
+            return warning
+
+        def done(warning):
+            self.status.configure(text=f"Выписка сохранена → {path}.{warning}")
+
+        if _wd_missing_box_row(rec) is not None and self.app.chz.client.logged_in:
+            self.app.chz.run(self, work, done, failed, self._on_progress)
+        else:
+            BackgroundTask(self, lambda progress: write_withdrawal_statement_pdf(path, rec),
+                           lambda _: done(" Войдите в ЧЗ для восстановления КИТУ." if _wd_missing_box_row(rec) else note),
+                           failed)
 
     # ── настройки ──
     def collect_settings(self) -> Dict[str, Any]:
@@ -31847,7 +31994,7 @@ def run_selftest(args: List[str]) -> int:
             sheet_rows = list(book.active.iter_rows(values_only=True))
         finally:
             book.close()
-        if sheet_rows[0] != ("Товар", "GTIN", "Упаковок", "Штук", "Кодов") or sheet_rows[-1][3] != 6:
+        if sheet_rows[0] != ("Товар", "GTIN", "Упаковок", "Штук", "Кодов", "КИТУ") or sheet_rows[-1][3] != 6:
             raise RuntimeError(f"Excel позиций неверен: {sheet_rows}")
         return ("отсеяны чужой, выбывший, в отгрузке, другая группа, вложенный и повтор; короб — 6 шт.; "
                 "номер — свой счётчик группы; повторная отправка только после явного отказа; "
@@ -32210,6 +32357,37 @@ def run_selftest(args: List[str]) -> int:
     step("сроки годности: защита загрузки", expiry_writer_check)
     step("сроки годности: параллельные запросы", expiry_stream_check)
     step("сроки годности: коды на балансе (имитация ЧЗ)", expiry_check)
+    def wd_products_check():
+        from unittest.mock import patch, MagicMock
+        first = "0465050500012" + gs1_check_digit("0465050500012")
+        other = "0465050500013" + gs1_check_digit("0465050500013")
+        a, b = f"01{first}21SAMPLE1", f"01{other}21SAMPLE2"
+        client = MagicMock(inn="test")
+        client.cises_info.return_value = {a: {"status": "INTRODUCED", "productName": "Товар А"},
+                                          b: {"status": "INTRODUCED", "gtin": other, "productName": "Товар Б"}}
+        direct = WdItem("u", cis="u", kind="UNIT", gtin=first, product="Товар А", units=1, ok=True)
+        box = WdItem("box", cis="box", kind="BOX", contents=[a], units=1, ok=True)
+        _wd_resolve_products(client, [box], {}, lambda *args: None)
+        single = wd_positions([direct, box])
+        if len(single) != 1 or (single[0]["units"], single[0]["codes"], single[0]["boxes"]) != (2, 2, 1):
+            raise RuntimeError("GTIN вложения не объединён с одиночным кодом")
+        box.contents, box.units = [a,b], 2
+        _wd_resolve_products(client, [box], {}, lambda *args: None)
+        rows = wd_positions([direct, box])
+        if (_wd_product_count(rows) != 2 or sum(r["codes"] for r in rows) != 2
+                or sum(r["boxes"] for r in rows) != 1 or sum(r["units"] for r in rows) != 3):
+            raise RuntimeError("неверный итог смешанного короба")
+        rec = {"has_contents": True, "doc_id": "test", "positions": [
+            {"product": "—", "gtin": "", "boxes": 1, "units": 2, "codes": 1}]}
+        with patch.dict(globals(), _wd_snapshot=lambda doc: {"inn": "test", "boxes": _wd_boxes([box])}):
+            view = wd_statement_view(_wd_restore_statement(client, rec, lambda *args: None))
+            if (view["codes"] != 1 or view["units"] != 2 or rec["positions"][0]["product"] != "—"
+                    or {r["gtin"] for r in view["rows"] if r["units"]} != {first,other}):
+                raise RuntimeError("восстановление выписки из снимка")
+        return "GTIN из КИ, товары в смешанной упаковке, повторная выписка и сумма"
+
+    step("вывод из оборота: товары внутри КИТУ", wd_products_check)
+
     def wd_contents_check():
         from unittest.mock import patch, MagicMock
         client = MagicMock(inn="sample")
