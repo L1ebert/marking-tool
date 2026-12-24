@@ -559,9 +559,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.46"
+APP_VERSION = "4.9.47"
 WHATS_NEW = (
-    "«Сроки годности» могут проверять по 1 000 кодов в двух потоках от 1 200 МБ свободной памяти.",
+    "«Сроки годности» постепенно подключают до трёх потоков от 1 200 МБ и до четырёх от 1 500 МБ.",
+    "Видны текущая и средняя скорость этапа. Прогноз учитывает весь запуск и последние две минуты.",
     "Внизу окна видна память процесса. При быстром расходе памяти программа снижает нагрузку.",
     "«Сроки годности» защищают загрузку от одновременного изменения списка в другом окне.",
     "«Сроки годности» подстраивают число запросов во время загрузки файла и проверки статусов.",
@@ -23266,27 +23267,29 @@ class _ExpiryMemory:
             return CHZ_BATCH, 1, "мало свободной памяти"
         if self.stable_since is None:
             self.stable_since = now
-        if free < 2000:
+        if free < 2500:
             if rss is None:
+                self.stable_since = None
                 return CHZ_BATCH, 1, "память процесса неизвестна"
-            if now - self.stable_since < 3:
-                return batch, 1, "проверка запаса памяти"
+            # Ограничитель ЧЗ отдельно требует три успешных ответа на каждую прибавку.
+            elapsed = now - self.stable_since
+            ramp = 1 if elapsed < 3 else 2 if elapsed < 9 else 3 if elapsed < 15 else 4
+            if ramp < limit:
+                return batch, ramp, "проверка запаса памяти"
         return batch, limit, ""
 
 
 def _expiry_plan(free: int, total: int, cores: int) -> Tuple[int, int, int]:
     """Строк из SQLite, кодов на запрос, верхняя граница параллельности."""
-    if free < 2000:
-        if free < 1200:
-            return 2000, CHZ_BATCH, 1
-        return 2000, EXPIRY_API_BATCH, 2 if total and cores >= 4 else 1
+    if free < 1200:
+        return 2000, CHZ_BATCH, 1
     if total >= 28000 and free >= 8000 and cores >= 8:
         return 40000, EXPIRY_API_BATCH, 8
     if total >= 12000 and free >= 4000 and cores >= 4:
         return 20000, EXPIRY_API_BATCH, min(6, cores)
-    if total and free >= 2500 and cores >= 4:
-        return 5000, EXPIRY_API_BATCH, 4 if free >= 3200 and cores >= 6 else 3
-    return 5000, EXPIRY_API_BATCH, 2 if total and cores >= 4 else 1
+    size = 2000 if free < 2000 else 5000
+    limit = (3 if free < 1500 else 4) if total and cores >= 4 else 1
+    return size, EXPIRY_API_BATCH, limit
 
 
 def _expiry_rps(size, cores):
@@ -23397,11 +23400,13 @@ class _ExpiryLimiter(RateLimiter):
 
 
 class _ExpiryProgress:
-    """Скорость за последние десять групп с учётом времени записи в SQLite."""
+    """Скорость последних десяти порций и всего этапа без кодов из прошлых запусков."""
     def __init__(self, label, initial=0):
         self.label = label
         self.started = time.monotonic()
-        self.samples = [(self.started, initial)]
+        self.initial = initial
+        self.samples = deque([(self.started, initial)], maxlen=11)
+        self.recent = deque([(self.started, initial)], maxlen=1024)
 
     @staticmethod
     def clock(seconds):
@@ -23411,14 +23416,21 @@ class _ExpiryProgress:
     def report(self, say, done, total, window, batch, diagnostics):
         now = time.monotonic()
         self.samples.append((now, done))
-        self.samples = self.samples[-11:]
+        self.recent.append((now, done))
+        while len(self.recent) > 2 and self.recent[1][0] <= now - 120:
+            self.recent.popleft()
         start, first = self.samples[0]
         rate = (done - first) / max(0.001, now - start)
         frac = min(1.0, done / max(1, total))
         speed = "Расчёт скорости…"
         if rate > 0 and (now - self.started >= 2 or done == total):
-            eta = self.clock(max(0, total - done) / rate)
-            speed = f"{rate:,.0f} код/с · осталось ≈ {eta}".replace(",", " ")
+            average = (done - self.initial) / max(0.001, now - self.started)
+            since, base = self.recent[0]
+            recent = (done - base) / max(0.001, now - since)
+            forecast = 0.6 * recent + 0.4 * average
+            eta = self.clock(max(0, total - done) / max(0.001, forecast))
+            speed = (f"сейчас {rate:,.0f} код/с · в среднем {average:,.0f} код/с · "
+                     f"осталось ≈ {eta}").replace(",", " ")
         count = f"{done:,} из {total:,}".replace(",", " ")
         pct = f"{min(frac, 0.999) if done < total else frac:.1%}".replace(".", ",")
         say(frac, f"{self.label}: {count} ({pct}) · {speed}\n"
@@ -24657,7 +24669,7 @@ def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed
                         future.result()
                 # Ограничиваем и готовые ответы за медленным первым запросом.
                 # При малом запасе не держим вторую очередь сырых ответов.
-                backlog = active if free < 2000 or memory_reason else 2 * active
+                backlog = active if free < 2500 or memory_reason else 2 * active
                 while len(waiting) < active and len(pending) < backlog and not signal.is_set():
                     if offset >= len(window):
                         if need is None:
@@ -30625,10 +30637,10 @@ def run_selftest(args: List[str]) -> int:
             con.commit()
         finally:
             con.close()
-        for hardware, plan in [((1100, 5970, 8), (2000, 500, 1)), ((1700, 5970, 8), (2000, 1000, 2)),
-                               ((2200, 5970, 8), (5000, 1000, 2)), ((3300, 5970, 8), (5000, 1000, 4)),
-                               ((3000, 5970, 8), (5000, 1000, 3)), ((5000, 16000, 8), (20000, 1000, 6)),
-                               ((9000, 32000, 8), (40000, 1000, 8)), ((1200, 32000, 8), (2000, 1000, 2))]:
+        for hardware, plan in [((1100, 5970, 8), (2000, 500, 1)), ((1700, 5970, 8), (2000, 1000, 4)),
+                               ((2200, 5970, 8), (5000, 1000, 4)), ((3300, 5970, 8), (5000, 1000, 4)),
+                               ((3000, 5970, 8), (5000, 1000, 4)), ((5000, 16000, 8), (20000, 1000, 6)),
+                               ((9000, 32000, 8), (40000, 1000, 8)), ((1200, 32000, 8), (2000, 1000, 3))]:
             if _expiry_plan(*hardware) != plan:
                 raise RuntimeError(f"неверная нагрузка проверки для {hardware}")
         control = _ExpiryLimiter(4)
@@ -31121,6 +31133,33 @@ def run_selftest(args: List[str]) -> int:
             raise RuntimeError(details)
         return "запуск, два запроса, быстрый расход ОЗУ, замедление и восстановление"
 
+    def expiry_pace_check():
+        from unittest.mock import patch
+        mem = _ExpiryMemory()
+        control = _ExpiryLimiter(2)
+        control.cpu_at = float("inf")
+        for sec, free, expected in [(0, 1284, 1), (3, 1284, 2), (9, 1284, 3), (15, 1284, 3),
+                                    (18, 1500, 4), (19, 1499, 3), (20, 1199, 1)]:
+            _, batch, limit = _expiry_plan(free, 5970, 8)
+            width, cap, _ = mem.adjust(free, 253, batch, limit, sec)
+            if control.choose(cap, 2) != expected or control.interval < 0.5:
+                raise RuntimeError(f"неверная нагрузка при {free} МБ на {sec} с")
+            if free < 1200 and width != 500:
+                raise RuntimeError("не уменьшился запрос")
+            for _ in range(3):
+                control.observe(2.34)
+        output = []
+        with patch.object(time, "monotonic", return_value=0) as clock:
+            meter = _ExpiryProgress("Статусы", 100000)
+            for i in range(1, 26):
+                clock.return_value = i * 10
+                done = 100000 + min(i, 13) * 10000 + max(0, i - 13) * 5000
+                meter.report(lambda _, note: output.append(note), done, 355600, 2000, 1000, "")
+        if not all(v in output[-1] for v in ("сейчас 500 код/с", "в среднем 760 код/с", "0:01:49")):
+            raise RuntimeError(output[-1])
+        return "лимиты, снижение нагрузки и прогноз при продолжении проверки"
+
+    step("сроки годности: темп и прогноз", expiry_pace_check)
     step("сроки годности: контроль памяти", expiry_memory_check)
     step("сроки годности: защита загрузки", expiry_writer_check)
     step("сроки годности: параллельные запросы", expiry_stream_check)
