@@ -559,10 +559,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.36"
+APP_VERSION = "4.9.37"
 WHATS_NEW = (
-    "«Сроки годности» читают из базы до 5 000 кодов за раз и проверяют статусы параллельно, если хватает памяти.",
-    "В запросе по-прежнему до 500 кодов. После остановки проверка продолжится с последней сохранённой группы.",
+    "«Сроки годности» читают до 5 000 кодов за раз, в запросе до 500.",
+    "На 8 ГБ сверка идёт в один поток без лишней паузы после ответа. Видна скорость проверки.",
 )
 
 if IS_FROZEN:
@@ -23387,7 +23387,7 @@ EXPIRY_TREE_CHUNK = 200            # строк за один заход отр�
 EXPIRY_SYNC_WINDOW = 5000          # из SQLite берём только коды, ответы храним для одной группы запросов
 EXPIRY_SYNC_WORKERS = 1            # запасной темп: один запрос, если компьютер слабый
 EXPIRY_SYNC_RPS = 2.0              # запросов сверки в секунду
-EXPIRY_SYNC_PAUSE = 0.15           # пауза между пачками, чтобы удалённое подключение не отваливалось
+EXPIRY_SYNC_PAUSE = 0.0            # в один поток интервал между запросами выдерживает RateLimiter
 EXPIRY_LOW_RAM_MB = 900            # ниже — сверку останавливаем, список на экране не трогаем
 EXPIRY_FULL_RAM_MB = 1600          # ниже — полную выгрузку сами не начинаем
 EXPIRY_AUTO_HOURS = 24             # пока программа открыта: сверка статусов не чаще раза в сутки
@@ -23645,7 +23645,7 @@ def available_ram_mb() -> int:
 
 def expiry_sync_pace() -> Tuple[int, float, float]:
     """Сколько запросов к Честному знаку вести сразу: (потоки, запросов в секунду, пауза между порциями).
-    8 ГБ или мало свободной памяти — один запрос с паузой, как на рабочем ноутбуке.
+    8 ГБ или мало свободной памяти — один запрос за раз, темп ограничивает RateLimiter.
     16 ГБ и больше свободной — несколько запросов, но не больше трёх и не на всех ядрах,
     чтобы остальные программы продолжали работать."""
     free, total = ram_mb()
@@ -24914,6 +24914,8 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
             done = int(con.execute("SELECT COUNT(*) FROM codes WHERE cis <= ? AND " + ExpiryStore.ACTIVE_SQL,
                                    (last,)).fetchone()[0])
             say(done / max(1, total), f"Проверяю статусы: продолжаю с сохранённого места, {done} из {total}…")
+        started = time.monotonic()
+        initial_done = done
         window = []
         offset = 0
         limiter = RateLimiter(rps)
@@ -24938,8 +24940,13 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
             # Сохраняем только целую группу в порядке cis, даже если ответы пришли вразнобой.
             width = CHZ_BATCH * max(1, min(3, workers))
             codes = window[offset:offset + width]
-            got, halted = _info_parallel(
-                client, codes, stop, workers=workers, rps=rps, ease=True, limiter=limiter)
+            if workers == 1:
+                # Сверка уже выполняется в фоновом потоке.
+                got = client.info_chunk(codes, limiter=limiter, stop=stop, net_retries=3)
+                halted = got is None or (stop is not None and stop.is_set())
+            else:
+                got, halted = _info_parallel(
+                    client, codes, stop, workers=workers, rps=rps, ease=True, limiter=limiter)
             if halted:
                 stopped = True
                 break
@@ -24970,8 +24977,11 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
             del got
             done += len(codes)
             offset += len(codes)
-            say(done / max(1, total), f"Проверяю статусы: {done} из {total}…")
-            if offset < len(window) or len(window) == EXPIRY_SYNC_WINDOW:
+            elapsed = time.monotonic() - started
+            rate = (done - initial_done) / max(elapsed, 0.001)
+            speed = f" · {rate:.0f} код/с" if elapsed >= 5 else ""
+            say(done / max(1, total), f"Проверяю статусы: {done} из {total}{speed}…")
+            if pause > 0 and (offset < len(window) or len(window) == EXPIRY_SYNC_WINDOW):
                 if stop is None:
                     time.sleep(pause)
                 elif stop.wait(pause):
@@ -24986,7 +24996,10 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
     finally:
         con.close()
     counts["stopped"] = stopped
-    log_event("expiry_sync_statuses", {"checked": counts["checked"], "retired": counts["retired"],
+    counts["processed"] = done - initial_done
+    counts["elapsed_s"] = round(time.monotonic() - started, 2)
+    log_event("expiry_sync_statuses", {"processed": counts["processed"], "elapsed_s": counts["elapsed_s"],
+                                       "checked": counts["checked"], "retired": counts["retired"],
                                        "disaggregated": counts["disaggregated"], "not_ours": counts["not_ours"],
                                        "stopped": stopped})
     return dict(counts)
@@ -30611,6 +30624,19 @@ def run_selftest(args: List[str]) -> int:
         if (not result["resumed"] or max(map(len, calls)) > 500
                 or sorted(code for chunk in calls for code in chunk) != expected):
             raise RuntimeError("при продолжении проверки появились пропуски или повторы")
+        if partial["processed"] != 1500 or result["processed"] != len(expected) - 1500:
+            raise RuntimeError("счётчик скорости должен учитывать только текущий запуск")
+        calls.clear()
+        con = bulk.connect()
+        try:
+            con.execute("UPDATE codes SET status='INTRODUCED'")
+            con.commit()
+        finally:
+            con.close()
+        serial = expiry_sync_statuses(BulkChz(), bulk, workers=1, rps=1000)
+        if (serial["processed"] != len(expected) or list(map(len, calls)) != [500] * 13 + [1]
+                or [code for chunk in calls for code in chunk] != expected):
+            raise RuntimeError("ошибка однопоточной проверки через границу 5000 кодов")
         ordered = sync_store.query(bounds)["rows"]
         if not ordered or not ordered[0].expiration or ordered[-1].cis != "NODATE":
             raise RuntimeError("коды без срока должны быть в конце окна, без полной сортировки таблицы")
