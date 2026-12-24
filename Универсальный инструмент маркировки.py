@@ -559,10 +559,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.37"
+APP_VERSION = "4.9.39"
 WHATS_NEW = (
-    "«Сроки годности» читают до 5 000 кодов за раз, в запросе до 500.",
-    "На 8 ГБ сверка идёт в один поток без лишней паузы после ответа. Видна скорость проверки.",
+    "Сроки годности: порции по 2 000–5 000 строк на 8 ГБ и до 20 000 на мощных ПК.",
+    "В один запрос уходит до 1 000 кодов. При нехватке памяти нагрузка снижается.",
 )
 
 if IS_FROZEN:
@@ -8990,7 +8990,7 @@ class ChzClient:
     def info_chunk(self, chunk: List[str], limiter: Optional["RateLimiter"] = None,
                    stop: Optional[threading.Event] = None, net_retries: int = 0) -> Optional[Dict[str, Dict[str, Any]]]:
         """
-        Один запрос cises/info (до CHZ_BATCH кодов) → {запрошенный код: запись}. Повторный вход при 401,
+        Один запрос cises/info (до 1000 кодов) → {запрошенный код: запись}. Повторный вход при 401,
         ожидание при 429 и сбоях сервера, net_retries — сколько раз повторить при обрыве связи.
         limiter — общий ограничитель частоты для запросов из нескольких потоков.
         None — запрос не отправлялся: проверку остановили.
@@ -23384,7 +23384,7 @@ EXPIRY_SEARCH_PAGE = 1000          # кодов на странице cises/sear
 EXPIRY_SEARCH_RPS = 4.0            # страниц списка в секунду, не чаще
 EXPIRY_SHOW_LIMIT = 4000           # строк в таблице окна: больше на слабом компьютере вешает окно и удалённый стол
 EXPIRY_TREE_CHUNK = 200            # строк за один заход отрисовки, чтобы окно успевало дышать
-EXPIRY_SYNC_WINDOW = 5000          # из SQLite берём только коды, ответы храним для одной группы запросов
+EXPIRY_API_BATCH = 1000           # предел cises/info, только для сроков годности
 EXPIRY_SYNC_WORKERS = 1            # запасной темп: один запрос, если компьютер слабый
 EXPIRY_SYNC_RPS = 2.0              # запросов сверки в секунду
 EXPIRY_SYNC_PAUSE = 0.0            # в один поток интервал между запросами выдерживает RateLimiter
@@ -23393,7 +23393,6 @@ EXPIRY_FULL_RAM_MB = 1600          # ниже — полную выгрузку 
 EXPIRY_AUTO_HOURS = 24             # пока программа открыта: сверка статусов не чаще раза в сутки
 EXPIRY_FULL_AFTER_DAYS = 3         # полная выгрузка, если прошлой больше 3 суток
 EXPIRY_MAX_CODES = 5_000_000      # полная выгрузка пива — несколько миллионов строк; выше — стоп, чтобы не съесть память
-EXPIRY_INFO_BATCH = 1000           # кодов cises/info за один заход (столько ответов в памяти, не больше)
 EXPIRY_DISPENSER_WAIT_MIN = 180    # ждать готовности выгрузки ЧЗ, минут
 EXPIRY_DISPENSER_FIRST_WAIT = 5.0  # первый вопрос о готовности — через столько секунд, дальше — раз в POLL
 EXPIRY_DISPENSER_POLL = 15.0
@@ -23643,17 +23642,21 @@ def available_ram_mb() -> int:
     return ram_mb()[0]
 
 
+def _expiry_plan(free: int, total: int, cores: int) -> Tuple[int, int, int]:
+    """Строк из SQLite, кодов на запрос, одновременных запросов. Память в МБ."""
+    if free < 2000:
+        return 2000, CHZ_BATCH if free < 1500 else EXPIRY_API_BATCH, 1
+    if total >= 28000 and free >= 8000 and cores >= 8:
+        return 20000, EXPIRY_API_BATCH, 3
+    if total >= 12000 and free >= 4000 and cores >= 4:
+        return 10000, EXPIRY_API_BATCH, 2
+    return 5000, EXPIRY_API_BATCH, 1
+
+
 def expiry_sync_pace() -> Tuple[int, float, float]:
-    """Сколько запросов к Честному знаку вести сразу: (потоки, запросов в секунду, пауза между порциями).
-    8 ГБ или мало свободной памяти — один запрос за раз, темп ограничивает RateLimiter.
-    16 ГБ и больше свободной — несколько запросов, но не больше трёх и не на всех ядрах,
-    чтобы остальные программы продолжали работать."""
-    free, total = ram_mb()
-    if free < 2500 or (total > 0 and total < 12000):
-        return 1, EXPIRY_SYNC_RPS, EXPIRY_SYNC_PAUSE
-    cores = os.cpu_count() or 2
-    workers = max(1, min(3, cores // 2))
-    return workers, min(6.0, EXPIRY_SYNC_RPS * workers), 0.05
+    """Параллельность, общий темп и пауза между группами запросов."""
+    _, _, workers = _expiry_plan(*ram_mb(), os.cpu_count() or 2)
+    return workers, EXPIRY_SYNC_RPS * workers, 0.05 if workers > 1 else EXPIRY_SYNC_PAUSE
 
 
 def expiry_codes_requested(needle: str = "", show: str = "all", exp_kind: str = "",
@@ -24734,26 +24737,53 @@ def _list_by_search(client: "ChzClient", pg: str, con, counts: Counter, notes: L
     return True
 
 
+def _expiry_fetch(client, codes, stop, workers, batch, limiter):
+    """В памяти только одна группа ответов, даже если окно SQLite намного больше."""
+    if stop is not None and stop.is_set():
+        return {}, True
+    if len(codes) <= batch:
+        got = client.info_chunk(codes, limiter=limiter, stop=stop, net_retries=3)
+        return got, got is None or (stop is not None and stop.is_set())
+    return _info_parallel(client, codes, stop, workers=workers, batch=batch, ease=True, limiter=limiter)
+
+
+def _stage_groups(con, need, workers, limiter, rps, stop):
+    """Строки импорта по возрастанию rowid. Перед каждой группой проверяем запас памяти."""
+    last = offset = 0
+    window = []
+    while stop is None or not stop.is_set():
+        free, total = ram_mb()
+        if free < EXPIRY_LOW_RAM_MB:
+            raise ChzError(f"Свободно {free} МБ. Загрузка остановлена, прежний список сохранён. "
+                           "Закройте лишние программы и загрузите файл снова.")
+        size, batch, limit = _expiry_plan(free, total, os.cpu_count() or 2)
+        active = max(1, min(workers, limit))
+        pace = min(rps, EXPIRY_SYNC_RPS * active)
+        limiter.interval = 1.0 / pace if pace > 0 else 0.0
+        if offset >= len(window):
+            window = con.execute("SELECT rowid, cis, pg FROM stage WHERE need=? AND rowid>? "
+                                 "ORDER BY rowid LIMIT ?", (need, last, size)).fetchall()
+            if not window:
+                return
+            offset = 0
+        rows = window[offset:offset + active * batch]
+        yield rows, active, batch, len(window)
+        last = rows[-1][0]
+        offset += len(rows)
+
+
 def _stage_info(client: "ChzClient", con, counts: Counter, say: Callable[[float, str], None],
                 stop: Optional[threading.Event], workers: int, rps: float) -> bool:
-    """cises/info для строк stage, где не хватает сведений: по EXPIRY_INFO_BATCH кодов за заход, ответ сразу
+    """cises/info для строк stage, где не хватает сведений: порциями по доступной памяти, ответ сразу
     сжимается до нужных полей и пишется в базу (сырые ответы в памяти не копятся). Вложения упаковок, которых нет
     в списке, добавляются в stage и проходят тот же путь. → True — остановлено."""
     inn = client.inn
     total = int(con.execute("SELECT COUNT(*) FROM stage WHERE need = 1").fetchone()[0])
     done = 0
-    last = 0
-    while True:
-        rows = con.execute("SELECT rowid, cis, pg FROM stage WHERE need = 1 AND rowid > ? ORDER BY rowid LIMIT ?",
-                           (last, EXPIRY_INFO_BATCH)).fetchall()
-        if not rows:
-            return False
+    limiter = RateLimiter(rps)
+    for rows, active, batch, window_size in _stage_groups(con, 1, workers, limiter, rps, stop):
         codes = [r[1] for r in rows]
-        base = done
-        got, stopped = _info_parallel(
-            client, codes, stop, workers=workers, rps=rps,
-            report=lambda n: say((base + n) / max(1, total),
-                                 f"Сроки годности из Честного знака: {base + n} из {total}…"))
+        got, stopped = _expiry_fetch(client, codes, stop, active, batch, limiter)
         if stopped:
             return True
         updates, deletes, kids = [], [], []
@@ -24795,18 +24825,20 @@ def _stage_info(client: "ChzClient", con, counts: Counter, say: Callable[[float,
         con.executemany("UPDATE stage SET kind=?, gtin=?, product=?, status_ex=?, parent=?, expiration=?, exp_src=?, "
                         "introduced=?, production=?, units_inside=MAX(IFNULL(units_inside, 0), ?), status=?, need=0 "
                         "WHERE cis=?", updates)
-        con.executemany("DELETE FROM stage WHERE cis=?", deletes)
+        # Добавляем вложения до удаления строк, чтобы SQLite не переиспользовал уже пройденные rowid.
         if kids:
             before = con.total_changes
             con.executemany("INSERT OR IGNORE INTO stage(cis, pg, need) VALUES (?, ?, 1)", kids)
             added = con.total_changes - before
             counts["from_packs"] += added
             total += added
+        con.executemany("DELETE FROM stage WHERE cis=?", deletes)
         con.commit()
-        last = rows[-1][0]
         done += len(rows)
-        if ExpiryStore.stage_count(con) > EXPIRY_MAX_CODES:
+        say(done / max(1, total), f"Сроки годности: {done} из {total} · порция {window_size}, запрос до {batch}…")
+        if kids and ExpiryStore.stage_count(con) > EXPIRY_MAX_CODES:
             raise ChzError(f"Кодов больше {EXPIRY_MAX_CODES} — остановлено, чтобы не перегрузить компьютер.")
+    return stop is not None and stop.is_set()
 
 
 def expiry_refresh(client: "ChzClient", pgs: List[str], store: ExpiryStore,
@@ -24923,30 +24955,30 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
             if stop is not None and stop.is_set():
                 stopped = True
                 break
-            free = available_ram_mb()
+            free, memory = ram_mb()
             if free < EXPIRY_LOW_RAM_MB:
                 counts["low_memory"] = free
                 break
+            size, batch, limit = _expiry_plan(free, memory, os.cpu_count() or 2)
             if adapt:
-                workers, rps, pause = expiry_sync_pace()
-                limiter.interval = 1.0 / rps
+                workers = limit
+                pause = 0.05 if workers > 1 else EXPIRY_SYNC_PAUSE
+                limiter.interval = 1.0 / (EXPIRY_SYNC_RPS * workers)
+            else:
+                # Явный режим используется автономной проверкой с заданным числом потоков.
+                batch = CHZ_BATCH
+                size = 5000
             if offset >= len(window):
                 window = [row[0] for row in con.execute(
                     "SELECT cis FROM codes WHERE cis > ? AND " + ExpiryStore.ACTIVE_SQL + " ORDER BY cis LIMIT ?",
-                    (last, EXPIRY_SYNC_WINDOW))]
+                    (last, size))]
                 offset = 0
                 if not window:
                     break
             # Сохраняем только целую группу в порядке cis, даже если ответы пришли вразнобой.
-            width = CHZ_BATCH * max(1, min(3, workers))
+            width = batch * max(1, min(3, workers))
             codes = window[offset:offset + width]
-            if workers == 1:
-                # Сверка уже выполняется в фоновом потоке.
-                got = client.info_chunk(codes, limiter=limiter, stop=stop, net_retries=3)
-                halted = got is None or (stop is not None and stop.is_set())
-            else:
-                got, halted = _info_parallel(
-                    client, codes, stop, workers=workers, rps=rps, ease=True, limiter=limiter)
+            got, halted = _expiry_fetch(client, codes, stop, workers, batch, limiter)
             if halted:
                 stopped = True
                 break
@@ -24980,8 +25012,8 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
             elapsed = time.monotonic() - started
             rate = (done - initial_done) / max(elapsed, 0.001)
             speed = f" · {rate:.0f} код/с" if elapsed >= 5 else ""
-            say(done / max(1, total), f"Проверяю статусы: {done} из {total}{speed}…")
-            if pause > 0 and (offset < len(window) or len(window) == EXPIRY_SYNC_WINDOW):
+            say(done / max(1, total), f"Проверяю статусы: {done} из {total}{speed} · порция {len(window)}, запрос до {batch}…")
+            if pause > 0 and (offset < len(window) or len(window) == size):
                 if stop is None:
                     time.sleep(pause)
                 elif stop.wait(pause):
@@ -25007,26 +25039,18 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
 
 def _stage_refresh_status(client: "ChzClient", con, counts: Counter, say: Callable[[float, str], None],
                           stop: Optional[threading.Event], workers: int, rps: float) -> bool:
-    """Статус каждого кода из файла — заново из Честного знака. Строки не удаляются: выведенный из оборота
+    """Статусы строк need=0 до обогащения. Для need=1 статус получит _stage_info. Строки не удаляются: выведенный из оборота
     остаётся в списке уже с актуальным статусом. → True — остановлено."""
-    total = int(con.execute("SELECT COUNT(*) FROM stage").fetchone()[0])
+    total = int(con.execute("SELECT COUNT(*) FROM stage WHERE need=0").fetchone()[0])
     done = 0
-    last = 0
-    while True:
-        rows = con.execute("SELECT rowid, cis FROM stage WHERE rowid > ? ORDER BY rowid LIMIT ?",
-                           (last, EXPIRY_INFO_BATCH)).fetchall()
-        if not rows:
-            return False
+    limiter = RateLimiter(rps)
+    for rows, active, batch, window_size in _stage_groups(con, 0, workers, limiter, rps, stop):
         codes = [r[1] for r in rows]
-        base = done
-        got, stopped = _info_parallel(
-            client, codes, stop, workers=workers, rps=rps,
-            report=lambda n, base=base: say((base + n) / max(1, total),
-                                            f"Актуальные статусы в Честном знаке: {base + n} из {total}…"))
+        got, stopped = _expiry_fetch(client, codes, stop, active, batch, limiter)
         if stopped:
             return True
         updates = []
-        for _rowid, code in rows:
+        for _rowid, code, _pg in rows:
             info = ChzInfo.from_record(code, got.get(code))
             if not info.found or not info.status:
                 counts["status_unchanged"] += 1
@@ -25036,8 +25060,9 @@ def _stage_refresh_status(client: "ChzClient", con, counts: Counter, say: Callab
             con.executemany("UPDATE stage SET status=?, status_ex=? WHERE cis=?", updates)
         con.commit()
         del got
-        last = rows[-1][0]
         done += len(rows)
+        say(done / max(1, total), f"Статусы: {done} из {total} · порция {window_size}, запрос до {batch}…")
+    return stop is not None and stop.is_set()
 
 
 def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpiryStore,
@@ -25069,6 +25094,12 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
             return res
         counts["listed"] = added
         need = int(con.execute("SELECT COUNT(*) FROM stage WHERE need = 1").fetchone()[0])
+        # _stage_info сбрасывает need. Сначала проверяем остальные строки, включая
+        # выведенные по файлу: их статус тоже мог измениться.
+        if logged and client is not None and added > need:
+            if _stage_refresh_status(client, con, counts, say, stop, workers, rps):
+                res.stopped = True
+                return res
         if need and logged and client is not None:
             if _stage_info(client, con, counts, say, stop, workers, rps):
                 res.stopped = True
@@ -25083,9 +25114,6 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
                                 if what == ["кода упаковки, в которую вложен код"] else " — эти сведения не заполнены")
                              + ". Войдите в Честный знак и загрузите файл снова: программа доберёт их сама.")
         if logged and client is not None and added:
-            if _stage_refresh_status(client, con, counts, say, stop, workers, rps):
-                res.stopped = True
-                return res
             counts["retired"] = int(con.execute(
                 "SELECT COUNT(*) FROM stage WHERE status IN ('RETIRED', 'WRITTEN_OFF')").fetchone()[0])
         elif added and not logged:
@@ -30493,6 +30521,22 @@ def run_selftest(args: List[str]) -> int:
                     or {r.status for r in retired["rows"]} != {"RETIRED"}):
                 raise RuntimeError(f"файл из ЛК прочитан неверно: {res.total}, {[r.as_tuple() for r in rows]}, "
                                    f"{retired['matched']}, {shown['matched']}")
+            # В файле нет столбца parent. Активный код требует дополнения,
+            # два выведенных требуют только актуального статуса.
+            class FileClient(FakeChz):
+                logged_in = True
+
+                def info_chunk(self, chunk, **kwargs):
+                    requested.extend(chunk)
+                    return super().info_chunk(chunk, **kwargs)
+
+            requested = []
+            online = ExpiryStore(Path(tmp) / "online.sqlite3")
+            loaded = expiry_import_file(lk, FileClient(False), online, pg="water", workers=1, rps=1000)
+            if (sorted(requested) != sorted([inner[0], inner[1], f"01{gt_u}21U0004"])
+                    or loaded.total != 3 or online.query(bounds, show="retired")["matched"] != 1
+                    or online.query(bounds)["matched"] != 2):
+                raise RuntimeError(f"неверная проверка статусов при импорте: {requested}, {loaded.counts}")
             # формат настоящей выгрузки ЛК: строка фильтра, «Код», «Владелец» числом, «Состояние кода», дочерние КМ
             wb = openpyxl.Workbook()
             ws = wb.active
@@ -30599,6 +30643,11 @@ def run_selftest(args: List[str]) -> int:
             con.commit()
         finally:
             con.close()
+        for hardware, plan in [((1100, 5970, 8), (2000, 500, 1)), ((1700, 5970, 8), (2000, 1000, 1)),
+                               ((3000, 5970, 8), (5000, 1000, 1)), ((5000, 16000, 4), (10000, 1000, 2)),
+                               ((9000, 32000, 8), (20000, 1000, 3)), ((1200, 32000, 8), (2000, 500, 1))]:
+            if _expiry_plan(*hardware) != plan:
+                raise RuntimeError(f"неверная нагрузка проверки для {hardware}")
         bulk = ExpiryStore(Path(tmp) / "expiry_bulk.sqlite3")
         expected = [f"C{i:05d}" for i in range(6501)]
         con = bulk.connect()
