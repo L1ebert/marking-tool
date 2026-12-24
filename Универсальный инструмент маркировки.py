@@ -29,7 +29,7 @@
                       при открытии видны остатки и цвета по сохранённому списку, таблица кодов —
                       после поиска по названию, коду, GTIN или сроку;
                       полный список и проверка каждого кода — кнопка «Обновить из Честного знака»,
-                      сама при входе не запускается; на 8 ГБ проверка идёт по одному запросу,
+                      сама при входе не запускается; на 8 ГБ до двух запросов одновременно,
                       на более сильном компьютере — быстрее, но не занимает все ядра;
                       вкладка «Остатки» — штуки и упаковки по товару на балансе ЧЗ;
                       кнопка «Вывести из оборота…» передаёт коды на страницу вывода;
@@ -559,10 +559,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.39"
+APP_VERSION = "4.9.40"
 WHATS_NEW = (
-    "Сроки годности: порции по 2 000–5 000 строк на 8 ГБ и до 20 000 на мощных ПК.",
-    "В один запрос уходит до 1 000 кодов. При нехватке памяти нагрузка снижается.",
+    "Сроки годности: скорость, процент, прошедшее время и прогноз до конца текущего этапа.",
+    "До 2, 4 или 6 параллельных запросов. При нагрузке или задержках число потоков снижается.",
 )
 
 if IS_FROZEN:
@@ -9008,6 +9008,8 @@ class ChzClient:
             try:
                 status, payload = self._request("POST", CHZ_CISES_INFO, chunk, token=token)
             except ChzError as exc:
+                if isinstance(limiter, _ExpiryLimiter):
+                    limiter.slowdown()
                 if attempt <= net_retries and str(exc).startswith("Нет связи"):
                     (stop.wait if stop is not None else time.sleep)(2.0 * attempt)
                     continue
@@ -9024,6 +9026,8 @@ class ChzClient:
                 else:
                     time.sleep(delay)
                 continue
+            if status >= 500 and isinstance(limiter, _ExpiryLimiter):
+                limiter.slowdown()
             if status >= 500 and attempt <= 3:
                 (stop.wait if stop is not None else time.sleep)(2.0 * attempt)
                 continue
@@ -23643,20 +23647,122 @@ def available_ram_mb() -> int:
 
 
 def _expiry_plan(free: int, total: int, cores: int) -> Tuple[int, int, int]:
-    """Строк из SQLite, кодов на запрос, одновременных запросов. Память в МБ."""
+    """Строк из SQLite, кодов на запрос, верхняя граница параллельности."""
     if free < 2000:
         return 2000, CHZ_BATCH if free < 1500 else EXPIRY_API_BATCH, 1
     if total >= 28000 and free >= 8000 and cores >= 8:
-        return 20000, EXPIRY_API_BATCH, 3
+        return 40000, EXPIRY_API_BATCH, 6
     if total >= 12000 and free >= 4000 and cores >= 4:
-        return 10000, EXPIRY_API_BATCH, 2
-    return 5000, EXPIRY_API_BATCH, 1
+        return 20000, EXPIRY_API_BATCH, min(4, cores // 2)
+    return 5000, EXPIRY_API_BATCH, 2 if total and free >= 2500 and cores >= 4 else 1
 
 
 def expiry_sync_pace() -> Tuple[int, float, float]:
-    """Параллельность, общий темп и пауза между группами запросов."""
+    """Параллельность не повышает прежний предел частоты запросов."""
     _, _, workers = _expiry_plan(*ram_mb(), os.cpu_count() or 2)
-    return workers, EXPIRY_SYNC_RPS * workers, 0.05 if workers > 1 else EXPIRY_SYNC_PAUSE
+    return workers, float(max(2, workers)), 0.05 if workers > 1 else EXPIRY_SYNC_PAUSE
+
+
+def _expiry_cpu_times():
+    """Время простоя и полное время всех процессоров Windows."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
+    if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+        return idle.value, kernel.value + user.value
+    return None
+
+
+class _ExpiryLimiter(RateLimiter):
+    """Отдельный регулятор для одной операции со сроками годности."""
+    def __init__(self, rps):
+        super().__init__(rps)
+        self.capacity = 2
+        self.good = 0
+        self.busy = False
+        self.cpu = _expiry_cpu_times()
+        self.cpu_at = time.monotonic()
+
+    def wait(self, stop=None):
+        # После 429 уже ожидающие потоки тоже должны учесть общую паузу.
+        while stop is None or not stop.is_set():
+            with self.lock:
+                now = time.monotonic()
+                delay = self.next_at - now
+                if delay <= 0:
+                    self.next_at = now + self.interval
+                    return
+            if stop is None:
+                time.sleep(delay)
+            else:
+                stop.wait(delay)
+
+    def slowdown(self):
+        with self.lock:
+            self.busy = True
+            self.interval = max(self.interval, 1.0)
+
+    def penalize(self, seconds):
+        self.slowdown()
+        super().penalize(seconds)
+
+    def choose(self, limit, rps):
+        # Между группами все потоки предыдущей группы уже завершились.
+        now = time.monotonic()
+        if now - self.cpu_at >= 0.5:
+            sample = _expiry_cpu_times()
+            if sample and self.cpu and sample[1] > self.cpu[1]:
+                idle = (sample[0] - self.cpu[0]) / (sample[1] - self.cpu[1])
+                if idle < 0.15:
+                    self.busy = True
+            self.cpu, self.cpu_at = sample, now
+        if self.busy:
+            self.capacity = max(1, self.capacity // 2)
+            self.good = 0
+            self.busy = False
+        elif self.good >= 3:
+            self.capacity += 1
+            self.good = 0
+        self.capacity = max(1, min(self.capacity, limit))
+        pace = min(rps, self.capacity) if rps > 0 else self.capacity
+        self.interval = 1.0 / pace
+        return self.capacity
+
+    def observe(self, seconds):
+        if seconds > 4:
+            self.slowdown()
+        elif not self.busy:
+            self.good += 1
+
+
+class _ExpiryProgress:
+    """Скорость за последние десять групп с учётом времени записи в SQLite."""
+    def __init__(self, label, initial=0):
+        self.label = label
+        self.started = time.monotonic()
+        self.samples = [(self.started, initial)]
+
+    @staticmethod
+    def clock(seconds):
+        minutes, sec = divmod(round(seconds), 60)
+        return f"{minutes // 60}:{minutes % 60:02d}:{sec:02d}"
+
+    def report(self, say, done, total, window, batch, workers):
+        now = time.monotonic()
+        self.samples.append((now, done))
+        self.samples = self.samples[-11:]
+        start, first = self.samples[0]
+        rate = (done - first) / max(0.001, now - start)
+        frac = min(1.0, done / max(1, total))
+        speed = "Расчёт скорости…"
+        if rate > 0 and (now - self.started >= 2 or done == total):
+            eta = self.clock(max(0, total - done) / rate)
+            speed = f"{rate:,.0f} код/с · осталось ≈ {eta}".replace(",", " ")
+        count = f"{done:,} из {total:,}".replace(",", " ")
+        pct = f"{min(frac, 0.999) if done < total else frac:.1%}".replace(".", ",")
+        say(frac, f"{self.label}: {count} ({pct}) · {speed}\n"
+                  f"Прошло {self.clock(now - self.started)} · потоков {workers} · порция {window}, запрос до {batch}")
 
 
 def expiry_codes_requested(needle: str = "", show: str = "all", exp_kind: str = "",
@@ -24741,10 +24847,15 @@ def _expiry_fetch(client, codes, stop, workers, batch, limiter):
     """В памяти только одна группа ответов, даже если окно SQLite намного больше."""
     if stop is not None and stop.is_set():
         return {}, True
+    started = time.monotonic()
     if len(codes) <= batch:
         got = client.info_chunk(codes, limiter=limiter, stop=stop, net_retries=3)
-        return got, got is None or (stop is not None and stop.is_set())
-    return _info_parallel(client, codes, stop, workers=workers, batch=batch, ease=True, limiter=limiter)
+        halted = got is None or (stop is not None and stop.is_set())
+    else:
+        got, halted = _info_parallel(client, codes, stop, workers=workers, batch=batch, ease=True, limiter=limiter)
+    if not halted:
+        limiter.observe(time.monotonic() - started)
+    return got, halted
 
 
 def _stage_groups(con, need, workers, limiter, rps, stop):
@@ -24757,9 +24868,7 @@ def _stage_groups(con, need, workers, limiter, rps, stop):
             raise ChzError(f"Свободно {free} МБ. Загрузка остановлена, прежний список сохранён. "
                            "Закройте лишние программы и загрузите файл снова.")
         size, batch, limit = _expiry_plan(free, total, os.cpu_count() or 2)
-        active = max(1, min(workers, limit))
-        pace = min(rps, EXPIRY_SYNC_RPS * active)
-        limiter.interval = 1.0 / pace if pace > 0 else 0.0
+        active = limiter.choose(min(workers, limit), rps)
         if offset >= len(window):
             window = con.execute("SELECT rowid, cis, pg FROM stage WHERE need=? AND rowid>? "
                                  "ORDER BY rowid LIMIT ?", (need, last, size)).fetchall()
@@ -24780,7 +24889,8 @@ def _stage_info(client: "ChzClient", con, counts: Counter, say: Callable[[float,
     inn = client.inn
     total = int(con.execute("SELECT COUNT(*) FROM stage WHERE need = 1").fetchone()[0])
     done = 0
-    limiter = RateLimiter(rps)
+    limiter = _ExpiryLimiter(rps)
+    meter = _ExpiryProgress("Сроки годности")
     for rows, active, batch, window_size in _stage_groups(con, 1, workers, limiter, rps, stop):
         codes = [r[1] for r in rows]
         got, stopped = _expiry_fetch(client, codes, stop, active, batch, limiter)
@@ -24835,7 +24945,7 @@ def _stage_info(client: "ChzClient", con, counts: Counter, say: Callable[[float,
         con.executemany("DELETE FROM stage WHERE cis=?", deletes)
         con.commit()
         done += len(rows)
-        say(done / max(1, total), f"Сроки годности: {done} из {total} · порция {window_size}, запрос до {batch}…")
+        meter.report(say, done, total, window_size, batch, (len(codes) + batch - 1) // batch)
         if kids and ExpiryStore.stage_count(con) > EXPIRY_MAX_CODES:
             raise ChzError(f"Кодов больше {EXPIRY_MAX_CODES} — остановлено, чтобы не перегрузить компьютер.")
     return stop is not None and stop.is_set()
@@ -24924,7 +25034,7 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
     Чужой код (владелец уже другой) из списка убирается. Коды, по которым ЧЗ ничего не ответил, не трогаются.
     Спрашиваем только то, что ещё может быть на балансе: выведенные и расформированные второй раз не качаем.
     Таблицу по ходу не перерисовываем: окно обновляется один раз в конце, чтобы не рисовать миллионы строк.
-    adapt=True — темп заново перед каждой порцией: на 8 ГБ один запрос, на более сильном компьютере несколько,
+    adapt=True — темп заново перед каждой порцией: на 8 ГБ до двух запросов, на более сильном компьютере до шести,
     но не все ядра. Если памяти осталось мало — останавливаемся.
     resume=True — после «Стоп» следующий запуск продолжается с последнего сохранённого кода."""
     say = progress or (lambda frac, text: None)
@@ -24950,7 +25060,8 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
         initial_done = done
         window = []
         offset = 0
-        limiter = RateLimiter(rps)
+        limiter = _ExpiryLimiter(rps)
+        meter = _ExpiryProgress("Статусы", done)
         while True:
             if stop is not None and stop.is_set():
                 stopped = True
@@ -24961,9 +25072,8 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
                 break
             size, batch, limit = _expiry_plan(free, memory, os.cpu_count() or 2)
             if adapt:
-                workers = limit
+                workers = limiter.choose(limit, max(2, limit))
                 pause = 0.05 if workers > 1 else EXPIRY_SYNC_PAUSE
-                limiter.interval = 1.0 / (EXPIRY_SYNC_RPS * workers)
             else:
                 # Явный режим используется автономной проверкой с заданным числом потоков.
                 batch = CHZ_BATCH
@@ -24976,7 +25086,7 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
                 if not window:
                     break
             # Сохраняем только целую группу в порядке cis, даже если ответы пришли вразнобой.
-            width = batch * max(1, min(3, workers))
+            width = batch * max(1, min(6, workers))
             codes = window[offset:offset + width]
             got, halted = _expiry_fetch(client, codes, stop, workers, batch, limiter)
             if halted:
@@ -25009,10 +25119,7 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
             del got
             done += len(codes)
             offset += len(codes)
-            elapsed = time.monotonic() - started
-            rate = (done - initial_done) / max(elapsed, 0.001)
-            speed = f" · {rate:.0f} код/с" if elapsed >= 5 else ""
-            say(done / max(1, total), f"Проверяю статусы: {done} из {total}{speed} · порция {len(window)}, запрос до {batch}…")
+            meter.report(say, done, total, len(window), batch, (len(codes) + batch - 1) // batch)
             if pause > 0 and (offset < len(window) or len(window) == size):
                 if stop is None:
                     time.sleep(pause)
@@ -25043,7 +25150,8 @@ def _stage_refresh_status(client: "ChzClient", con, counts: Counter, say: Callab
     остаётся в списке уже с актуальным статусом. → True — остановлено."""
     total = int(con.execute("SELECT COUNT(*) FROM stage WHERE need=0").fetchone()[0])
     done = 0
-    limiter = RateLimiter(rps)
+    limiter = _ExpiryLimiter(rps)
+    meter = _ExpiryProgress("Статусы")
     for rows, active, batch, window_size in _stage_groups(con, 0, workers, limiter, rps, stop):
         codes = [r[1] for r in rows]
         got, stopped = _expiry_fetch(client, codes, stop, active, batch, limiter)
@@ -25061,7 +25169,7 @@ def _stage_refresh_status(client: "ChzClient", con, counts: Counter, say: Callab
         con.commit()
         del got
         done += len(rows)
-        say(done / max(1, total), f"Статусы: {done} из {total} · порция {window_size}, запрос до {batch}…")
+        meter.report(say, done, total, window_size, batch, (len(codes) + batch - 1) // batch)
     return stop is not None and stop.is_set()
 
 
@@ -25387,11 +25495,11 @@ class ExpiryTab(ttk.Frame):
         self.btn_run.pack(side="left", padx=(14, 0))
         Tooltip(self.btn_run, lambda: "Заказывает выгрузку выбранных групп и затем проверяет статус каждого кода "
                                       "в этом списке. Само при входе не запускается. На компьютере с 8 ГБ проверка "
-                                      "идёт по одному запросу, на более сильном — быстрее, но не занимает все ядра.")
+                                      "идёт в один или два потока, на более мощном ПК — до шести.")
         self.btn_status = ttk.Button(top, text="Проверить статусы", command=self.check_statuses)
         self.btn_status.pack(side="left", padx=(6, 0))
         Tooltip(self.btn_status, lambda: "Спрашивает у Честного знака статус кодов, которые уже лежат в этом списке. "
-                                         "Новый список склада не качает. На 8 ГБ — один запрос за раз, окно не "
+                                         "Новый список склада не качает. На 8 ГБ — до двух запросов сразу, окно не "
                                          "перерисовывается на каждом шаге. «Стоп» сохраняет уже проверенное, "
                                          "следующий запуск продолжит с этого места. На миллионах кодов это десятки минут.")
         self.btn_file = ttk.Button(top, text="Загрузить вручную…", command=self.import_file)
@@ -30644,10 +30752,23 @@ def run_selftest(args: List[str]) -> int:
         finally:
             con.close()
         for hardware, plan in [((1100, 5970, 8), (2000, 500, 1)), ((1700, 5970, 8), (2000, 1000, 1)),
-                               ((3000, 5970, 8), (5000, 1000, 1)), ((5000, 16000, 4), (10000, 1000, 2)),
-                               ((9000, 32000, 8), (20000, 1000, 3)), ((1200, 32000, 8), (2000, 500, 1))]:
+                               ((3000, 5970, 8), (5000, 1000, 2)), ((5000, 16000, 8), (20000, 1000, 4)),
+                               ((9000, 32000, 8), (40000, 1000, 6)), ((1200, 32000, 8), (2000, 500, 1))]:
             if _expiry_plan(*hardware) != plan:
                 raise RuntimeError(f"неверная нагрузка проверки для {hardware}")
+        control = _ExpiryLimiter(4)
+        control.cpu_at = float("inf")
+        for _ in range(6):
+            control.choose(4, 4)
+            control.observe(1.0)
+        if control.choose(4, 4) != 4:
+            raise RuntimeError("проверка не набирает скорость")
+        control.penalize(2)
+        if control.choose(4, 4) != 2:
+            raise RuntimeError("после 429 нагрузка не снижена")
+        control.observe(5)
+        if control.choose(4, 4) != 1:
+            raise RuntimeError("нет замедления при долгом ответе")
         bulk = ExpiryStore(Path(tmp) / "expiry_bulk.sqlite3")
         expected = [f"C{i:05d}" for i in range(6501)]
         con = bulk.connect()
@@ -30694,9 +30815,8 @@ def run_selftest(args: List[str]) -> int:
             raise RuntimeError("без поиска таблица кодов не должна забирать строки, итог остаётся")
         free, total = ram_mb()
         pace_w, pace_r, pace_p = expiry_sync_pace()
-        if (free <= 0 or not (1 <= pace_w <= 3) or pace_r < 1 or pace_p < 0
-                or (total and total < 12000 and (pace_w != 1 or pace_r != EXPIRY_SYNC_RPS
-                                                 or pace_p != EXPIRY_SYNC_PAUSE))):
+        if (free <= 0 or not (1 <= pace_w <= 6) or not (1 <= pace_r <= 6) or pace_p < 0
+                or (total and total < 12000 and (pace_w > 2 or pace_r > 2))):
             raise RuntimeError(f"темп проверки не по компьютеру: {free} из {total}, {pace_w}, {pace_r}, {pace_p}")
         if (expiry_codes_requested() or not expiry_codes_requested(needle="пиво")
                 or not expiry_codes_requested(show="red") or not expiry_codes_requested(exp_kind="month")
