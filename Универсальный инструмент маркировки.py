@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.53"
+APP_VERSION = "4.9.54"
 WHATS_NEW = (
+    "Для пива номер вывода продолжается с последнего успешного документа по дате ЧЗ. Занятые номера пропускаются.",
     "«Вывод из оборота» учитывает номер первичного документа в строках товаров при сверке с ЧЗ.",
     "«Вывод из оборота» читает вложенные реквизиты ЧЗ и ищет номер по ID документа в журнале отправок.",
     "«Вывод из оборота» проверяет коды независимо от сверки номера. Перед отправкой сверка обязательна.",
@@ -27241,11 +27242,13 @@ def wd_counter_last(pg: str) -> Optional[int]:
     return max(nums) if nums else None
 
 
-def wd_counter_set(pg: str, last: int, why: str = "") -> None:
+def wd_counter_set(pg: str, last: int, why: str = "", *, suggestion=None, source_date="") -> None:
     """Запомнить последний использованный номер группы (файл пишется целиком через временный — не бьётся)."""
     with _wd_counter_lock:
         data = _wd_counters()
         data[pg] = {"last": int(last), "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "why": why}
+        if suggestion is not None:
+            data[pg].update(suggestion=suggestion, source_date=source_date)
         WD_COUNTER_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = WD_COUNTER_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -27262,6 +27265,13 @@ def wd_next_number(pg: str) -> Tuple[Optional[int], str]:
         return None, (f"для «{name}» номер ещё не задан — впишите номер, с которого начать, и нажмите «Запомнить»")
     when = str(rec.get("updated", ""))[:16] if isinstance(rec, dict) else ""
     why = str(rec.get("why") or "") if isinstance(rec, dict) else ""
+    if pg == "beer" and why == "сверено с Честным знаком":
+        return None, "Нажмите «Сверить с ЧЗ» для пересчёта по дате документа."
+    if pg == "beer" and why == "по дате Честного знака" and rec.get("last") == last:
+        stamp = rec.get("source_date") or ""
+        date = " от " + _ru_date(stamp[:10]) if stamp else ""
+        n = rec.get("suggestion", last + 1)
+        return n, f"последний успешный — №{last}{date} (ЧЗ)" + (" · занятые номера пропущены" if n > last + 1 else "")
     if "Честн" in why:
         src = "по Честному знаку"
     elif when:
@@ -27407,19 +27417,26 @@ def _wd_chz_list_span(client: "ChzClient", pg: str, doc_type: str, start: dateti
         mid = start + (end - start) / 2
         return (_wd_chz_list_span(client, pg, doc_type, start, mid, stop, depth + 1)
                 + _wd_chz_list_span(client, pg, doc_type, mid, end, stop, depth + 1))
+    if len(items) >= DOC_SEARCH_LIMIT:
+        raise ChzError("ЧЗ вернул неполную историю вывода. Нельзя подтвердить свободный номер.")
     return items
 
 
 def wd_sync_from_chz(client: "ChzClient", pg: str,
                      progress: Optional[Callable[[float, str], None]] = None,
-                     stop: Optional[threading.Event] = None) -> Optional[int]:
-    """Последний номер первичного документа этой группы по Честному знаку. Счётчик только поднимает, не уменьшает."""
+                     stop: Optional[threading.Event] = None, reserved=None) -> Optional[int]:
+    """Для пива отделяем последний успешный документ по дате от множества занятых номеров."""
     say = progress or (lambda frac, text: None)
     say(-1.0, "Сверяю номер вывода с Честным знаком…")
     _check_send_stop(stop)
     docs = wd_chz_withdrawals(client, pg, stop)
     cache = _wd_chz_cache()
-    known = dict(cache.get(pg) or {})
+    chronological = pg == "beer"
+    cache_key = f"dated-v1:{pg}:{getattr(client, 'inn', '')}" if chronological else pg
+    known = dict(cache.get(cache_key) or {})
+    used = set()
+    dated = []
+    undated = set()
     journal = None
     unread = 0
     example = ""
@@ -27429,6 +27446,7 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
             raise ChzError("Сверка номера остановлена.")
         brief = _doc_brief(doc)
         doc_id = brief["id"]
+        status = brief["status"].upper()
         say(i / max(1, len(docs)), f"Номер документа вывода {i + 1} из {len(docs)}…")
         if doc_id and doc_id in known:
             number = known[doc_id]
@@ -27450,7 +27468,8 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
                     if number is not None:
                         log_event("withdrawal_number_from_journal", {"pg": pg, "doc_id": doc_id})
             if number is None:
-                if info is None or status in ("CHECKED_OK", "WAIT_ACCEPTANCE", "IN_PROGRESS", ""):
+                if (info is None or status in ("CHECKED_OK", "WAIT_ACCEPTANCE", "IN_PROGRESS", "")
+                        or (chronological and status not in ("CHECKED_NOT_OK", "PROCESSING_ERROR", "PARSE_ERROR", "CANCELLED"))):
                     unread += 1
                     if not example:
                         example = ", ".join(v for v in (brief["date"], doc_id, status, brief["type"]) if v)
@@ -27461,9 +27480,18 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
                 continue
             if doc_id:
                 known[doc_id] = number
-        last = number if last is None else max(last, number)
+        used.add(number)
+        if chronological:
+            if status in ("CHECKED_OK", "ACCEPTED"):
+                moment = _api_moment(_pick(doc, "docDate", "receivedAt", "documentDate", "date", "createdAt", "created"))
+                if moment is None:
+                    undated.add(number)
+                else:
+                    dated.append((moment, number, doc_id))
+        else:
+            last = number if last is None else max(last, number)
     _check_send_stop(stop)
-    cache[pg] = known
+    cache[cache_key] = known
     try:
         _wd_chz_cache_save(cache)
     except OSError as exc:
@@ -27472,6 +27500,40 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
         detail = f" Первый такой документ ЧЗ — {example}." if example else ""
         raise ChzError(f"Не удалось прочитать номер первичного документа. Документов без номера — {unread}."
                        + detail + " Проверьте документ в личном кабинете и повторите сверку.")
+    if chronological:
+        # Локальная отправка может появиться в списке ЧЗ с задержкой.
+        for row in wd_journal(5000, pg):
+            if row.get("doc_id") and row.get("pg") == pg:
+                n = _wd_primary_int(row.get("number"))
+                if n is not None:
+                    used.add(n)
+        if reserved is not None:
+            reserved.update(used)
+        if undated and (dated or len(undated) > 1):
+            raise ChzError("ЧЗ не указал дату одного из успешных документов. Установить последний номер не удалось.")
+        if dated:
+            # При одном времени регистрации выбираем больший номер только среди одновременных документов.
+            moment, last, source_id = max(dated)
+            stamp = moment.isoformat(timespec="seconds")
+        elif undated:
+            last, stamp, source_id = next(iter(undated)), "", ""
+        else:
+            if (_wd_counters().get(pg) or {}).get("why") in ("сверено с Честным знаком", "по дате Честного знака"):
+                raise ChzError("ЧЗ не вернул успешных документов по пиву. Повторите сверку номера.")
+            return None
+        candidate = last + 1
+        while candidate in used:
+            candidate += 1
+        _check_send_stop(stop)
+        current = _wd_counters().get(pg) or {}
+        if stamp and current.get("source_date", "") > stamp:
+            raise ChzError("История ЧЗ старее последней сверки. Повторите запрос.")
+        local = wd_counter_last(pg)
+        if stamp or local is None or last >= local or current.get("why") == "сверено с Честным знаком":
+            wd_counter_set(pg, last, "по дате Честного знака", suggestion=candidate, source_date=stamp)
+        log_event("withdrawal_number_by_date", {"pg": pg, "doc_id": source_id, "date": stamp,
+                                              "last": last, "suggestion": candidate, "documents": len(docs)})
+        return last
     local = wd_counter_last(pg)
     if last is not None and (local is None or last > local):
         wd_counter_set(pg, last, "сверено с Честным знаком")
@@ -27549,15 +27611,18 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
             _check_send_stop(stop)
             say(-1.0, f"«{name}»: сверяю номер с Честным знаком…")
             try:
-                chz_last = wd_sync_from_chz(client, pg, progress, stop)
+                reserved = set()
+                chz_last = wd_sync_from_chz(client, pg, progress, stop, reserved)
             except ChzError as exc:
                 raise ChzError("Не удалось сверить номер с Честным знаком. Документ не отправлен, "
                                "чтобы номер не повторился на другом компьютере.\n\n" + str(exc)) from exc
             _check_send_stop(stop)
             n_want = _wd_int(number)
-            if chz_last is not None and n_want is not None and n_want <= chz_last:
-                raise ChzError(f"Номер {n_want} уже есть в Честном знаке у группы «{name}». "
-                               f"Следующий свободный — №{chz_last + 1}. Документ не отправлен.")
+            if n_want is None or n_want < 1 or str(n_want) != number:
+                raise ChzError("Номер документа должен содержать от 1 до 9 цифр.")
+            if n_want in reserved or (chz_last is not None and n_want <= chz_last):
+                raise ChzError(f"Номер {n_want} занят или предшествует текущему номеру группы «{name}». "
+                               "Документ не отправлен. Нажмите «Сверить с ЧЗ» и подтвердите новый номер.")
             say(-1.0, f"«{name}»: подписываю документ №{number} ({len(codes)} кодов)…")
             _check_send_stop(stop)
             document = wd_document_json(check.inn, p, number, codes, fias_key=fias_key)
@@ -28014,7 +28079,7 @@ class WithdrawTab(ttk.Frame):
         self.lbl_number.configure(text=note)
 
     def sync_number(self, ask_login: bool = False):
-        """Фоном поднять номер группы до последнего документа вывода в Честном знаке."""
+        """Фоном сверить номера вывода выбранной группы с Честным знаком."""
         if self.busy or getattr(self, "_number_sync", False):
             return
         if not self.app.chz.client.logged_in and not ask_login:
@@ -28022,6 +28087,7 @@ class WithdrawTab(ttk.Frame):
             return
         pg = self._pg()
         previous = self.number_var.get().strip()
+        self.stop_flag.clear()
         self._number_sync = True
 
         def work(progress):
@@ -28259,6 +28325,8 @@ class WithdrawTab(ttk.Frame):
         self.stop_flag.clear()
         criteria = self.criteria
         pg = self._pg()
+        previous = self.number_var.get().strip() if send_after else ""
+        auto_number = wd_next_number(pg)[0] if send_after and pg == "beer" else None
 
         def work(progress):
             check = withdrawal_check(self.app.chz.client, codes, criteria, progress, self.stop_flag, pg=pg)
@@ -28296,7 +28364,9 @@ class WithdrawTab(ttk.Frame):
                     show_error(APP_TITLE, "Коды проверены. Документ не отправлен.\n\n" + check.number_error
                                + "\n\nДля повторной сверки нажмите «Сверить с ЧЗ».", parent=self.root)
                     return
-                if not self.number_var.get().strip() and check.number is not None:
+                current = self.number_var.get().strip()
+                if check.number is not None and (not current or (auto_number is not None
+                        and current == previous == str(auto_number) and current != str(check.number))):
                     self.number_var.set(str(check.number))
                 self.lbl_number.configure(text=check.number_note)
             if check.stopped:
@@ -31426,8 +31496,8 @@ def run_selftest(args: List[str]) -> int:
             def document_list(self, date_from, date_to, pg, limit=1000, doc_type=""):
                 if pg != "beer" or doc_type != "LK_RECEIPT":
                     return []
-                return [{"number": "beer-doc-12", "type": "LK_RECEIPT", "status": "CHECKED_OK"},
-                        {"number": "water-should-not", "type": "LK_RECEIPT", "status": "CHECKED_OK"}]
+                return [{"number": "beer-doc-12", "type": "LK_RECEIPT", "status": "CHECKED_OK", "docDate": "2026-12-21"},
+                        {"number": "water-should-not", "type": "LK_RECEIPT", "status": "CHECKED_OK", "docDate": "2026-10-10"}]
 
             def document_content(self, doc_id, pg):
                 self.opened.append(doc_id)
@@ -31452,10 +31522,10 @@ def run_selftest(args: List[str]) -> int:
             wd_sync_from_chz(fake, "beer")
             if len(fake.opened) != opened:
                 raise RuntimeError("повторная сверка снова открыла уже прочитанные документы")
-            wd_counter_set("beer", 20, "проверка")
+            wd_counter_set("beer", 119, "сверено с Честным знаком")
             wd_sync_from_chz(fake, "beer")
-            if wd_counter_last("beer") != 20:
-                raise RuntimeError("сверка уменьшила уже записанный номер")
+            if wd_counter_last("beer") != 12:
+                raise RuntimeError("старый максимум не заменён последним номером по дате")
         finally:
             globals()["WD_JOURNAL_FILE"], globals()["WD_COUNTER_FILE"], globals()["WD_CHZ_NUMBERS_FILE"] = saved_sync
         if chz_may_resend(ChzError("signature invalid", status=400)) is not True:
@@ -31875,6 +31945,48 @@ def run_selftest(args: List[str]) -> int:
     step("сроки годности: защита загрузки", expiry_writer_check)
     step("сроки годности: параллельные запросы", expiry_stream_check)
     step("сроки годности: коды на балансе (имитация ЧЗ)", expiry_check)
+    def withdrawal_date_check():
+        from unittest.mock import patch, MagicMock
+        client = MagicMock(inn="demo")
+        docs = []
+        values = {}
+        def add(key, day, number, status="CHECKED_OK"):
+            docs.append(dict(number=key, docDate=day, type="LK_RECEIPT", status=status))
+            values[key] = number
+        add("latest", "2026-12-21T10:14:00", 12)
+        add("old", "2026-09-09", 119)
+        add("failed", "2026-12-22", 121, "CHECKED_NOT_OK")
+        client.document_content.side_effect = lambda key, pg: {"body": {"document_number": str(values[key])}}
+        with patch.dict(globals(), WD_COUNTER_FILE=Path(tmp)/"by-date.json",
+                        WD_CHZ_NUMBERS_FILE=Path(tmp)/"by-date-cache.json",
+                        WD_JOURNAL_FILE=Path(tmp)/"by-date-journal.jsonl",
+                        wd_chz_withdrawals=lambda *a: list(reversed(docs)), send_signed_document=MagicMock()) as env:
+            wd_counter_set("beer", 119, "сверено с Честным знаком")
+            wd_counter_set("water", 22, "проверка")
+            _wd_chz_cache_save({"beer": {"latest": 119}})
+            if wd_next_number("beer")[0] is not None:
+                raise RuntimeError("применён старый максимум")
+            if wd_sync_from_chz(client, "beer") != 12 or wd_next_number("beer")[0] != 13:
+                raise RuntimeError("ошибка пересчёта по дате")
+            if wd_next_number("water")[0] != 23:
+                raise RuntimeError("затронута другая группа")
+            check = WdCheck(pg="beer", inn="demo", items=[WdItem("a", cis="a", pg="beer", ok=True)])
+            for key, day, number, status, expected in (
+                    ("other-pc", "2026-12-24", 13, "CHECKED_OK", 14),
+                    ("prior", "2026-10-10", 14, "CHECKED_OK", 15),
+                    ("pending", "2026-12-25", 15, "IN_PROGRESS", 16)):
+                add(key, day, number, status)
+                result = withdrawal_send(client, check, WdParams(number=number))[0]
+                if not result.error or wd_next_number("beer")[0] != expected:
+                    raise RuntimeError("повтор занятого номера или неверная подсказка")
+                env["send_signed_document"].assert_not_called()
+            _wd_journal_add({"pg": "beer", "number": "16", "status": "SENT", "doc_id": "local"})
+            if wd_sync_from_chz(client, "beer") != 13 or wd_next_number("beer")[0] != 17:
+                raise RuntimeError("потеря локальной отправки")
+        return "дата ЧЗ, старый максимум, другая группа, второй ПК и занятые номера"
+
+    step("вывод из оборота: продолжение по дате", withdrawal_date_check)
+
     def withdrawal_products_check():
         from unittest.mock import patch, MagicMock
         row = {"cis": "sample", "primary_document_number": "7", "primary_document_type": "OTHER"}
@@ -31893,13 +32005,13 @@ def run_selftest(args: List[str]) -> int:
         client.document_content.return_value = {"body": body}
         docs = [{"number": "test-item-doc", "status": "CHECKED_OK", "type": "LK_RECEIPT"}]
         with patch.dict(globals(), wd_chz_withdrawals=lambda *a: docs, _wd_chz_cache=lambda: {},
-                        _wd_chz_cache_save=MagicMock(), wd_counter_last=lambda *a: 20,
+                        _wd_counters=lambda: {}, _wd_chz_cache_save=MagicMock(), wd_counter_last=lambda *a: 20,
                         wd_counter_set=MagicMock(), wd_journal=MagicMock()) as env:
             if wd_sync_from_chz(client, "beer") != 7:
                 raise RuntimeError("номер позиции не дошёл до сверки")
             env["wd_counter_set"].assert_not_called()
-            env["wd_journal"].assert_not_called()
-            env["_wd_chz_cache_save"].assert_called_once_with({"beer": {"test-item-doc": 7}})
+            client.document_info.assert_not_called()
+            env["_wd_chz_cache_save"].assert_called_once_with({f"dated-v1:beer:{client.inn}": {"test-item-doc": 7}})
         return "товарные строки, совпадение номеров, конфликт и сохранение счётчика"
 
     step("вывод из оборота: номер в товарах", withdrawal_products_check)
@@ -31929,7 +32041,7 @@ def run_selftest(args: List[str]) -> int:
         client.document_info.return_value = {}
         docs = [{"number": "missing", "status": "CHECKED_OK", "type": "LK_RECEIPT"}]
         with patch.dict(globals(), wd_chz_withdrawals=lambda *a: docs, _wd_chz_cache=lambda: {},
-                        _wd_chz_cache_save=lambda *a: None, wd_counter_last=lambda *a: 12,
+                        _wd_counters=lambda: {}, _wd_chz_cache_save=lambda *a: None, wd_counter_last=lambda *a: 12,
                         wd_counter_set=MagicMock(), wd_journal=MagicMock(), send_signed_document=MagicMock()) as env:
             row = dict(doc_id="other", pg="beer", number="18", status="CHECKED_OK")
             env["wd_journal"].return_value = [row]
