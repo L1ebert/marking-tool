@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.37"
+APP_VERSION = "4.9.38"
 WHATS_NEW = (
+    "При загрузке файла статус берётся из ответа с недостающими данными без повторного запроса.",
     "«Сроки годности» читают до 5 000 кодов за раз, в запросе до 500.",
     "На 8 ГБ сверка идёт в один поток без лишней паузы после ответа. Видна скорость проверки.",
 )
@@ -25007,13 +25008,13 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
 
 def _stage_refresh_status(client: "ChzClient", con, counts: Counter, say: Callable[[float, str], None],
                           stop: Optional[threading.Event], workers: int, rps: float) -> bool:
-    """Статус каждого кода из файла — заново из Честного знака. Строки не удаляются: выведенный из оборота
+    """Статусы строк need=0 до обогащения. Для need=1 статус получит _stage_info. Строки не удаляются: выведенный из оборота
     остаётся в списке уже с актуальным статусом. → True — остановлено."""
-    total = int(con.execute("SELECT COUNT(*) FROM stage").fetchone()[0])
+    total = int(con.execute("SELECT COUNT(*) FROM stage WHERE need=0").fetchone()[0])
     done = 0
     last = 0
     while True:
-        rows = con.execute("SELECT rowid, cis FROM stage WHERE rowid > ? ORDER BY rowid LIMIT ?",
+        rows = con.execute("SELECT rowid, cis FROM stage WHERE need=0 AND rowid > ? ORDER BY rowid LIMIT ?",
                            (last, EXPIRY_INFO_BATCH)).fetchall()
         if not rows:
             return False
@@ -25069,6 +25070,12 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
             return res
         counts["listed"] = added
         need = int(con.execute("SELECT COUNT(*) FROM stage WHERE need = 1").fetchone()[0])
+        # _stage_info сбрасывает need. Сначала проверяем остальные строки, включая
+        # выведенные по файлу: их статус тоже мог измениться.
+        if logged and client is not None and added > need:
+            if _stage_refresh_status(client, con, counts, say, stop, workers, rps):
+                res.stopped = True
+                return res
         if need and logged and client is not None:
             if _stage_info(client, con, counts, say, stop, workers, rps):
                 res.stopped = True
@@ -25083,9 +25090,6 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
                                 if what == ["кода упаковки, в которую вложен код"] else " — эти сведения не заполнены")
                              + ". Войдите в Честный знак и загрузите файл снова: программа доберёт их сама.")
         if logged and client is not None and added:
-            if _stage_refresh_status(client, con, counts, say, stop, workers, rps):
-                res.stopped = True
-                return res
             counts["retired"] = int(con.execute(
                 "SELECT COUNT(*) FROM stage WHERE status IN ('RETIRED', 'WRITTEN_OFF')").fetchone()[0])
         elif added and not logged:
@@ -30493,6 +30497,22 @@ def run_selftest(args: List[str]) -> int:
                     or {r.status for r in retired["rows"]} != {"RETIRED"}):
                 raise RuntimeError(f"файл из ЛК прочитан неверно: {res.total}, {[r.as_tuple() for r in rows]}, "
                                    f"{retired['matched']}, {shown['matched']}")
+            # В файле нет столбца parent. Активный код требует дополнения,
+            # два выведенных требуют только актуального статуса.
+            class FileClient(FakeChz):
+                logged_in = True
+
+                def info_chunk(self, chunk, **kwargs):
+                    requested.extend(chunk)
+                    return super().info_chunk(chunk, **kwargs)
+
+            requested = []
+            online = ExpiryStore(Path(tmp) / "online.sqlite3")
+            loaded = expiry_import_file(lk, FileClient(False), online, pg="water", workers=1, rps=1000)
+            if (sorted(requested) != sorted([inner[0], inner[1], f"01{gt_u}21U0004"])
+                    or loaded.total != 3 or online.query(bounds, show="retired")["matched"] != 1
+                    or online.query(bounds)["matched"] != 2):
+                raise RuntimeError(f"неверная проверка статусов при импорте: {requested}, {loaded.counts}")
             # формат настоящей выгрузки ЛК: строка фильтра, «Код», «Владелец» числом, «Состояние кода», дочерние КМ
             wb = openpyxl.Workbook()
             ws = wb.active
