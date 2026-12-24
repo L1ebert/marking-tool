@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.50"
+APP_VERSION = "4.9.51"
 WHATS_NEW = (
+    "«Вывод из оборота» проверяет коды независимо от сверки номера. Перед отправкой сверка обязательна.",
     "«Сроки годности» сохраняют загрузку файла после остановки. Нажмите «Продолжить загрузку…».",
     "При потере связи проверка повторяется автоматически. Защита от второго запуска с той же базой.",
     "«Сроки годности» показывают этапы сохранения и прошедшее время после сверки статусов.",
@@ -26876,6 +26877,7 @@ class WdCheck:
     pg: str = ""                                            # товарная группа операции
     number: Optional[int] = None                            # следующий номер документа
     number_note: str = ""                                   # откуда номер («последний в ЧЗ — №4 от …»)
+    number_error: str = ""                                  # ошибка сверки не отменяет проверку кодов
 
     @property
     def to_send(self) -> List[WdItem]:
@@ -27358,6 +27360,7 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
     cache = _wd_chz_cache()
     known = dict(cache.get(pg) or {})
     unread = 0
+    example = ""
     last: Optional[int] = None
     for i, doc in enumerate(docs):
         if stop is not None and stop.is_set():
@@ -27374,6 +27377,8 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
                 status = str(brief.get("status") or "").upper()
                 if info is None or status in ("CHECKED_OK", "WAIT_ACCEPTANCE", "IN_PROGRESS", ""):
                     unread += 1
+                    if not example:
+                        example = ", ".join(v for v in (brief["date"], doc_id, status) if v)
                 continue
             if doc_id:
                 known[doc_id] = number
@@ -27385,8 +27390,9 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
     except OSError as exc:
         log_event("withdrawal_chz_cache_error", error=str(exc))
     if unread:
-        raise ChzError(f"Честный знак не отдал номер у {unread} документов вывода. "
-                       "Сверку не закончил, чтобы не взять уже занятый номер.")
+        detail = f" Первый такой документ ЧЗ — {example}." if example else ""
+        raise ChzError(f"Не удалось прочитать номер первичного документа. Документов без номера — {unread}."
+                       + detail + " Проверьте документ в личном кабинете и повторите сверку.")
     local = wd_counter_last(pg)
     if last is not None and (local is None or last > local):
         wd_counter_set(pg, last, "сверено с Честным знаком")
@@ -27958,6 +27964,8 @@ class WithdrawTab(ttk.Frame):
             self._number_sync = False
             self.load_number()
             self.status.configure(text=f"Номер с Честным знаком не сверен: {_short(str(exc), 220)}")
+            if ask_login:
+                show_error(APP_TITLE, str(exc), parent=self.root)
 
         if not self.app.chz.run(self, work, done, failed, self._on_progress):
             self._number_sync = False
@@ -28178,14 +28186,17 @@ class WithdrawTab(ttk.Frame):
             if check.stopped or self.stop_flag.is_set():
                 check.stopped = True
                 return check
+            if not send_after or not check.to_send:
+                return check
             try:
                 wd_sync_from_chz(self.app.chz.client, pg, progress, self.stop_flag)
-            except ChzError:
-                if not self.stop_flag.is_set():
-                    raise
-                check.stopped = True
-                return check
-            check.number, check.number_note = wd_next_number(pg)
+                check.number, check.number_note = wd_next_number(pg)
+            except Exception as exc:
+                if self.stop_flag.is_set():
+                    check.stopped = True
+                else:
+                    check.number_error = str(exc) or type(exc).__name__
+                    log_event("withdrawal_number_failed", {"pg": pg, "error": type(exc).__name__})
             return check
 
         def done(check: WdCheck):
@@ -28199,9 +28210,16 @@ class WithdrawTab(ttk.Frame):
             if not check.stopped:
                 self._mark_struck(check)
                 self.status.configure(text=_short(wd_strike_text(check), 400))
-            if not self.number_var.get().strip() and check.number is not None:
-                self.number_var.set(str(check.number))
-            self.lbl_number.configure(text=check.number_note)
+            if send_after and not check.stopped and check.to_send:
+                if check.number_error:
+                    self.lbl_number.configure(text="Номер не сверен")
+                    self.status.configure(text="Коды проверены. Отправка заблокирована до сверки номера.")
+                    show_error(APP_TITLE, "Коды проверены. Документ не отправлен.\n\n" + check.number_error
+                               + "\n\nДля повторной сверки нажмите «Сверить с ЧЗ».", parent=self.root)
+                    return
+                if not self.number_var.get().strip() and check.number is not None:
+                    self.number_var.set(str(check.number))
+                self.lbl_number.configure(text=check.number_note)
             if check.stopped:
                 self.status.configure(text="Проверка остановлена.")
                 return
@@ -31778,6 +31796,42 @@ def run_selftest(args: List[str]) -> int:
     step("сроки годности: защита загрузки", expiry_writer_check)
     step("сроки годности: параллельные запросы", expiry_stream_check)
     step("сроки годности: коды на балансе (имитация ЧЗ)", expiry_check)
+    def withdrawal_number_check():
+        from unittest.mock import MagicMock, patch
+        tab = MagicMock()
+        tab.busy = False
+        tab.stop_flag = threading.Event()
+        tab._pg.return_value = "beer"
+        tab._params.return_value = (WdParams(), "")
+        tab._codes.return_value = ["demo"]
+        tab.number_var.get.return_value = "13"
+        def run(widget, work, done, failed, progress):
+            done(work(progress))
+            return True
+        tab.app.chz.run.side_effect = run
+        result = WdCheck(pg="beer", items=[WdItem("demo", pg="beer", ok=True)])
+        with patch.dict(globals(), withdrawal_check=MagicMock(return_value=result),
+                        wd_sync_from_chz=MagicMock(side_effect=ChzError("нет номера")),
+                        show_error=MagicMock(), wd_next_number=MagicMock(return_value=(13, "тест"))) as env:
+            WithdrawTab.run_check(tab)
+            env["wd_sync_from_chz"].assert_not_called()
+            env["show_error"].assert_not_called()
+            tab._show_check.assert_called_once_with(result)
+            tab.number_var.set.assert_not_called()
+            tab.confirm_and_send.assert_not_called()
+            WithdrawTab.run_check(tab, True)
+            tab.confirm_and_send.assert_not_called()
+            if tab._show_check.call_count != 2 or tab._mark_struck.call_count != 2 or not result.number_error:
+                raise RuntimeError("потеря результатов при ошибке сверки")
+            env["show_error"].assert_called_once()
+            env["wd_sync_from_chz"].side_effect = None
+            env["withdrawal_check"].return_value = WdCheck(pg="beer", items=result.items)
+            WithdrawTab.run_check(tab, True)
+            tab.confirm_and_send.assert_called_once()
+        return "проверка без номера, результаты при сбое, подтверждение после сверки"
+
+    step("вывод из оборота: независимая проверка кодов", withdrawal_number_check)
+
     def stop_send_check():
         from unittest.mock import MagicMock, patch
         stop = threading.Event()
