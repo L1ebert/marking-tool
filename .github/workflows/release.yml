@@ -1,0 +1,56 @@
+name: Publish marking tool
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Универсальный инструмент маркировки.py'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: marking-tool-release
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and verify update
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, re, zipfile
+          program = Path("Универсальный инструмент маркировки.py")
+          notes = Path("Прочитай меня.txt")
+          src = program.read_text(encoding="utf-8-sig")
+          compile(src, str(program), "exec")
+          version, = re.findall(r'^APP_VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"$', src, re.M)
+          archive = f"markirovka-{version}.zip"
+          with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+              z.write(program)
+              z.write(notes)
+          with zipfile.ZipFile(archive) as z:
+              assert z.testzip() is None and z.read(program.name) == program.read_bytes()
+          with open(os.environ["GITHUB_ENV"], "a") as out:
+              print(f"VERSION={version}", file=out)
+          PY
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "Release already exists"
+            exit 0
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION"; then
+            echo "Tag already exists. Verify it manually."
+            exit 1
+          fi
+          if [ "$VERSION" = 4.9.39 ]; then
+            gh release create "v$VERSION" "markirovka-$VERSION.zip" --title "$VERSION" --target "$GITHUB_SHA" --latest --notes 'В «Сроках годности» ускорены загрузка файла и проверка статусов. При импорте убраны повторные запросы статуса для кодов, по которым уже получены сведения. Программа выбирает от 2 000 до 20 000 строк с учётом памяти и процессора, отправляет до 1 000 кодов за запрос и снижает нагрузку при нехватке памяти.'
+          else
+            gh release create "v$VERSION" "markirovka-$VERSION.zip" --title "$VERSION" --target "$GITHUB_SHA" --latest --generate-notes
+          fi
