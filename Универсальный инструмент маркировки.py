@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.51"
+APP_VERSION = "4.9.52"
 WHATS_NEW = (
+    "«Вывод из оборота» читает вложенные реквизиты ЧЗ и ищет номер по ID документа в журнале отправок.",
     "«Вывод из оборота» проверяет коды независимо от сверки номера. Перед отправкой сверка обязательна.",
     "«Сроки годности» сохраняют загрузку файла после остановки. Нажмите «Продолжить загрузку…».",
     "При потере связи проверка повторяется автоматически. Защита от второго запуска с той же базой.",
@@ -27269,35 +27270,83 @@ def wd_next_number(pg: str) -> Tuple[Optional[int], str]:
     return last + 1, f"последний — №{last} ({src})"
 
 
-def wd_doc_primary_number(info: Optional[Dict[str, Any]]) -> Optional[int]:
-    """Номер первичного документа из сведений Честного знака. Поле number в списке — это номер документа ЧЗ, его не берём."""
-    if not isinstance(info, dict):
+def _wd_primary_int(value):
+    """Числовая часть в конце номера, без усечения длинных чисел и UUID."""
+    text = str(value).strip()
+    if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", text):
         return None
-    places: List[Dict[str, Any]] = [info]
-    for key in ("body", "content", "document"):
-        val = info.get(key)
-        if isinstance(val, str):
-            text = val.strip()
-            if text.startswith("{"):
+    match = re.search(r"(?<!\d)([0-9]{1,9})$", text)
+    return int(match[1]) if match else None
+
+
+def wd_doc_primary_number(info: Optional[Dict[str, Any]], doc_id: str = "") -> Optional[int]:
+    """Только реквизиты одного документа. Не ищем номер среди товаров, ссылок или подписей."""
+    import base64
+    fields = ("document_number", "documentNumber", "primary_document_number", "primaryDocumentNumber")
+    numbers = set()
+
+    def add(value):
+        if value is not None and str(value).strip():
+            numbers.add(_wd_primary_int(value))
+
+    def visit(value, depth=0, primary=False):
+        if depth > 7:
+            return
+        if isinstance(value, str):
+            text = value.lstrip("\ufeff \t\r\n")
+            if text.startswith(("ey", "ew", "PD", "PH", "77u/")):
                 try:
-                    val = json.loads(text)
-                except ValueError:
-                    val = None
-            elif "<" in text:
-                found = re.search(r"<(?:document_number|primary_document_number)>\s*([^<]+?)\s*</", text)
-                if found:
-                    number = _wd_int(found.group(1))
-                    if number is not None:
-                        return number
-                continue
-        if isinstance(val, dict):
-            places.append(val)
-    for place in places:
-        raw = _pick(place, "document_number", "documentNumber", "primary_document_number", "primaryDocumentNumber")
-        number = _wd_int(raw)
-        if number is not None:
-            return number
-    return None
+                    text = base64.b64decode("".join(text.split()), validate=True).decode("utf-8-sig").strip()
+                except (ValueError, UnicodeError):
+                    return
+            if text.startswith("<"):
+                import xml.etree.ElementTree as ET
+                if "<!DOCTYPE" in text or "<!ENTITY" in text:
+                    return
+                try:
+                    root = ET.fromstring(text)
+                except ET.ParseError:
+                    return
+
+                def xml_fields(node, level=0, in_primary=False):
+                    tag = node.tag.split("}")[-1]
+                    if tag in fields or (in_primary and tag == "number"):
+                        add(node.text)
+                    elif level < 6 and (level == 0 or tag in ("body", "document", "content", "primaryDocument",
+                                                               "primary_document", "receipt", "withdrawal")):
+                        for child in node:
+                            xml_fields(child, level + 1, tag in ("primary_document", "primaryDocument"))
+                xml_fields(root)
+                return
+            if not text.startswith(("{", "[")):
+                return
+            try:
+                value = json.loads(text)
+            except (ValueError, RecursionError):
+                return
+        if isinstance(value, list):
+            if len(value) != 1:
+                raise ChzError("Неоднозначный ответ ЧЗ для документа " + doc_id)
+            visit(value[0], depth + 1, primary)
+            return
+        if not isinstance(value, dict):
+            return
+        if not primary and doc_id:
+            ref = _pick(value, "docId", "documentId", "doc_id")
+            if ref and ref != doc_id:
+                raise ChzError("ЧЗ вернул другую карточку вместо документа " + doc_id)
+        for key in fields:
+            add(value.get(key))
+        if primary:
+            add(value.get("number"))
+        for key in ("body", "content", "document", "results", "data", "primaryDocument", "primary_document"):
+            if value.get(key):
+                visit(value[key], depth + 1, key in ("primaryDocument", "primary_document"))
+
+    visit(info)
+    if len(numbers) > 1:
+        raise ChzError("Противоречивые реквизиты документа ЧЗ " + doc_id + ". Проверьте номер в личном кабинете.")
+    return next(iter(numbers), None)
 
 
 def _wd_chz_cache() -> Dict[str, Dict[str, int]]:
@@ -27359,6 +27408,7 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
     docs = wd_chz_withdrawals(client, pg, stop)
     cache = _wd_chz_cache()
     known = dict(cache.get(pg) or {})
+    journal = None
     unread = 0
     example = ""
     last: Optional[int] = None
@@ -27372,13 +27422,30 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
             number = known[doc_id]
         else:
             info = client.document_content(doc_id, pg) if doc_id else None
-            number = wd_doc_primary_number(info)
+            _check_send_stop(stop)
+            number = wd_doc_primary_number(info, doc_id)
+            if number is None and doc_id and hasattr(client, "document_info"):
+                detail = client.document_info(doc_id, pg)
+                _check_send_stop(stop)
+                number = wd_doc_primary_number(detail, doc_id)
+            status = str(brief.get("status") or "").upper()
+            if number is None and doc_id and status == "CHECKED_OK":
+                if journal is None:
+                    journal = {row["doc_id"]: row for row in wd_journal(5000, pg) if row.get("doc_id")}
+                saved = journal.get(doc_id)
+                if saved and saved.get("pg") == pg and saved.get("status") in ("SENT", "CHECKED_OK"):
+                    number = _wd_primary_int(saved.get("number"))
+                    if number is not None:
+                        log_event("withdrawal_number_from_journal", {"pg": pg, "doc_id": doc_id})
             if number is None:
-                status = str(brief.get("status") or "").upper()
                 if info is None or status in ("CHECKED_OK", "WAIT_ACCEPTANCE", "IN_PROGRESS", ""):
                     unread += 1
                     if not example:
-                        example = ", ".join(v for v in (brief["date"], doc_id, status) if v)
+                        example = ", ".join(v for v in (brief["date"], doc_id, status, brief["type"]) if v)
+                        if info is None:
+                            example += " (карточка недоступна)"
+                        else:
+                            example += " (номер в карточке не распознан)"
                 continue
             if doc_id:
                 known[doc_id] = number
@@ -31796,6 +31863,49 @@ def run_selftest(args: List[str]) -> int:
     step("сроки годности: защита загрузки", expiry_writer_check)
     step("сроки годности: параллельные запросы", expiry_stream_check)
     step("сроки годности: коды на балансе (имитация ЧЗ)", expiry_check)
+    def withdrawal_details_check():
+        import base64
+        from unittest.mock import patch, MagicMock
+        body = base64.b64encode(b'{"document_number":"12"}').decode()
+        for value in ({"results": [{"body": body}]}, {"content": {"primaryDocument": {"number": 12}}},
+                      {"body": '<ns:documentNumber xmlns:ns="urn:demo">12</ns:documentNumber>'}):
+            if wd_doc_primary_number(value) != 12:
+                raise RuntimeError("номер не распознан")
+        for value in ({"number": "13"}, {"products": [{"document_number": "13"}]},
+                      {"body": {"document_number": "1234567890"}},
+                      {"body": "<doc><products><document_number>13</document_number></products></doc>"}):
+            if wd_doc_primary_number(value) is not None:
+                raise RuntimeError("ложный номер")
+        for value in ({"results": [{"document_number": 13}, {"document_number": 14}]},
+                      {"docId": "other", "document_number": 12}, {"document_number": 12, "primaryDocumentNumber": 13}):
+            try:
+                wd_doc_primary_number(value, "target")
+            except ChzError:
+                continue
+            raise RuntimeError("принят неоднозначный ответ")
+        client = MagicMock()
+        client.document_content.return_value = {}
+        client.document_info.return_value = {}
+        docs = [{"number": "missing", "status": "CHECKED_OK", "type": "LK_RECEIPT"}]
+        with patch.dict(globals(), wd_chz_withdrawals=lambda *a: docs, _wd_chz_cache=lambda: {},
+                        _wd_chz_cache_save=lambda *a: None, wd_counter_last=lambda *a: 12,
+                        wd_counter_set=MagicMock(), wd_journal=MagicMock(), send_signed_document=MagicMock()) as env:
+            row = dict(doc_id="other", pg="beer", number="18", status="CHECKED_OK")
+            env["wd_journal"].return_value = [row]
+            check = WdCheck(pg="beer", items=[WdItem("a", cis="a", pg="beer", ok=True)])
+            result = withdrawal_send(client, check, WdParams(number=13))
+            if not result[0].error or env["send_signed_document"].called:
+                raise RuntimeError("отправка без номера")
+            row["doc_id"] = "missing"
+            if wd_sync_from_chz(client, "beer") != 18:
+                raise RuntimeError("не найден точный ID")
+            client.document_info.return_value = {"results": [{"body": {"document_number": "19"}}]}
+            if wd_sync_from_chz(client, "beer") != 19:
+                raise RuntimeError("не прочитана карточка")
+        return "вложенные данные, XML, журнал по ID, блокировка при неизвестном номере"
+
+    step("вывод из оборота: реквизиты документа", withdrawal_details_check)
+
     def withdrawal_number_check():
         from unittest.mock import MagicMock, patch
         tab = MagicMock()
