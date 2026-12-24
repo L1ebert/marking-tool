@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.56"
+APP_VERSION = "4.9.57"
 WHATS_NEW = (
+    "«Вывод из оборота» → «Склады по группам…» сохраняет ФИАС и КПП отдельно для каждой товарной группы.",
     "Выписка по выводу показывает товары и GTIN по содержимому КИТУ, включая смешанные короба.",
     "«Вывод из оборота» показывает состав упаковок и сверяет статусы вложений после успешной обработки.",
     "Для пива номер вывода продолжается с последнего успешного документа по дате ЧЗ. Занятые номера пропускаются.",
@@ -1028,7 +1029,7 @@ def load_settings() -> Dict[str, Any]:
         return {}
 
 
-def save_settings(data: Dict[str, Any]) -> None:
+def save_settings(data: Dict[str, Any], *, strict=False) -> None:
     try:
         SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = SETTINGS_FILE.with_suffix(".tmp")
@@ -1036,6 +1037,8 @@ def save_settings(data: Dict[str, Any]) -> None:
         os.replace(tmp, SETTINGS_FILE)
     except Exception as exc:
         log_event("settings_save_error", error=str(exc))
+        if strict:
+            raise
 
 
 # =========================
@@ -26799,8 +26802,50 @@ WD_REASONS = [("UTILIZATION", "Утилизация"), ("DESTRUCTION", "Унич
               ("EXPIRATION", "Истечение срока годности"), ("LOSS", "Утрата"), ("CONFISCATION", "Конфискация"),
               ("MISMATCH", "Пересортица по кодам"), ("OTHER", "Другое")]
 WD_PRIMARY_TYPE = "OTHER"                    # «Прочее» в ЛК
-WD_DEFAULT_FIAS = "928e1cbf-f04d-41a0-be9a-2dcbd900dc37"   # МОД склада (как в выгрузке ЛК: «ФИАС места деятельности»)
-WD_DEFAULT_KPP = "502401001"
+def _wd_place_error(fias, kpp):
+    if not fias:
+        return "Укажите ФИАС ID склада для выбранной группы."
+    if not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", fias):
+        return "Проверьте ФИАС ID склада. Скопируйте идентификатор из личного кабинета ЧЗ (Профиль → МОД)."
+    if kpp and not re.fullmatch(r"[0-9]{9}", kpp):
+        return "КПП должен содержать 9 цифр. Можно оставить поле пустым."
+    return ""
+
+
+def _wd_places(settings):
+    """Старое общее значение относится только к сохранённой группе."""
+    entries = settings.get("warehouses")
+    if not isinstance(entries, dict):
+        pg = settings.get("pg") or EXPIRY_PGS[0]
+        entries = {pg: settings} if isinstance(pg, str) else {}
+    places = {}
+    for pg in EXPIRY_PGS:
+        row = entries.get(pg)
+        row = row if isinstance(row, dict) else {}
+        places[pg] = {key: str(row.get(key) or "").strip() for key in ("fias", "kpp")}
+    return places
+
+
+def _wd_save_places(app, group, places):
+    """Сначала записываем на диск, затем обновляем настройки в открытом окне."""
+    for pg, row in places.items():
+        if row["fias"] or row["kpp"]:
+            error = _wd_place_error(row["fias"], row["kpp"])
+            if error:
+                raise ValueError(f"«{dict(CHZ_PRODUCT_GROUPS)[pg]}». {error}")
+    data = dict(app.settings)
+    if SETTINGS_FILE.exists():
+        saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict):
+            raise ValueError("Не удалось прочитать файл настроек.")
+        data.update(saved)
+    section = dict(data.get("withdraw") or {})
+    section.update(pg=group, warehouses=places, **places[group])
+    data["withdraw"] = section
+    save_settings(data, strict=True)
+    app.settings["withdraw"] = section
+
+
 WD_JOURNAL_FILE = APP_HOME / "withdrawals.jsonl"
 WD_CONFIRM_SHOW = 400          # столько кодов рисует окно сверки; остальные — в Excel
 WD_FOLLOW_MS = 45_000          # как часто тихо дочитывать статус уже отправленного документа
@@ -28220,12 +28265,16 @@ class WithdrawTab(ttk.Frame):
         self.ent_other = ttk.Entry(form, textvariable=self.other_var, width=50)
 
         ttk.Label(form, text="Место вывода — ФИАС ID склада:").grid(row=2, column=0, sticky="w", pady=(6, 0))
-        self.fias_var = tk.StringVar(value=WD_DEFAULT_FIAS)
+        self._places = _wd_places({})
+        self._place_pg = self._pg()
+        self.fias_var = tk.StringVar()
         ttk.Entry(form, textvariable=self.fias_var, width=40).grid(row=2, column=1, sticky="w", padx=(6, 18),
                                                                    pady=(6, 0))
         ttk.Label(form, text="КПП:").grid(row=2, column=2, sticky="w", pady=(6, 0))
-        self.kpp_var = tk.StringVar(value=WD_DEFAULT_KPP)
+        self.kpp_var = tk.StringVar()
         ttk.Entry(form, textvariable=self.kpp_var, width=12).grid(row=2, column=3, sticky="w", padx=(6, 0), pady=(6, 0))
+        ttk.Button(form, text="Склады по группам…", command=self.edit_warehouses).grid(
+            row=2, column=4, sticky="w", padx=(10, 0), pady=(6, 0))
 
         ttk.Label(form, text="Первичный документ:", font=self.app.bold).grid(row=3, column=0, sticky="w", pady=(10, 0))
         ttk.Label(form, text="тип — «Прочее»").grid(row=3, column=1, sticky="w", padx=(6, 0), pady=(10, 0))
@@ -28349,9 +28398,73 @@ class WithdrawTab(ttk.Frame):
     def _set_pg(self, pg: str) -> None:
         if pg in EXPIRY_PGS:
             self.pg_var.set(dict(CHZ_PRODUCT_GROUPS).get(pg, pg))
+            self._switch_place()
+
+    def _place_values(self):
+        rows = _wd_places({"warehouses": self._places})
+        rows[self._place_pg] = {"fias": self.fias_var.get().strip(), "kpp": self.kpp_var.get().strip()}
+        return rows
+
+    def _switch_place(self, places=None):
+        self._places = self._place_values() if places is None else places
+        self._place_pg = self._pg()
+        row = self._places[self._place_pg]
+        self.fias_var.set(row["fias"])
+        self.kpp_var.set(row["kpp"])
+
+    def edit_warehouses(self):
+        win = tk.Toplevel(self.root)
+        win.title("Места вывода из оборота")
+        win.transient(self.root)
+        body = ttk.Frame(win, padding=16)
+        body.pack(fill="both", expand=True)
+        for col, title in enumerate(("Товарная группа", "ФИАС ID склада", "КПП")):
+            ttk.Label(body, text=title, font=self.app.bold).grid(row=0, column=col, sticky="w", padx=4)
+        entries = {}
+        rows = self._place_values()
+        for i, pg in enumerate(EXPIRY_PGS, 1):
+            ttk.Label(body, text=dict(CHZ_PRODUCT_GROUPS)[pg]).grid(row=i, column=0, sticky="w", padx=4)
+            entries[pg] = {}
+            for j, (key, width) in enumerate((("fias", 41), ("kpp", 11)), 1):
+                var = tk.StringVar(win, value=rows[pg][key])
+                entries[pg][key] = var
+                ttk.Entry(body, textvariable=var, width=width).grid(row=i, column=j, sticky="ew", padx=4, pady=4)
+        body.columnconfigure(1, weight=1)
+        footer = ttk.Frame(body)
+        footer.grid(row=len(rows)+1, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        ttk.Label(footer, text="Пустые группы можно заполнить позже. Адреса сохраняются на этом компьютере.",
+                  style="Muted.TLabel").pack(anchor="w", pady=(0, 6))
+
+        def copy_fias():
+            value = entries["softdrinks"]["fias"].get().strip()
+            error = _wd_place_error(value, "")
+            if error:
+                show_error(APP_TITLE, "Безалкогольные напитки и соки. " + error, parent=win)
+                return
+            for pg in ("water", "nabeer"):
+                entries[pg]["fias"].set(value)
+
+        def save():
+            updated = {pg: {key: var.get().strip() for key, var in fields.items()}
+                       for pg, fields in entries.items()}
+            try:
+                _wd_save_places(self.app, self._pg(), updated)
+            except (OSError, ValueError, TypeError) as exc:
+                show_error(APP_TITLE, f"Склады не сохранены. {exc}", parent=win)
+                return
+            self._switch_place(updated)
+            win.destroy()
+            self.status.configure(text="ФИАС и КПП сохранены по товарным группам на этом компьютере.")
+
+        ttk.Button(footer, text="ФИАС соков → вода и безалкогольное пиво", command=copy_fias).pack(side="left")
+        ttk.Button(footer, text="Сохранить", command=save, style="Accent.TButton").pack(side="right")
+        ttk.Button(footer, text="Отмена", command=win.destroy).pack(side="right", padx=6)
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.grab_set()
 
     def _pg_changed(self):
         """Другая группа — прежняя проверка не годится; номер — по счётчику этой группы."""
+        self._switch_place()
         self.check = None
         self.tree.delete(*self.tree.get_children())
         self.ptree.delete(*self.ptree.get_children())
@@ -28587,12 +28700,11 @@ class WithdrawTab(ttk.Frame):
             return None, "Заполните наименование первичного документа (например, «Списание»)."
         if p.reason == "OTHER" and not p.reason_other:
             return None, "Для причины «Другое» опишите причину."
-        if not p.fias:
-            return None, "Укажите ФИАС ID склада (место вывода из оборота)."
-        if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", p.fias):
-            return None, "ФИАС ID — вида 928e1cbf-xxxx-xxxx-xxxx-xxxxxxxxxxxx (скопируйте из ЛК: Профиль → МОД)."
-        if p.kpp and not re.fullmatch(r"\d{9}", p.kpp):
-            return None, "КПП — 9 цифр (или оставьте пустым)."
+        if self._place_pg != self._pg():
+            return None, "Группа изменилась. Выберите склад заново."
+        error = _wd_place_error(p.fias, p.kpp)
+        if error:
+            return None, error
         number = self.number_var.get().strip()
         if number:
             if not number.isdigit() or int(number) < 1:
@@ -29234,8 +29346,13 @@ class WithdrawTab(ttk.Frame):
 
     # ── настройки ──
     def collect_settings(self) -> Dict[str, Any]:
-        return {"reason": self._reason(), "pg": self._pg(), "fias": self.fias_var.get().strip(),
-                "kpp": self.kpp_var.get().strip(),
+        places = self._place_values()
+        saved = _wd_places(self.app.settings.get("withdraw") or {})
+        for pg, row in places.items():
+            if _wd_place_error(row["fias"], row["kpp"]):
+                places[pg] = saved[pg]
+        return {"reason": self._reason(), "pg": self._pg(), "warehouses": places,
+                **places[self._pg()],
                 "doc_name": self.doc_name_var.get().strip(), "last_dir": self.last_dir}
 
     def apply_settings(self, s: Dict[str, Any]) -> None:
@@ -29243,11 +29360,11 @@ class WithdrawTab(ttk.Frame):
         if label:
             self.reason_var.set(label)
         self._set_pg(str(s.get("pg") or ""))
+        self._switch_place(_wd_places(s))
         self.load_number()
         self.refresh_journal()
-        for key, var in (("fias", self.fias_var), ("kpp", self.kpp_var), ("doc_name", self.doc_name_var)):
-            if str(s.get(key) or "").strip():
-                var.set(str(s[key]))
+        if str(s.get("doc_name") or "").strip():
+            self.doc_name_var.set(str(s["doc_name"]))
         self.last_dir = str(s.get("last_dir") or "")
         self._reason_changed()
 
@@ -32357,6 +32474,60 @@ def run_selftest(args: List[str]) -> int:
     step("сроки годности: защита загрузки", expiry_writer_check)
     step("сроки годности: параллельные запросы", expiry_stream_check)
     step("сроки годности: коды на балансе (имитация ЧЗ)", expiry_check)
+
+    def wd_warehouses_check():
+        from unittest.mock import patch, MagicMock
+        from types import SimpleNamespace
+        from tempfile import TemporaryDirectory
+        first = "11111111-1111-4111-8111-111111111111"
+        second = "22222222-2222-4222-8222-222222222222"
+        tab = object.__new__(WithdrawTab)
+        tab.app = SimpleNamespace(settings={"other": 17})
+        interp = tk.Tcl()
+        for field in ("pg", "fias", "kpp", "reason", "doc_name", "other", "action_date", "doc_date", "number"):
+            setattr(tab, field + "_var", tk.StringVar(interp))
+        tab.action_date_var.set("01.01.2020")
+        tab.doc_date_var.set("01.01.2020")
+        tab.doc_name_var.set("Списание")
+        tab._places, tab._place_pg = _wd_places({}), "beer"
+        for key in ("load_number", "refresh_journal", "sync_number", "_reason_changed", "tree",
+                    "ptree", "lbl_positions", "lbl_summary"):
+            setattr(tab, key, MagicMock())
+        tab.apply_settings({"pg": "beer", "fias": first, "kpp": "123456789"})
+        assert tab.fias_var.get() == first
+        tab.pg_var.set(dict(CHZ_PRODUCT_GROUPS)["water"])
+        tab._pg_changed()
+        assert not tab.fias_var.get() and not tab.kpp_var.get() and tab._params()[0] is None
+        tab.fias_var.set(second)
+        tab._set_pg("beer")
+        assert tab.fias_var.get() == first
+        with TemporaryDirectory() as tmp, patch.dict(globals(), SETTINGS_FILE=Path(tmp)/"warehouse.json"):
+            rows = tab._place_values()
+            for group in ("nabeer", "softdrinks"):
+                rows[group]["fias"] = second
+            _wd_save_places(tab.app, "beer", rows)
+            saved = load_settings()
+            assert saved["other"] == 17
+            tab.apply_settings(saved["withdraw"])
+            for group in EXPIRY_PGS:
+                tab._set_pg(group)
+                params, error = tab._params()
+                assert not error, error
+                doc = json.loads(wd_document_json("demo", params, "1", ["test"]))
+                assert doc["fias_id"] == (first if group == "beer" else second)
+                assert doc.get("kpp", "") == ("123456789" if group == "beer" else "")
+            tab.fias_var.set("bad")
+            assert tab.collect_settings()["warehouses"] == rows
+            try:
+                _wd_save_places(tab.app, "softdrinks", tab._place_values())
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Сохранён неверный ФИАС")
+            assert load_settings() == saved
+
+    step("вывод из оборота: склады по группам", wd_warehouses_check)
+
     def wd_products_check():
         from unittest.mock import patch, MagicMock
         first = "0465050500012" + gs1_check_digit("0465050500012")
