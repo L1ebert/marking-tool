@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.54"
+APP_VERSION = "4.9.55"
 WHATS_NEW = (
+    "«Вывод из оборота» показывает состав упаковок и сверяет статусы вложений после успешной обработки.",
     "Для пива номер вывода продолжается с последнего успешного документа по дате ЧЗ. Занятые номера пропускаются.",
     "«Вывод из оборота» учитывает номер первичного документа в строках товаров при сверке с ЧЗ.",
     "«Вывод из оборота» читает вложенные реквизиты ЧЗ и ищет номер по ID документа в журнале отправок.",
@@ -26828,6 +26829,8 @@ class WdItem:
     ok: bool = False
     verdict: str = ""              # «пойдёт в документ» или почему нет
     covered_by: str = ""           # уже внутри другого кода из списка
+    contents: List[str] = field(default_factory=list)   # только штучные коды
+    incomplete: bool = False
 
     @property
     def kind_ru(self) -> str:
@@ -27017,7 +27020,10 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
     inside_of: Dict[str, str] = {}           # псевдоним кода → код из списка, внутри которого он лежит
     for item in res.items:
         if item.ok and item.kind in ("GROUP", "LEVEL1"):
-            for child in infos[item.source].child_codes:
+            info = infos[item.source]
+            item.contents = list(info.child_codes)
+            item.incomplete = not item.contents or len(item.contents) != info.children
+            for child in item.contents:
                 inside_of.setdefault(_cis_alias(child), item.cis)
     boxes = [i for i in res.items if i.ok and i.units == -1]
     for n, box in enumerate(boxes):
@@ -27026,7 +27032,9 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
             return res
         say(n / max(1, len(boxes)), f"Считаю вложения коробов и паллет: {n} из {len(boxes)}…")
         units = 0
-        level = list(infos[box.source].child_codes)
+        root = infos[box.source]
+        level = list(root.child_codes)
+        box.incomplete = not level or len(level) != root.children
         for _depth in range(4):
             if not level:
                 break
@@ -27034,24 +27042,64 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
                 inside_of.setdefault(_cis_alias(child), box.cis)
             got = chz_lookup_raw(client, level, None, stop, prefer_ki=True)
             nxt: List[str] = []
-            for child_info in got.values():
+            if stop is not None and stop.is_set():
+                res.stopped = True
+                return res
+            if len(got) != len(level):
+                box.incomplete = True
+            for child, child_info in got.items():
                 kind = _package_type(child_info.raw)
-                if kind == "UNIT":
+                if not child_info.found or not kind or child_info.cis != child:
+                    box.incomplete = True
+                if kind in ("UNIT", "LEVEL0"):
                     units += 1
+                    box.contents.append(child)
                 elif kind in ("GROUP", "LEVEL1"):
                     units += len(child_info.child_codes) or int(child_info.children or 0)
+                    box.contents.extend(child_info.child_codes)
+                    if not child_info.child_codes or len(child_info.child_codes) != child_info.children:
+                        box.incomplete = True
                     for c in child_info.child_codes:
                         inside_of.setdefault(_cis_alias(c), box.cis)
                 else:
+                    if not child_info.child_codes or len(child_info.child_codes) != child_info.children:
+                        box.incomplete = True
                     nxt.extend(child_info.child_codes)
             level = nxt
+        box.contents = list(dict.fromkeys(box.contents))
+        box.incomplete |= bool(level) or not units or units != len(box.contents)
         box.units = units
-    for item in res.items:                   # код уже внутри другого кода из списка — выбудет вместе с ним
+    for item in res.items:                   # вложенные коды учитываем один раз
         owner = inside_of.get(_cis_alias(item.cis)) if item.cis else None
         if item.ok and owner and owner != item.cis:
             item.ok = False
             item.covered_by = owner
-            item.verdict = f"уже внутри {owner} из списка — выбудет вместе с ним"
+            item.verdict = f"В составе упаковки {owner}"
+    # Если в списке также есть промежуточный короб, показываем отправляемую упаковку.
+    parents = {i.cis: i.covered_by for i in res.items if i.covered_by}
+    roots = {i.cis: i for i in res.to_send if i.kind != "UNIT"}
+    for item in res.items:
+        if item.covered_by:
+            owner = item.covered_by
+            visited = set()
+            while owner in parents and owner not in visited:
+                visited.add(owner)
+                owner = parents[owner]
+            if owner not in roots:
+                raise ChzError("Не удалось определить внешнюю упаковку. Проверьте состав в ЧЗ.")
+            item.covered_by = owner
+            item.verdict = f"В составе упаковки {owner}"
+    occupied = set()
+    for box in roots.values():
+        if occupied.intersection(box.contents):
+            raise ChzError("Один код найден в нескольких упаковках. Обновите состав в ЧЗ и повторите проверку.")
+        occupied.update(box.contents)
+        if box.incomplete:
+            box.verdict = "Состав получен не полностью — проверьте перед отправкой"
+    for item in res.items:
+        if not item.ok and not item.covered_by and item.cis and item.cis in occupied:
+            raise ChzError(f"В упаковку входит отклонённый код {item.cis} ({item.verdict}). "
+                           "Проверьте состав упаковки перед списанием.")
     log_event("withdrawal_check", {"codes": total, "to_send": len(res.to_send), "duplicates": res.duplicates,
                                    "not_codes": len(res.not_codes)})
     return res
@@ -27060,7 +27108,7 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
 def wd_reject_reason(item: WdItem) -> str:
     """Короткая причина, почему код в документ вывода не входит."""
     if item.covered_by:
-        return "уже внутри другого кода из списка"
+        return "в составе упаковки"
     v = item.verdict or ""
     if v.startswith("нет в Честном знаке"):
         return "нет в Честном знаке"
@@ -27084,10 +27132,10 @@ def wd_reject_reason(item: WdItem) -> str:
 
 
 def wd_strike_counts(check: WdCheck) -> Counter:
-    """Сколько кодов не войдёт в документ, по причинам: отказы проверки, повторы и строки не про код."""
+    """Отклонённые строки без вложений, учтённых через упаковку."""
     reasons: Counter = Counter()
     for it in check.items:
-        if not it.ok:
+        if not it.ok and not it.covered_by:
             reasons[wd_reject_reason(it)] += 1
     if check.duplicates:
         reasons["повтор"] += check.duplicates
@@ -27097,13 +27145,97 @@ def wd_strike_counts(check: WdCheck) -> Counter:
 
 
 def wd_strike_text(check: WdCheck) -> str:
-    """Итог вычёркивания одной фразой: сколько, по каким причинам, и что в документ они не входят."""
     reasons = wd_strike_counts(check)
-    n = sum(reasons.values())
-    if not n:
-        return "Вычёркивать нечего: все коды проходят в документ."
-    parts = "; ".join(f"{name} — {count}" for name, count in reasons.most_common())
-    return f"Вычеркнуто {n}: {parts}. В документ эти коды не входят."
+    direct = groups = boxes = incomplete = 0
+    for it in check.to_send:
+        if it.kind == "UNIT":
+            direct += 1
+        elif it.kind in ("GROUP", "LEVEL1"):
+            groups += max(0, it.units)
+        else:
+            boxes += max(0, it.units)
+        incomplete += int(it.incomplete)
+    text = f"Напрямую {direct} шт. · В составе КИТУ {boxes} шт."
+    if groups:
+        text += f" · В групповых упаковках {groups} шт."
+    text += f" · Отклонено строк {sum(reasons.values())}"
+    if reasons:
+        text += " (" + ", ".join(f"{k} — {v}" for k, v in reasons.most_common()) + ")"
+    if incomplete:
+        text += f" · Неполный состав у {incomplete} упак., итог предварительный"
+    return text
+
+
+def _wd_boxes(items):
+    return {i.cis: {"codes": i.contents, "units": i.units, "incomplete": i.incomplete}
+            for i in items if i.ok and i.kind != "UNIT" and i.cis}
+
+
+def _wd_snapshot_path(doc_id):
+    import hashlib
+    name = hashlib.sha256(doc_id.encode("utf-8")).hexdigest()
+    return WD_JOURNAL_FILE.parent / "withdraw_contents" / (name + ".json")
+
+
+def _wd_save_snapshot(doc_id, data):
+    path = _wd_snapshot_path(doc_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _wd_snapshot(doc_id):
+    return json.loads(_wd_snapshot_path(doc_id).read_text(encoding="utf-8"))
+
+
+def _wd_verify_contents(client, rec, progress=None, stop=None):
+    """Только чтение статусов из ЧЗ. Ошибка сверки не меняет результат отправки."""
+    if rec.get("status") not in CHZ_DOC_GOOD or not rec.get("has_contents"):
+        return ""
+    doc_id = rec["doc_id"]
+    try:
+        snap = _wd_snapshot(doc_id)
+        boxes = snap["boxes"]
+        if snap["inn"] and snap["inn"] != client.inn:
+            raise ChzError("Для сверки вложений войдите за организацию документа.")
+        codes = list(dict.fromkeys(c for box in boxes.values() for c in box["codes"]))
+        statuses = {}
+        note = ""
+        for start in range(0, len(codes), CHZ_BATCH):
+            if stop is not None and stop.is_set():
+                note = " · остановлено"
+                break
+            if progress:
+                progress(start / len(codes), f"Документ принят. Проверяю вложения {start} из {len(codes)}…")
+            batch = codes[start:start + CHZ_BATCH]
+            try:
+                records = client.cises_info(batch, stop=stop)
+            except Exception as exc:
+                log_event("withdrawal_contents_network", error=type(exc).__name__)
+                note = " · ошибка запроса, повторите сверку"
+                break
+            for code in batch:
+                info = ChzInfo.from_record(code, records.get(code))
+                if info.found and not info.note and info.cis == code and info.status:
+                    statuses[code] = info.status
+        confirmed = sum(v in EXPIRY_RETIRED for v in statuses.values())
+        active = sum(v == "INTRODUCED" for v in statuses.values())
+        unknown = len(codes) - confirmed - active
+        text = f"Вложения · выбыло {confirmed} из {len(codes)} · в обороте {active} · прочие или без ответа {unknown}"
+        if any(b["incomplete"] for b in boxes.values()):
+            text += " · состав неполный"
+        text += note
+        snap.update(statuses=statuses, checked=datetime.now().strftime("%d.%m.%Y %H:%M"), summary=text)
+        _wd_save_snapshot(doc_id, snap)
+    except Exception as exc:
+        log_event("withdrawal_contents_error", error=type(exc).__name__)
+        text = "Документ принят. Вложения не проверены. " + _short(str(exc), 160)
+    try:
+        _wd_journal_add({"doc_id": doc_id, "contents_report": text})
+    except Exception:
+        text += " · результат сверки не записан"
+    return text
 
 
 # ── нумерация: свой счётчик по группам ──
@@ -27195,23 +27327,33 @@ def _wd_journal_add(rec: Dict[str, Any]) -> None:
                        f"его номер есть в папке отправленных документов. Ошибка записи: {exc}") from exc
 
 
+def _wd_pending(row):
+    return bool(row.get("doc_id") and (row.get("status") not in CHZ_DOC_FINAL or
+                (row.get("status") in CHZ_DOC_GOOD and row.get("has_contents") and not row.get("contents_report"))))
+
+
 def wd_refresh_pending(client: "ChzClient", rows: Sequence[Dict[str, Any]],
                        progress: Optional[Callable[[float, str], None]] = None,
                        stop: Optional[threading.Event] = None, limit: int = 8) -> int:
     """Дочитать документы журнала, у которых ещё нет конечного статуса. → сколько статусов изменилось.
     По одному запросу и с короткой паузой. Ошибка записи журнала не прячется."""
     say = progress or (lambda frac, text: None)
-    pending = [r for r in rows if r.get("doc_id") and str(r.get("status") or "") not in CHZ_DOC_FINAL][:max(0, limit)]
+    pending = [r for r in rows if _wd_pending(r)][:max(0, limit)]
     changed = 0
     for n, r in enumerate(pending):
         if stop is not None and stop.is_set():
             break
         say(n / max(1, len(pending)), f"Статус документа №{r.get('number')}…")
+        if r.get("status") in CHZ_DOC_GOOD:
+            _wd_verify_contents(client, r, progress, stop)
+            changed += 1
+            continue
         info = client.document_info(str(r["doc_id"]), str(r.get("pg") or ""))
         if info is not None:
             res = DocResult.from_info(str(r["doc_id"]), str(r.get("pg") or ""), info)
             if res.status and res.status != str(r.get("status") or ""):
                 _wd_journal_add({"doc_id": r["doc_id"], "status": res.status, "errors": res.errors[:20]})
+                _wd_verify_contents(client, dict(r, status=res.status), progress, stop)
                 changed += 1
         if n + 1 < len(pending):
             if stop is not None:
@@ -27577,6 +27719,7 @@ class WdSent:
     doc_id: str = ""
     result: Optional[DocResult] = None
     error: str = ""
+    contents_report: str = ""
 
 
 def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
@@ -27650,6 +27793,14 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
                    "reason": p.reason, "doc_name": p.doc_name, "action_date": p.action_date,
                    "sent_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "status": "SENT",
                    "positions": wd_positions(items)}
+            boxes = _wd_boxes(items)
+            if boxes:
+                try:
+                    _wd_save_snapshot(sent.doc_id, {"inn": check.inn, "boxes": boxes})
+                    rec["has_contents"] = True
+                except Exception as exc:
+                    log_event("withdrawal_snapshot_error", error=type(exc).__name__)
+                    sent.contents_report = rec["contents_report"] = "Не удалось сохранить состав для сверки."
             _wd_journal_add(rec)
             say(-1.0, f"«{name}»: документ №{number} отправлен, жду обработки в ЧЗ…")
             sent.result = wait_document(client, sent.doc_id, pg, timeout=180.0, progress=progress, stop=stop)
@@ -27658,6 +27809,8 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
                 break
             _wd_journal_add({"doc_id": sent.doc_id, "status": sent.result.status or "SENT",
                              "errors": sent.result.errors[:20]})
+            if sent.result.ok and rec.get("has_contents"):
+                sent.contents_report = _wd_verify_contents(client, dict(rec, status=sent.result.status), progress, stop)
         except Exception as exc:
             sent.error = str(exc)
             log_event("withdrawal_send_error", {"pg": pg, "number": number, "error": str(exc)[:500]})
@@ -27678,8 +27831,8 @@ def write_withdrawal_check_xlsx(path: str, check: WdCheck) -> None:
     ws.append(["Код (как вставлен)", "Код в ЧЗ", "Пойдёт", "Итог проверки", "Вид", "Штук выбудет", "Статус",
                "Доп. статус", "Владелец", "Группа", "GTIN", "Товар", "Срок годности"])
     for it in check.items:
-        ws.append([it.source, it.cis, "да" if it.ok else "нет", it.verdict, it.kind_ru,
-                   it.units if it.units >= 0 else None, CHZ_STATUS_RU.get(it.status, it.status),
+        ws.append([it.source, it.cis, "да" if it.ok else ("в составе" if it.covered_by else "нет"), it.verdict, it.kind_ru,
+                   it.units if it.ok and it.units >= 0 else None, CHZ_STATUS_RU.get(it.status, it.status),
                    CHZ_STATUS_EX_RU.get(it.status_ex, it.status_ex), it.owner,
                    dict(CHZ_PRODUCT_GROUPS).get(it.pg, it.pg), it.gtin, it.product, _ru_date(it.expiration)])
     for raw in check.not_codes:
@@ -27693,6 +27846,15 @@ def write_withdrawal_check_xlsx(path: str, check: WdCheck) -> None:
                     row["packs"] or None, row["boxes"] or None])
     _xlsx_safe(pos)
     _xlsx_header(pos, (16, 50, 18, 16, 14, 12, 18))
+    boxes = _wd_boxes(check.to_send)
+    if boxes:
+        sheet = wb.create_sheet("Вложения")
+        sheet.append(["Код упаковки", "Вложенный код", "Состав"])
+        for parent, box in boxes.items():
+            for child in box["codes"] or [""]:
+                sheet.append([parent, child, "неполный" if box["incomplete"] else "по данным ЧЗ"])
+        _xlsx_safe(sheet)
+        _xlsx_header(sheet, (55, 45, 20))
     wb.save(path)
 
 
@@ -27976,10 +28138,11 @@ class WithdrawTab(ttk.Frame):
         ttk.Button(head, text="Вставить из буфера", command=self.paste_codes).pack(side="right")
         box, self.txt = _make_text(codes, self.app, height=7)
         box.pack(fill="x", pady=(4, 0))
-        THEME.tags(self.txt, struck={"foreground": "muted", "overstrike": True})
+        THEME.tags(self.txt, struck={"foreground": "muted", "overstrike": True},
+                   packed={"background": "row_info", "foreground": "primary"})
         self.txt.tag_raise("struck")
         self.txt.bind("<<Modified>>", self._codes_modified)
-        ttk.Label(codes, text="После проверки непрошедшие строки зачёркнуты: в документ они не входят.",
+        ttk.Label(codes, text="Вложения выделены цветом и учитываются в упаковке. Зачёркнуты только отклонённые строки.",
                   style="Muted.TLabel").pack(anchor="w", pady=(2, 0))
         self.lbl_criteria = ttk.Label(codes, text="", style="Muted.TLabel", justify="left")
         self.lbl_criteria.pack(fill="x")
@@ -27996,6 +28159,7 @@ class WithdrawTab(ttk.Frame):
                                    state="disabled")
         self.btn_stop.pack(side="left")
         ttk.Button(bar, text="Сверку — в Excel…", command=self.save_check).pack(side="left", padx=6)
+        ttk.Button(bar, text="Состав упаковок…", command=self.show_boxes).pack(side="left")
         self.progress = ttk.Progressbar(bar, mode="determinate", length=px(160), maximum=1000)
         self.progress.pack(side="right")
 
@@ -28012,7 +28176,7 @@ class WithdrawTab(ttk.Frame):
         autowrap(self.lbl_summary)
         tf, self.tree = _make_tree(f1, self.app, self.CHECK_COLUMNS, stretch_key="product")
         tf.pack(fill="both", expand=True)
-        THEME.tags(self.tree, bad="row_bad", covered="row_neutral", ok="")
+        THEME.tags(self.tree, bad="row_bad", covered="row_info", ok="row_ok")
         f2 = ttk.Frame(nb)
         self.page_journal = f2
         nb.add(f2, text="Отправленные документы")
@@ -28023,6 +28187,7 @@ class WithdrawTab(ttk.Frame):
         ttk.Button(jb, text="Обновить статусы из ЧЗ", command=self.update_statuses).pack(side="left")
         ttk.Button(jb, text="Подробно (ответ ЧЗ)…", command=self.journal_details).pack(side="left", padx=6)
         ttk.Button(jb, text="Выписка в PDF…", command=self.save_journal_pdf).pack(side="left")
+        ttk.Button(jb, text="Вложения…", command=lambda: self.show_boxes(True)).pack(side="left", padx=6)
         ttk.Label(jb, text="Выписка — если PDF не сохранили при списании. Отмена — в ЛК: «Аннулировать».",
                   style="Muted.TLabel").pack(side="left", padx=(12, 0))
         jf, self.jtree = _make_tree(f2, self.app, self.JOURNAL_COLUMNS, stretch_key="doc")
@@ -28141,6 +28306,8 @@ class WithdrawTab(ttk.Frame):
         if getattr(self, "_striking", False):
             return
         self.txt.tag_remove("struck", "1.0", "end")
+        self.txt.tag_remove("packed", "1.0", "end")
+        self.check = None
         n = len(self._codes())
         self.lbl_count.configure(text=f"строк: {n}" if n else "")
 
@@ -28349,6 +28516,9 @@ class WithdrawTab(ttk.Frame):
         def done(check: WdCheck):
             check.stopped = check.stopped or self.stop_flag.is_set()
             self._set_busy(False)
+            if codes != self._codes():
+                self.status.configure(text="Список изменился. Проверьте коды заново.")
+                return
             if check.pg != self._pg():       # пока проверяли, группу сменили — результат уже не про неё
                 self.status.configure(text="Группа сменилась во время проверки — проверьте коды заново.")
                 return
@@ -28390,15 +28560,19 @@ class WithdrawTab(ttk.Frame):
     def _mark_struck(self, check: WdCheck) -> None:
         """Зачеркнуть в поле кодов строки, которые в документ не войдут. Первая строка прошедшего кода остаётся."""
         keep = {it.source for it in check.to_send}
+        packed = {it.source for it in check.items if it.covered_by}
         seen = set()
         self._striking = True
         try:
             self.txt.tag_remove("struck", "1.0", "end")
+            self.txt.tag_remove("packed", "1.0", "end")
             for n, line in enumerate(self.txt.get("1.0", "end-1c").split("\n"), start=1):
                 key = line.strip()
                 if not key:
                     continue
-                if key in keep and key not in seen:
+                if (key in keep or key in packed) and key not in seen:
+                    if key in packed:
+                        self.txt.tag_add("packed", f"{n}.0", f"{n}.end")
                     seen.add(key)
                     continue
                 self.txt.tag_add("struck", f"{n}.0", f"{n}.end")
@@ -28407,7 +28581,7 @@ class WithdrawTab(ttk.Frame):
             self._striking = False
         total = len(check.items) + len(check.not_codes) + check.duplicates
         struck = sum(wd_strike_counts(check).values())
-        self.lbl_count.configure(text=f"строк: {total}" + (f", вычеркнуто: {struck}" if struck else ""))
+        self.lbl_count.configure(text=f"строк {total} · в упаковках {len(packed)} · отклонено {struck}")
 
     def _check_summary(self, check: WdCheck) -> str:
         send = check.to_send
@@ -28435,7 +28609,7 @@ class WithdrawTab(ttk.Frame):
             it = check.items[i]
             tag = "ok" if it.ok else ("covered" if it.covered_by else "bad")
             tree.insert("", "end", iid=str(i), tags=(tag,),
-                        values=(it.verdict, it.cis or it.source, it.kind_ru, it.units if it.units >= 0 else "",
+                        values=(it.verdict, it.cis or it.source, it.kind_ru, it.units if it.ok and it.units >= 0 else "",
                                 CHZ_STATUS_RU.get(it.status, it.status) or "—",
                                 CHZ_STATUS_EX_RU.get(it.status_ex, it.status_ex) or "—",
                                 dict(CHZ_PRODUCT_GROUPS).get(it.pg, it.pg) or "—", _ru_date(it.expiration) or "—",
@@ -28532,7 +28706,7 @@ class WithdrawTab(ttk.Frame):
         caption.pack(fill="x", pady=(6, 0))
         tf, tree = _make_tree(frm, self.app, cols, stretch_key="code")
         tf.pack(fill="both", expand=True, pady=(8, 0))
-        THEME.tags(tree, bad="row_bad", covered="row_neutral", ok="")
+        THEME.tags(tree, bad="row_bad", covered="row_info", ok="row_ok")
         items = sorted(check.items, key=lambda x: x.ok)
         visible = items[:WD_CONFIRM_SHOW]
         hidden = len(items) - len(visible)
@@ -28551,8 +28725,8 @@ class WithdrawTab(ttk.Frame):
             for it in visible[i:end]:
                 tag = "ok" if it.ok else ("covered" if it.covered_by else "bad")
                 tree.insert("", "end", tags=(tag,),
-                            values=("да" if it.ok else "нет", it.verdict, it.cis or it.source, it.kind_ru,
-                                    it.units if it.units >= 0 else "", CHZ_STATUS_RU.get(it.status, it.status) or "—",
+                            values=("да" if it.ok else ("в упак." if it.covered_by else "нет"), it.verdict, it.cis or it.source, it.kind_ru,
+                                    it.units if it.ok and it.units >= 0 else "", CHZ_STATUS_RU.get(it.status, it.status) or "—",
                                     CHZ_STATUS_EX_RU.get(it.status_ex, it.status_ex) or "—",
                                     _ru_date(it.expiration) or "—"))
             if end < len(visible):
@@ -28610,6 +28784,8 @@ class WithdrawTab(ttk.Frame):
                     parts.append(f"«{name}» №{s.number}: {s.result.status_ru} ({s.doc_id})"
                                  + (": " + "; ".join(s.result.errors[:5]) if s.result.errors else ""))
                     ok_all = ok_all and s.result.ok
+                if s.contents_report:
+                    parts.append(s.contents_report)
             sent_n = [s for s in sent if s.doc_id]
             if sent_n:
                 self.load_number()
@@ -28707,7 +28883,7 @@ class WithdrawTab(ttk.Frame):
         """Тихо спросить Честный знак про документы, которые ещё обрабатываются."""
         if self._following or self.busy or not self.app.chz.client.logged_in:
             return
-        rows = [r for r in wd_journal(100) if r.get("doc_id") and str(r.get("status") or "") not in CHZ_DOC_FINAL]
+        rows = [r for r in wd_journal(100) if _wd_pending(r)]
         if not rows:
             return
         self._following = True
@@ -28735,14 +28911,17 @@ class WithdrawTab(ttk.Frame):
         rows = wd_journal(pg=pg)
         self._journal_rows = rows
         if hasattr(self, "lbl_journal"):
-            self.lbl_journal.configure(
-                text=f"Документы группы «{name}»: {len(rows)}. Номер и список у каждой группы свои.")
+            last_report = next((f"№{r['number']} · {r['contents_report']}" for r in rows
+                                if r.get("contents_report") and r.get("number")), "")
+            self.lbl_journal.configure(text=f"Документы группы «{name}»: {len(rows)}. " + last_report)
         tree = self.jtree
         tree.delete(*tree.get_children())
         for i, r in enumerate(rows):
             status = str(r.get("status") or "")
             tag = "ok" if status in CHZ_DOC_GOOD else ("bad" if status in CHZ_DOC_FINAL else "wait")
             text = CHZ_DOC_STATUS_RU.get(status, "отправлен, статус ещё не получен" if status == "SENT" else status)
+            if r.get("contents_report"):
+                text += " · " + r["contents_report"]
             tree.insert("", "end", iid=str(i), tags=(tag,),
                         values=(r.get("number", ""), str(r.get("sent_at", ""))[:16].replace("-", "."),
                                 dict(CHZ_PRODUCT_GROUPS).get(r.get("pg", ""), r.get("pg", "")), r.get("codes", ""),
@@ -28750,7 +28929,7 @@ class WithdrawTab(ttk.Frame):
                                 text, r.get("doc_id", "")))
 
     def update_statuses(self):
-        rows = [r for r in self._journal_rows if r.get("doc_id") and r.get("status") not in CHZ_DOC_FINAL]
+        rows = [r for r in self._journal_rows if _wd_pending(r)]
         if not rows:
             self.status.configure(text="У выбранной группы все документы уже обработаны.")
             return
@@ -28768,6 +28947,88 @@ class WithdrawTab(ttk.Frame):
 
         self.app.chz.run(self, work, done, failed, self._on_progress)
 
+    def show_boxes(self, journal=False):
+        rec = self._selected_journal() if journal else None
+        if journal:
+            if not rec or not rec.get("has_contents"):
+                self.status.configure(text="Выберите документ с сохранённым составом упаковок.")
+                return
+            try:
+                snap = _wd_snapshot(rec["doc_id"])
+            except (OSError, ValueError) as exc:
+                show_error(APP_TITLE, str(exc), parent=self.root)
+                return
+        else:
+            snap = {"boxes": _wd_boxes(self.check.to_send) if self.check else {}}
+        boxes = snap["boxes"]
+        if not boxes:
+            self.status.configure(text="В текущей проверке нет упаковок к отправке.")
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Состав упаковок" + (f" · документ №{rec['number']}" if rec else " · перед отправкой"))
+        win.transient(self.root)
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+        keys = list(boxes)
+        pick = ttk.Combobox(frame, state="readonly", width=72, values=[
+            f"{i+1}. {k}  ·  {boxes[k]['units']} шт." for i, k in enumerate(keys)])
+        pick.pack(fill="x")
+        pick.current(0)
+        label = ttk.Label(frame, justify="left", wraplength=680)
+        label.pack(fill="x", pady=8)
+        tf, tree = _make_tree(frame, self.app, [("code", "Вложенный код", 430, "w"),
+                              ("status", "Статус после обработки", 250, "w")], stretch_key="code", height=14)
+        tf.pack(fill="both", expand=True)
+        THEME.tags(tree, good="row_ok", warn="row_warn", active="row_bad", plan="row_info")
+
+        def paint(event=None):
+            box = boxes[keys[pick.current()]]
+            tree.delete(*tree.get_children())
+            statuses = snap.get("statuses", {})
+            count = 0
+            for code in box["codes"]:
+                state = statuses.get(code)
+                count += int(state in EXPIRY_RETIRED)
+                tag = ("plan" if not journal else "good" if state in EXPIRY_RETIRED else
+                       "active" if state == "INTRODUCED" else "warn")
+                text = CHZ_STATUS_RU.get(state, state) if state else ("нет ответа" if "checked" in snap else "не проверен")
+                tree.insert("", "end", values=(code, text), tags=(tag,))
+            text = f"В упаковке {len(box['codes'])} шт."
+            if box["incomplete"]:
+                text += " · Состав получен не полностью"
+            if journal:
+                text += f" · Выбыло по статусам {count}" if "checked" in snap else " · Ожидается сверка"
+                text += "\n" + snap.get("summary", "") + " " + snap.get("checked", "")
+            else:
+                text += " · В документ включается код упаковки"
+            label.configure(text=text)
+
+        pick.bind("<<ComboboxSelected>>", paint)
+        paint()
+        if rec and rec.get("status") in CHZ_DOC_GOOD:
+            def repeat():
+                if self.busy or self._following:
+                    label.configure(text="Дождитесь окончания текущей проверки.")
+                    return
+                self.stop_flag.clear()
+                self._set_busy(True)
+                def finish(result):
+                    self._set_busy(False)
+                    self.refresh_journal()
+                    self.status.configure(text=str(result))
+                    if win.winfo_exists():
+                        try:
+                            snap.update(_wd_snapshot(rec["doc_id"]))
+                            paint()
+                            label.configure(text=str(result))
+                        except (OSError, ValueError) as exc:
+                            label.configure(text=str(exc))
+                def work(progress):
+                    return _wd_verify_contents(self.app.chz.client, rec, progress, self.stop_flag)
+                if not self.app.chz.run(self, work, finish, finish, self._on_progress):
+                    self._set_busy(False)
+            ttk.Button(frame, text="Повторно проверить вложения в ЧЗ", command=repeat).pack(anchor="w", pady=6)
+
     def journal_details(self):
         sel = self.jtree.selection()
         if not sel or not sel[0].isdigit() or int(sel[0]) >= len(self._journal_rows):
@@ -28780,6 +29041,8 @@ class WithdrawTab(ttk.Frame):
                  f"Причина: {dict(WD_REASONS).get(r.get('reason', ''), r.get('reason', ''))}",
                  f"Отправлен: {r.get('sent_at', '')}",
                  f"Статус: {CHZ_DOC_STATUS_RU.get(r.get('status', ''), r.get('status', ''))}"]
+        if r.get("contents_report"):
+            lines.append(r["contents_report"])
         positions = r.get("positions") or []
         if positions:
             lines.append("")
@@ -29443,7 +29706,7 @@ def withdrawal_needs_follow() -> bool:
         rows = wd_journal(100)
     except Exception:
         return False
-    return any(r.get("doc_id") and str(r.get("status") or "") not in CHZ_DOC_FINAL for r in rows)
+    return any(_wd_pending(r) for r in rows)
 
 
 # =========================
@@ -31413,8 +31676,8 @@ def run_selftest(args: List[str]) -> int:
         struck = wd_strike_counts(check)
         if (struck["другой владелец"], struck["не в обороте"], struck["в отгрузке"], struck["другая товарная группа"],
             struck["доп. статус не подходит"], struck["до конца срока больше 3 мес."],
-            struck["уже внутри другого кода из списка"], struck["повтор"], struck["не похоже на код"]) != (
-                1, 1, 1, 1, 1, 1, 2, 1, 1):
+            sum(i.covered_by == box for i in check.items), struck["повтор"], struck["не похоже на код"]) != (
+                1, 1, 1, 1, 1, 1, 2, 1, 1) or sum(struck.values()) != 8:
             raise RuntimeError(f"вычёркивание посчитано неверно: {struck}")
         doc_codes = [it.cis for it in check.to_send if it.ok and it.cis]
         body = json.loads(wd_document_json(
@@ -31426,6 +31689,8 @@ def run_selftest(args: List[str]) -> int:
             raise RuntimeError(f"код с большим запасом срока не отсеян: {fresh_item.verdict}")
         if next(i for i in check.items if i.source == box).units != 6:
             raise RuntimeError("штуки в коробе посчитаны неверно")
+        if _wd_boxes(check.to_send)[box]["codes"] != units:
+            raise RuntimeError("состав вложенной упаковки потерян")
         pos = wd_positions(check.items)
         if len(pos) != 1 or (pos[0]["gtin"], pos[0]["codes"], pos[0]["units"], pos[0]["boxes"]) != (gtu, 1, 6, 1):
             raise RuntimeError(f"позиции списания неверны: {pos}")
@@ -31945,6 +32210,43 @@ def run_selftest(args: List[str]) -> int:
     step("сроки годности: защита загрузки", expiry_writer_check)
     step("сроки годности: параллельные запросы", expiry_stream_check)
     step("сроки годности: коды на балансе (имитация ЧЗ)", expiry_check)
+    def wd_contents_check():
+        from unittest.mock import patch, MagicMock
+        client = MagicMock(inn="sample")
+        client.cises_info.return_value = {"a": {"status": "RETIRED"}, "b": {"status": "INTRODUCED"},
+                                          "c": {"status": "WRITTEN_OFF"}}
+        box = WdItem("box", cis="box", pg="beer", kind="BOX", units=4, ok=True, contents=list("abcd"))
+        check = WdCheck(items=[box, WdItem("a", cis="a", covered_by="box"), WdItem("u", cis="u", kind="UNIT",
+                        units=1, pg="beer", ok=True)], inn="sample", pg="beer")
+        if wd_strike_counts(check) or "КИТУ 4" not in wd_strike_text(check):
+            raise RuntimeError("вложение ошибочно отклонено")
+        journal = Path(tmp)/"audit"/"journal.jsonl"
+        with patch.dict(globals(), WD_JOURNAL_FILE=journal, wd_sync_from_chz=lambda *a: None,
+                        wd_counter_last=lambda *a: 100, send_signed_document=MagicMock(return_value=("demo", None)),
+                        wait_document=MagicMock(return_value=DocResult("demo", "beer", "CHECKED_OK"))) as env:
+            result = withdrawal_send(client, check, WdParams())[0]
+            if result.error or "выбыло 2 из 4" not in result.contents_report:
+                raise RuntimeError("неверная сверка вложений " + result.error)
+            rec = wd_journal()[0]
+            if _wd_pending(rec) or _wd_snapshot("demo")["statuses"].get("b") != "INTRODUCED":
+                raise RuntimeError("не записан результат")
+            client.cises_info.reset_mock()
+            _wd_verify_contents(client, dict(rec, status="CHECKED_NOT_OK"))
+            client.cises_info.assert_not_called()
+            client.document_info.return_value = {"status": "CHECKED_OK"}
+            client.cises_info.side_effect = ChzError("Нет связи")
+            wd_refresh_pending(client, [dict(rec, status="SENT")])
+            if "ошибка запроса" not in wd_journal()[0]["contents_report"]:
+                raise RuntimeError("пропущена отложенная сверка")
+            client.cises_info.side_effect = None
+            client.cises_info.return_value = {c: {"status": "RETIRED"} for c in "abcd"}
+            if "выбыло 4 из 4" not in _wd_verify_contents(client, rec):
+                raise RuntimeError("повторная сверка не завершена")
+            env["send_signed_document"].assert_called_once()
+        return "состав, частичный ответ, ошибка сети, отложенная сверка и повтор без отправки"
+
+    step("вывод из оборота: вложения", wd_contents_check)
+
     def withdrawal_date_check():
         from unittest.mock import patch, MagicMock
         client = MagicMock(inn="demo")
