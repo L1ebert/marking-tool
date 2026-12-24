@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.48"
+APP_VERSION = "4.9.49"
 WHATS_NEW = (
+    "«Сроки годности» показывают этапы сохранения и прошедшее время после сверки статусов.",
     "«Сроки годности» → «История проверок» сохраняет время этапов, скорость и итоги последних 50 запусков.",
     "«Сроки годности» постепенно подключают до трёх потоков от 1 200 МБ и до четырёх от 1 500 МБ.",
     "Видны текущая и средняя скорость этапа. Прогноз учитывает весь запуск и последние две минуты.",
@@ -23554,9 +23555,11 @@ class _ExpiryProgress:
             eta = self.clock(max(0, total - done) / max(0.001, forecast))
             speed = (f"сейчас {rate:,.0f} код/с · в среднем {average:,.0f} код/с · "
                      f"осталось ≈ {eta}").replace(",", " ")
+        if done >= total:
+            speed = speed.split(" · осталось")[0] + " · этап завершён"
         count = f"{done:,} из {total:,}".replace(",", " ")
         pct = f"{min(frac, 0.999) if done < total else frac:.1%}".replace(".", ",")
-        say(frac, f"{self.label}: {count} ({pct}) · {speed}\n"
+        say(-1.0 if done >= total else frac, f"{self.label}: {count} ({pct}) · {speed}\n"
                   f"Прошло {self.clock(now - self.started)} · порция {window}, запрос до {batch}\n{diagnostics}")
 
 
@@ -24081,27 +24084,39 @@ class ExpiryStore:
     def stage_count(con) -> int:
         return int(con.execute("SELECT COUNT(*) FROM expiry_draft").fetchone()[0])
 
-    def finalize(self, con, meta: Dict[str, str], *, commit=True) -> Dict[str, int]:
+    def finalize(self, con, meta: Dict[str, str], *, commit=True, progress=None) -> Dict[str, int]:
         """Срок упаковок по вложенным, индексы, подмена списка. → итоговые количества."""
+        def step(index, title):
+            if progress is not None:
+                progress(-1.0, f"Сохранение · шаг {index} из 10 · {title}…")
+
         # Индексы, список и метаданные меняются вместе, в том числе при нехватке места.
+        step(1, "Ожидаю доступ к базе")
         con.commit()
         con.execute("BEGIN IMMEDIATE")
         stamp = datetime.now().strftime("%Y%m%d%H%M%S%f")
+        step(2, "Строю индекс вложений")
         con.execute(f"CREATE INDEX IF NOT EXISTS i_parent_{stamp} ON expiry_draft(parent)")
+        step(3, "Определяю виды упаковок")
         expiry_refine_kinds(con)
+        step(4, "Рассчитываю сроки по вложенным кодам")
         con.execute("""
             UPDATE expiry_draft SET exp_src = 'по вложенным',
                 expiration = (SELECT MIN(u.expiration) FROM expiry_draft u WHERE u.parent = expiry_draft.cis AND u.expiration != '')
             WHERE kind = 'G' AND (expiration IS NULL OR expiration = '')
               AND EXISTS (SELECT 1 FROM expiry_draft u WHERE u.parent = expiry_draft.cis AND u.expiration != '')""")
+        step(5, "Строю индекс сроков")
         con.execute(f"CREATE INDEX IF NOT EXISTS i_exp_{stamp} ON expiry_draft(expiration)")
+        step(6, "Готовлю поиск по видам и срокам")
         con.execute("DROP INDEX IF EXISTS ix_codes_kind_exp")
         con.execute("DROP INDEX IF EXISTS ix_codes_status")
         con.execute("CREATE INDEX ix_codes_kind_exp ON expiry_draft(kind, expiration)")
+        step(7, "Строю индекс статусов")
         con.execute("CREATE INDEX ix_codes_status ON expiry_draft(status)")
         self._indexes_ready = False
         self._overview_cache = None
         self._balance_cache = None
+        step(8, "Подсчитываю итоги")
         counts = {
             "total": int(con.execute("SELECT COUNT(*) FROM expiry_draft").fetchone()[0]),
             "units": int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE kind = 'U'").fetchone()[0]),
@@ -24109,10 +24124,12 @@ class ExpiryStore:
             "no_date": int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE expiration = ''").fetchone()[0]),
             "units_inside": int(con.execute("SELECT IFNULL(SUM(units_inside), 0) FROM expiry_draft").fetchone()[0]),
         }
+        step(9, "Заменяю предыдущий список")
         con.execute("DROP TABLE IF EXISTS codes")
         con.execute("ALTER TABLE expiry_draft RENAME TO codes")
         con.execute("DELETE FROM meta")
         con.executemany("INSERT INTO meta VALUES (?, ?)", list(meta.items()))
+        step(10, "Записываю изменения на диск")
         if commit:
             con.commit()
         self._indexes_ready = commit
@@ -24967,7 +24984,7 @@ def expiry_refresh(client: "ChzClient", pgs: List[str], store: ExpiryStore,
             return res
         if report:
             report.switch("Сохранение")
-        final = store.finalize(con, dict(meta, counts="{}", notes="[]"), commit=False)
+        final = store.finalize(con, dict(meta, counts="{}", notes="[]"), commit=False, progress=say)
         if stop is not None and stop.is_set():
             res.stopped = True
             return res
@@ -25092,6 +25109,7 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
                         break
         stopped = stop is not None and stop.is_set()
         if not stopped and "low_memory" not in counts:
+            say(-1.0, "Завершаю сверку и сохраняю результат…")
             if not counts["not_found"] and not counts["legacy_cursor"]:
                 stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
                 con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('status_sync', ?)", (stamp,))
@@ -25176,6 +25194,7 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
                 res.stopped = True
                 return res
         if need and logged and client is not None:
+            say(-1.0, "Получаю недостающие данные кодов и упаковок…")
             if _stage_info(client, con, counts, say, stop, workers, rps):
                 res.stopped = True
                 return res
@@ -25188,6 +25207,7 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
                              + (" — у упаковок без своего срока он не определится по вложенным"
                                 if what == ["кода упаковки, в которую вложен код"] else " — эти сведения не заполнены")
                              + ". Войдите в Честный знак и загрузите файл снова: программа доберёт их сама.")
+        say(-1.0, "Подсчитываю статусы и товарные группы перед сохранением…")
         if logged and client is not None and added:
             counts["retired"] = int(con.execute(
                 "SELECT COUNT(*) FROM expiry_draft WHERE status IN ('RETIRED', 'WRITTEN_OFF')").fetchone()[0])
@@ -25205,7 +25225,7 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
             return res
         if report:
             report.switch("Сохранение")
-        final = store.finalize(con, dict(meta, counts="{}", notes="[]"), commit=False)
+        final = store.finalize(con, dict(meta, counts="{}", notes="[]"), commit=False, progress=say)
         if stop is not None and stop.is_set():
             res.stopped = True
             return res
@@ -25787,6 +25807,7 @@ class ExpiryTab(ttk.Frame):
 
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
+        self._cancel_stage_clock()
         self._page_controls()
         self.btn_run.configure(state="disabled" if busy else "normal")
         self.btn_status.configure(state="disabled" if busy else "normal")
@@ -25797,6 +25818,7 @@ class ExpiryTab(ttk.Frame):
             self.progress.configure(mode="determinate", value=0)
 
     def _on_progress(self, frac: float, text: str) -> None:
+        self._cancel_stage_clock()
         if frac < 0:
             if str(self.progress.cget("mode")) != "indeterminate":
                 self.progress.configure(mode="indeterminate")
@@ -25807,6 +25829,22 @@ class ExpiryTab(ttk.Frame):
                 self.progress.configure(mode="determinate")
             self.progress.configure(value=int(frac * 1000))
         self.status.configure(text=text)
+        if frac < 0 and self.busy:
+            started = time.monotonic()
+
+            def tick():
+                self._stage_clock = None
+                if self.busy:
+                    elapsed = _ExpiryProgress.clock(time.monotonic() - started)
+                    self.status.configure(text=f"{text} · на этапе {elapsed}")
+                    self._stage_clock = self.after(1000, tick)
+
+            self._stage_clock = self.after(1000, tick)
+
+    def _cancel_stage_clock(self):
+        if getattr(self, "_stage_clock", None) is not None:
+            self.after_cancel(self._stage_clock)
+            self._stage_clock = None
 
     def show_reports(self):
         try:
@@ -31398,6 +31436,36 @@ def run_selftest(args: List[str]) -> int:
             raise RuntimeError("порядок истории")
         return "время этапов, повтор, пропуск, остановка, ошибка, последние 50 отчётов"
 
+    def expiry_save_progress_check():
+        store = ExpiryStore(Path(tmp) / "save-progress.sqlite3")
+        source = Path(tmp) / "stages.csv"
+        client = ChzClient()
+        client.token, client.token_time = "local", time.time()
+        client._request = lambda method, url, codes, **kw: (
+            200, [{"cisInfo": {"cis": c, "status": "RETIRED"}} for c in codes])
+        messages = []
+        def load(code, cancel=False):
+            source.write_text(f"КИ;GTIN;Статус КИ\n{code};123;Выбыл\n", encoding="utf-8-sig")
+            stop = threading.Event()
+            def progress(frac, text):
+                messages.append((frac, text))
+                if cancel and "шаг 10 из 10" in text:
+                    stop.set()
+            return expiry_import_file(str(source), client, store, progress, stop)
+        if load("OLD").total != 1:
+            raise RuntimeError("список не сохранён")
+        steps = [t for f, t in messages if f < 0 and t.startswith("Сохранение ·")]
+        if (len(steps) != 10 or "шаг 10 из 10" not in steps[-1]
+                or not any(f < 0 and "этап завершён" in t and "осталось" not in t for f, t in messages)):
+            raise RuntimeError(f"неверные этапы сохранения: {messages}")
+        if not load("NEW", True).stopped:
+            raise RuntimeError("остановка при сохранении не учтена")
+        with closing(store.connect()) as db:
+            if db.execute("SELECT cis FROM codes").fetchall() != [("OLD",)]:
+                raise RuntimeError("при остановке заменён прежний список")
+        return "завершение сверки, 10 шагов сохранения, откат при остановке"
+
+    step("сроки годности: индикация сохранения", expiry_save_progress_check)
     step("сроки годности: история проверок", expiry_report_check)
     step("сроки годности: темп и прогноз", expiry_pace_check)
     step("сроки годности: контроль памяти", expiry_memory_check)
