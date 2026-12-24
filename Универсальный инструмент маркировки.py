@@ -558,11 +558,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.41"
+APP_VERSION = "4.9.42"
 WHATS_NEW = (
-    "Сроки годности: коды видны сразу, по 4 000 на странице. Поиск работает по всему списку.",
-    "В Excel сохраняются все страницы текущего отбора. Большие списки разбиваются на листы.",
-    "Скорость, прогноз времени и автоматическая регулировка числа потоков при проверке статусов.",
+    "«Статусы ЧЗ» и «Вывод из оборота» сохраняют 13 символов серии КИ, если внутри встречается 93.",
+    "Для полного кода с короткой серией без разделителя укажите <GS> перед полем 93.",
 )
 
 if IS_FROZEN:
@@ -1459,7 +1458,16 @@ class CodeCheck:
         return self.plain
 
 
-def check_code(raw: str, fix_layout: bool = True, fix_gs: bool = True) -> CodeCheck:
+def _ambiguous_93(code: str) -> bool:
+    return (len(code) == 31 and code[25:27] == "93" and GS not in code
+            and bool(re.match(r"01[0-9]{14}21", code)))
+
+
+_KI_93_HINT = "Если это полный код с серией из 7 знаков, укажите <GS> перед 93."
+
+
+def check_code(raw: str, fix_layout: bool = True, fix_gs: bool = True, *,
+               prefer_ki: bool = False) -> CodeCheck:
     """Разбирает, исправляет и проверяет код маркировки, SSCC или GTIN."""
     res = CodeCheck(source=raw)
     s = _INVISIBLE_RE.sub("", raw).strip(" \t\r\n\xa0")
@@ -1534,6 +1542,10 @@ def check_code(raw: str, fix_layout: bool = True, fix_gs: bool = True) -> CodeCh
         _check_chars(res, s)
         return res
 
+    # 13 знаков серии КИ и 7 знаков + 93xxxx без GS выглядят одинаково.
+    # При проверке КИ не отбрасываем часть серии по догадке. Явный GS уже разобран выше.
+    if prefer_ki and _ambiguous_93(s):
+        fix_gs = False
     if fix_gs and GS not in s and re.match(r"01\d{14}21", s):
         restored, note = _restore_gs(s)
         if restored != s:
@@ -10286,9 +10298,10 @@ def package_key(info: ChzInfo) -> str:
 
 def chz_lookup_raw(client: ChzClient, codes: Sequence[str],
                    progress: Optional[Callable[[float, str], None]] = None,
-                   stop: Optional[threading.Event] = None) -> Dict[str, ChzInfo]:
+                   stop: Optional[threading.Event] = None, *, prefer_ki: bool = False) -> Dict[str, ChzInfo]:
     """Сведения по кодам «как есть» (в том числе КИТУ произвольного вида) → {код: ChzInfo}."""
-    plan = {c: (chz_candidates(check_code(c, fix_layout=False)) or [c]) for c in dict.fromkeys(codes) if c}
+    plan = {c: (chz_candidates(check_code(c, fix_layout=False, prefer_ki=prefer_ki)) or [c])
+            for c in dict.fromkeys(codes) if c}
     records = client.cises_info([x for cands in plan.values() for x in cands], progress, stop) if plan else {}
     out: Dict[str, ChzInfo] = {}
     for code, cands in plan.items():
@@ -17196,7 +17209,7 @@ class GisTab(ttk.Frame):
         want_contents = depth > 0
 
         def work(progress):
-            checks = [check_code(e.raw) for e in entries]
+            checks = [check_code(e.raw, prefer_ki=True) for e in entries]
             to_send = [c for c in checks if chz_candidates(c)]
             if not to_send:
                 return None, None, checks
@@ -17225,6 +17238,8 @@ class GisTab(ttk.Frame):
                 info = infos.get(c.key) if chz_candidates(c) else None
                 if info is not None:
                     level, text = chz_verdict(info, [self.owner_inn])
+                    if not info.found and not self.stop_flag.is_set() and _ambiguous_93(c.ki):
+                        text += ". " + _KI_93_HINT
                 else:
                     level, text = "warn", f"не проверялся: это не код маркировки ({c.kind or '?'})"
                 if c.errors:
@@ -26725,7 +26740,7 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
     seen: Dict[str, int] = {}
     inputs: List[str] = []
     for raw in raw_codes:
-        chk = check_code(raw, fix_layout=False)
+        chk = check_code(raw, fix_layout=False, prefer_ki=True)
         cands = chz_candidates(chk)
         if not cands and not re.fullmatch(r"[\x20-\x7e]{8,}", raw.strip()):
             res.not_codes.append(raw)
@@ -26744,7 +26759,7 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
             return res
         chunk = inputs[start:start + WD_CHECK_CHUNK]
         say(start / max(1, total), f"Проверяю коды в Честном знаке: {start} из {total}…")
-        got = chz_lookup_raw(client, chunk, None, stop)
+        got = chz_lookup_raw(client, chunk, None, stop, prefer_ki=True)
         for code, info in got.items():
             info.raw = {"pg": _record_pg(info.raw), "type": _package_type(info.raw),
                         "exp": _expiry_date((info.raw.get("cisInfo") or info.raw).get("expirationDate")
@@ -26760,6 +26775,11 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
         if info is None or not info.found:
             extra = info.error if info is not None and info.error and "Честн" not in info.error else ""
             item.verdict = "нет в Честном знаке" + (f" ({extra})" if extra else "")
+            if info is not None and _ambiguous_93(info.requested):
+                item.verdict += ". " + _KI_93_HINT
+            continue
+        if _ambiguous_93(info.requested) and info.cis and info.cis != info.requested:
+            item.verdict = "В ответе ЧЗ другой КИ — проверьте исходный код"
             continue
         meta = info.raw
         item.cis, item.pg, item.kind = info.cis or info.requested, meta.get("pg", ""), meta.get("type", "")
@@ -26810,7 +26830,7 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
                 break
             for child in level:
                 inside_of.setdefault(_cis_alias(child), box.cis)
-            got = chz_lookup_raw(client, level, None, stop)
+            got = chz_lookup_raw(client, level, None, stop, prefer_ki=True)
             nxt: List[str] = []
             for child_info in got.values():
                 kind = _package_type(child_info.raw)
@@ -30970,6 +30990,27 @@ def run_selftest(args: List[str]) -> int:
 
             def cises_info(self, codes, progress=None, stop=None):
                 return {c: records[c] for c in codes if c in records}
+
+        # Два разных КИ совпадают до 93. Документ должен сохранить обе серии без сокращений.
+        prefix = f"01{gtu}21A1b=_Z9"
+        variants = [prefix + "93a'B2", prefix + "93xYz1"]
+        for code in variants:
+            rec(code, "UNIT")
+        parsed = [check_code(code, prefer_ki=True) for code in variants]
+        if [c.ki for c in parsed] != variants or not all(i.found for i in chz_lookup(FakeChz(), parsed).values()):
+            raise RuntimeError("Статусы ЧЗ: обрезана серия с 93")
+        checked = withdrawal_check(FakeChz(), variants + variants[:1], pg="beer")
+        if [i.cis for i in checked.to_send] != variants or checked.duplicates != 1:
+            raise RuntimeError("Вывод из оборота: разные серии с 93 смешаны или обрезаны")
+        rec(prefix, "UNIT")
+        for sep in (GS, "<GS>"):
+            full = prefix + sep + "93a'B2"
+            if check_code(full, prefer_ki=True).ki != prefix:
+                raise RuntimeError("Явный разделитель перед 93 не обработан")
+        if withdrawal_check(FakeChz(), [prefix + "93ZZZZ"], pg="beer").to_send:
+            raise RuntimeError("Неизвестный КИ подменён короткой серией")
+        for code in [prefix] + variants:
+            del records[code]
 
         check = withdrawal_check(FakeChz(), [box, group, units[0], f"01{gtu}21foreig", f"01{gtu}21retird",
                                              f"01{gtu}21shipng", f"01{gtu}21water1", remark, units[0], fresh,
