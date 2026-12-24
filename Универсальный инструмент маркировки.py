@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.52"
+APP_VERSION = "4.9.53"
 WHATS_NEW = (
+    "«Вывод из оборота» учитывает номер первичного документа в строках товаров при сверке с ЧЗ.",
     "«Вывод из оборота» читает вложенные реквизиты ЧЗ и ищет номер по ID документа в журнале отправок.",
     "«Вывод из оборота» проверяет коды независимо от сверки номера. Перед отправкой сверка обязательна.",
     "«Сроки годности» сохраняют загрузку файла после остановки. Нажмите «Продолжить загрузку…».",
@@ -27280,7 +27281,7 @@ def _wd_primary_int(value):
 
 
 def wd_doc_primary_number(info: Optional[Dict[str, Any]], doc_id: str = "") -> Optional[int]:
-    """Только реквизиты одного документа. Не ищем номер среди товаров, ссылок или подписей."""
+    """Реквизиты одного документа. В товарах учитываем только явный номер первичного документа."""
     import base64
     fields = ("document_number", "documentNumber", "primary_document_number", "primaryDocumentNumber")
     numbers = set()
@@ -27337,6 +27338,17 @@ def wd_doc_primary_number(info: Optional[Dict[str, Any]], doc_id: str = "") -> O
                 raise ChzError("ЧЗ вернул другую карточку вместо документа " + doc_id)
         for key in fields:
             add(value.get(key))
+        # В выгрузках ЛК реквизиты могут повторяться у каждого кода.
+        # Обычные number и document_number в строке товара не являются основанием для сверки.
+        products = value.get("products")
+        if isinstance(products, list):
+            for product in products:
+                if isinstance(product, dict):
+                    add(product.get("primary_document_number"))
+                    add(product.get("primaryDocumentNumber"))
+                    if len(numbers) > 1:
+                        raise ChzError("Разные номера первичных документов в позициях ЧЗ " + doc_id
+                                       + ". Проверьте документ в личном кабинете.")
         if primary:
             add(value.get("number"))
         for key in ("body", "content", "document", "results", "data", "primaryDocument", "primary_document"):
@@ -31863,6 +31875,35 @@ def run_selftest(args: List[str]) -> int:
     step("сроки годности: защита загрузки", expiry_writer_check)
     step("сроки годности: параллельные запросы", expiry_stream_check)
     step("сроки годности: коды на балансе (имитация ЧЗ)", expiry_check)
+    def withdrawal_products_check():
+        from unittest.mock import patch, MagicMock
+        row = {"cis": "sample", "primary_document_number": "7", "primary_document_type": "OTHER"}
+        body = {"products": [row, {"primaryDocumentNumber": 7}]}
+        for data in (body, {"body": json.dumps(body)}, {"results": [{"body": body}]}):
+            if wd_doc_primary_number(data) != 7:
+                raise RuntimeError("пропущен номер в товарной строке")
+        for data in ({"products": [row, {"primary_document_number": "8"}]},
+                     {"document_number": "9", "products": [row]}):
+            try:
+                wd_doc_primary_number(data)
+            except ChzError:
+                continue
+            raise RuntimeError("приняты противоречивые реквизиты")
+        client = MagicMock()
+        client.document_content.return_value = {"body": body}
+        docs = [{"number": "test-item-doc", "status": "CHECKED_OK", "type": "LK_RECEIPT"}]
+        with patch.dict(globals(), wd_chz_withdrawals=lambda *a: docs, _wd_chz_cache=lambda: {},
+                        _wd_chz_cache_save=MagicMock(), wd_counter_last=lambda *a: 20,
+                        wd_counter_set=MagicMock(), wd_journal=MagicMock()) as env:
+            if wd_sync_from_chz(client, "beer") != 7:
+                raise RuntimeError("номер позиции не дошёл до сверки")
+            env["wd_counter_set"].assert_not_called()
+            env["wd_journal"].assert_not_called()
+            env["_wd_chz_cache_save"].assert_called_once_with({"beer": {"test-item-doc": 7}})
+        return "товарные строки, совпадение номеров, конфликт и сохранение счётчика"
+
+    step("вывод из оборота: номер в товарах", withdrawal_products_check)
+
     def withdrawal_details_check():
         import base64
         from unittest.mock import patch, MagicMock
