@@ -119,7 +119,7 @@ import time
 import traceback
 import zipfile
 from collections import Counter, defaultdict, deque
-from contextlib import closing
+from contextlib import closing, contextmanager
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.44"
+APP_VERSION = "4.9.45"
 WHATS_NEW = (
+    "«Сроки годности» защищают загрузку от одновременного изменения списка в другом окне.",
     "«Сроки годности» подстраивают число запросов во время загрузки файла и проверки статусов.",
     "Внизу окна видны свободная память, загрузка процессора, время ответа ЧЗ и ограничения скорости.",
     "Программа запрашивает каждый код, а в базе обновляет только изменившиеся статусы.",
@@ -23449,10 +23450,10 @@ def _kind_of(package: str) -> Optional[str]:
     return None
 
 
-def expiry_refine_kinds(con, table: str = "stage") -> None:
+def expiry_refine_kinds(con, table: str = "expiry_draft") -> None:
     """Код, внутри которого лежат только штуки, — групповая упаковка (КИГУ).
     Если внутри есть хотя бы одна упаковка — это палета. Штуки без вложений не трогаем."""
-    if table not in ("stage", "codes"):
+    if table not in ("expiry_draft", "codes"):
         raise ValueError(table)
     con.execute(f"""
         UPDATE {table} SET kind = 'G',
@@ -23762,7 +23763,7 @@ def _iter_csv_file(path: str):
 
 class ExpiryStore:
     """Список кодов на балансе — в SQLite (не в памяти): сотни тысяч и миллионы строк не съедают память, окно
-    берёт из базы только то, что показывает. Обновление пишется в таблицу stage и подменяет codes целиком
+    берёт из базы только то, что показывает. Обновление пишется в таблицу expiry_draft и подменяет codes целиком
     одним переименованием — прерванное обновление не портит прежний список."""
     COLS = ("cis", "pg", "kind", "gtin", "product", "status_ex", "parent", "expiration", "exp_src", "introduced",
             "production", "units_inside", "status")
@@ -23820,10 +23821,45 @@ class ExpiryStore:
         return con
 
     # ── обновление ──
+    @contextmanager
+    def writer(self, *, draft=False):
+        """Одна операция записи на базу, включая паузы между порциями и ожидание ЧЗ.
+        Отдельная блокировка SQLite не мешает чтению остатков. При завершении процесса
+        ОС освобождает её. Файл блокировки не удаляем, чтобы все открывали тот же файл.
+        Имя черновика отличается от stage старых версий, которые не берут блокировку."""
+        import sqlite3
+        with closing(sqlite3.connect(str(self.path.resolve()) + ".writer", timeout=0)) as guard:
+            try:
+                guard.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorcode", None) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                raise ChzError("В другом окне уже идёт загрузка или проверка статусов. "
+                               "Дождитесь её завершения и повторите попытку.") from exc
+            with closing(self.connect()) as con:
+                if draft:
+                    self.begin_stage(con)
+                try:
+                    yield con
+                except sqlite3.OperationalError as exc:
+                    log_event("expiry_sql_error", {"draft": draft, "error": str(exc)[:300]})
+                    if "no such table: expiry_draft" in str(exc):
+                        raise ChzError("Во время загрузки исчезла временная таблица. "
+                                       "Закройте другие копии программы и повторите загрузку файла.") from exc
+                    raise
+                finally:
+                    con.rollback()
+                    if draft:
+                        try:
+                            con.execute("DROP TABLE IF EXISTS expiry_draft")
+                            con.commit()
+                        except sqlite3.Error as exc:
+                            log_event("expiry_cleanup_error", error=str(exc))
+
     def begin_stage(self, con) -> None:
         con.executescript("""
-            DROP TABLE IF EXISTS stage;
-            CREATE TABLE stage(
+            DROP TABLE IF EXISTS expiry_draft;
+            CREATE TABLE expiry_draft(
                 cis TEXT PRIMARY KEY, pg TEXT DEFAULT '', kind TEXT DEFAULT '', gtin TEXT DEFAULT '',
                 product TEXT DEFAULT '', status_ex TEXT DEFAULT '', parent TEXT DEFAULT '',
                 expiration TEXT DEFAULT '', exp_src TEXT DEFAULT '', introduced TEXT DEFAULT '',
@@ -23837,46 +23873,48 @@ class ExpiryStore:
         """Строки (cis, pg, kind, gtin, product, status_ex, parent, expiration, exp_src, introduced, production,
         need, units_inside, status) → новых добавлено (повторы кода не добавляются)."""
         before = con.total_changes
-        con.executemany("INSERT OR IGNORE INTO stage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        con.executemany("INSERT OR IGNORE INTO expiry_draft VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         return con.total_changes - before
 
     @staticmethod
     def stage_count(con) -> int:
-        return int(con.execute("SELECT COUNT(*) FROM stage").fetchone()[0])
+        return int(con.execute("SELECT COUNT(*) FROM expiry_draft").fetchone()[0])
 
-    def finalize(self, con, meta: Dict[str, str]) -> Dict[str, int]:
+    def finalize(self, con, meta: Dict[str, str], *, commit=True) -> Dict[str, int]:
         """Срок упаковок по вложенным, индексы, подмена списка. → итоговые количества."""
+        # Индексы, список и метаданные меняются вместе, в том числе при нехватке места.
+        con.commit()
+        con.execute("BEGIN IMMEDIATE")
         stamp = datetime.now().strftime("%Y%m%d%H%M%S%f")
-        con.execute(f"CREATE INDEX IF NOT EXISTS i_parent_{stamp} ON stage(parent)")
+        con.execute(f"CREATE INDEX IF NOT EXISTS i_parent_{stamp} ON expiry_draft(parent)")
         expiry_refine_kinds(con)
         con.execute("""
-            UPDATE stage SET exp_src = 'по вложенным',
-                expiration = (SELECT MIN(u.expiration) FROM stage u WHERE u.parent = stage.cis AND u.expiration != '')
+            UPDATE expiry_draft SET exp_src = 'по вложенным',
+                expiration = (SELECT MIN(u.expiration) FROM expiry_draft u WHERE u.parent = expiry_draft.cis AND u.expiration != '')
             WHERE kind = 'G' AND (expiration IS NULL OR expiration = '')
-              AND EXISTS (SELECT 1 FROM stage u WHERE u.parent = stage.cis AND u.expiration != '')""")
-        con.execute(f"CREATE INDEX IF NOT EXISTS i_exp_{stamp} ON stage(expiration)")
+              AND EXISTS (SELECT 1 FROM expiry_draft u WHERE u.parent = expiry_draft.cis AND u.expiration != '')""")
+        con.execute(f"CREATE INDEX IF NOT EXISTS i_exp_{stamp} ON expiry_draft(expiration)")
         con.execute("DROP INDEX IF EXISTS ix_codes_kind_exp")
         con.execute("DROP INDEX IF EXISTS ix_codes_status")
-        con.execute("CREATE INDEX ix_codes_kind_exp ON stage(kind, expiration)")
-        con.execute("CREATE INDEX ix_codes_status ON stage(status)")
+        con.execute("CREATE INDEX ix_codes_kind_exp ON expiry_draft(kind, expiration)")
+        con.execute("CREATE INDEX ix_codes_status ON expiry_draft(status)")
         self._indexes_ready = False
         self._overview_cache = None
         self._balance_cache = None
         counts = {
-            "total": int(con.execute("SELECT COUNT(*) FROM stage").fetchone()[0]),
-            "units": int(con.execute("SELECT COUNT(*) FROM stage WHERE kind = 'U'").fetchone()[0]),
-            "groups": int(con.execute("SELECT COUNT(*) FROM stage WHERE kind = 'G'").fetchone()[0]),
-            "no_date": int(con.execute("SELECT COUNT(*) FROM stage WHERE expiration = ''").fetchone()[0]),
-            "units_inside": int(con.execute("SELECT IFNULL(SUM(units_inside), 0) FROM stage").fetchone()[0]),
+            "total": int(con.execute("SELECT COUNT(*) FROM expiry_draft").fetchone()[0]),
+            "units": int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE kind = 'U'").fetchone()[0]),
+            "groups": int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE kind = 'G'").fetchone()[0]),
+            "no_date": int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE expiration = ''").fetchone()[0]),
+            "units_inside": int(con.execute("SELECT IFNULL(SUM(units_inside), 0) FROM expiry_draft").fetchone()[0]),
         }
-        con.commit()
-        con.execute("BEGIN IMMEDIATE")
         con.execute("DROP TABLE IF EXISTS codes")
-        con.execute("ALTER TABLE stage RENAME TO codes")
+        con.execute("ALTER TABLE expiry_draft RENAME TO codes")
         con.execute("DELETE FROM meta")
         con.executemany("INSERT INTO meta VALUES (?, ?)", list(meta.items()))
-        con.commit()
-        self._indexes_ready = True
+        if commit:
+            con.commit()
+        self._indexes_ready = commit
         return counts
 
     # ── чтение для окна ──
@@ -24167,14 +24205,14 @@ class ExpiryStore:
 
 def _stage_csv(path: str, pg: str, inn: str, con, counts: Counter, notes: List[str],
                say: Callable[[float, str], None], stop: Optional[threading.Event]) -> Optional[int]:
-    """Файл выгрузки ЧЗ (CSV/ZIP по API) → таблица stage. → сколько добавлено; None — остановлено."""
+    """Файл выгрузки ЧЗ (CSV/ZIP по API) → таблица expiry_draft. → сколько добавлено; None — остановлено."""
     return _stage_rows(_iter_csv_file(path), pg, inn, con, counts, say, stop,
                        f"выгрузку «{dict(CHZ_PRODUCT_GROUPS).get(pg, pg)}»")
 
 
 def _stage_rows(rows, pg: str, inn: str, con, counts: Counter, say: Callable[[float, str], None],
                 stop: Optional[threading.Event], label: str) -> Optional[int]:
-    """Строки таблицы (заголовок — первая строка со столбцом кода, перед ним могут быть строки-шапки) → stage
+    """Строки таблицы (заголовок — первая строка со столбцом кода, перед ним могут быть строки-шапки) → expiry_draft
     пачками. Чужие и не «в обороте» отсеиваются, если в файле есть эти столбцы. Транспортный код остаётся:
     если внутри только штуки, это групповая упаковка, иначе палета. Чего в файле
     нет (срок, вид упаковки, вложение) — помечается need=1 и добирается из cises/info.
@@ -24556,7 +24594,7 @@ def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed
                                 + ExpiryStore.ACTIVE_SQL + " ORDER BY cis LIMIT ?", (last, size)).fetchall()
                         else:
                             window = con.execute(
-                                "SELECT rowid, cis, pg, status, status_ex FROM stage WHERE need=? AND rowid>? "
+                                "SELECT rowid, cis, pg, status, status_ex FROM expiry_draft WHERE need=? AND rowid>? "
                                 "ORDER BY rowid LIMIT ?", (need, last, size)).fetchall()
                         offset = 0
                         if not window:
@@ -24599,11 +24637,11 @@ def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed
 
 def _stage_info(client: "ChzClient", con, counts: Counter, say: Callable[[float, str], None],
                 stop: Optional[threading.Event], workers: Optional[int], rps: Optional[float]) -> bool:
-    """cises/info для строк stage, где не хватает сведений: порциями по доступной памяти, ответ сразу
+    """cises/info для строк expiry_draft, где не хватает сведений: порциями по доступной памяти, ответ сразу
     сжимается до нужных полей и пишется в базу (сырые ответы в памяти не копятся). Вложения упаковок, которых нет
-    в списке, добавляются в stage и проходят тот же путь. → True — остановлено."""
+    в списке, добавляются в expiry_draft и проходят тот же путь. → True — остановлено."""
     inn = client.inn
-    total = int(con.execute("SELECT COUNT(*) FROM stage WHERE need = 1").fetchone()[0])
+    total = int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE need = 1").fetchone()[0])
     done = 0
     meter = _ExpiryProgress("Сроки годности")
     with closing(_expiry_stream(client, con, stop, workers, rps, need=1)) as stream:
@@ -24647,17 +24685,17 @@ def _stage_info(client: "ChzClient", con, counts: Counter, say: Callable[[float,
                                 info.introduced, info.production, len(info.child_codes) if kind == "G" else 0,
                                 info.status, code))
             del got
-            con.executemany("UPDATE stage SET kind=?, gtin=?, product=?, status_ex=?, parent=?, expiration=?, exp_src=?, "
+            con.executemany("UPDATE expiry_draft SET kind=?, gtin=?, product=?, status_ex=?, parent=?, expiration=?, exp_src=?, "
                             "introduced=?, production=?, units_inside=MAX(IFNULL(units_inside, 0), ?), status=?, need=0 "
                             "WHERE cis=?", updates)
             # Добавляем вложения до удаления строк, чтобы SQLite не переиспользовал уже пройденные rowid.
             if kids:
                 before = con.total_changes
-                con.executemany("INSERT OR IGNORE INTO stage(cis, pg, need) VALUES (?, ?, 1)", kids)
+                con.executemany("INSERT OR IGNORE INTO expiry_draft(cis, pg, need) VALUES (?, ?, 1)", kids)
                 added = con.total_changes - before
                 counts["from_packs"] += added
                 total += added
-            con.executemany("DELETE FROM stage WHERE cis=?", deletes)
+            con.executemany("DELETE FROM expiry_draft WHERE cis=?", deletes)
             con.commit()
             done += len(rows)
             meter.report(say, done, total, window_size, batch, diagnostics)
@@ -24676,10 +24714,7 @@ def expiry_refresh(client: "ChzClient", pgs: List[str], store: ExpiryStore,
     counts: Counter = Counter()
     say = progress or (lambda frac, text: None)
     sources: Dict[str, str] = {}
-    con = store.connect()
-    finished = False
-    try:
-        store.begin_stage(con)
+    with store.writer(draft=True) as con:
         for pg in pgs:
             got = _list_by_dispenser(client, pg, con, counts, res.notes, say, stop) if use_dispenser else False
             if got is None:
@@ -24704,7 +24739,13 @@ def expiry_refresh(client: "ChzClient", pgs: List[str], store: ExpiryStore,
                              f"{counts['from_packs']}.")
         meta = {"refreshed": res.refreshed, "inn": res.inn, "pgs": json.dumps(res.pgs),
                 "sources": json.dumps(sources, ensure_ascii=False)}
-        final = store.finalize(con, dict(meta, counts="{}", notes="[]"))
+        if stop is not None and stop.is_set():
+            res.stopped = True
+            return res
+        final = store.finalize(con, dict(meta, counts="{}", notes="[]"), commit=False)
+        if stop is not None and stop.is_set():
+            res.stopped = True
+            return res
         counts.update(final)
         res.total = final["total"]
         if counts["listed"] == 0:
@@ -24715,17 +24756,7 @@ def expiry_refresh(client: "ChzClient", pgs: List[str], store: ExpiryStore,
         con.execute("INSERT OR REPLACE INTO meta VALUES ('notes', ?)", (json.dumps(res.notes, ensure_ascii=False),))
         con.commit()
         log_event("expiry_refresh", {"pgs": pgs, "sources": sources, "counts": res.counts})
-        finished = True
         return res
-    finally:
-        if not finished:                     # остановлено или ошибка: прежний список не тронут, черновик — убрать
-            try:
-                con.rollback()
-                con.execute("DROP TABLE IF EXISTS stage")
-                con.commit()
-            except Exception:
-                pass
-        con.close()
 
 
 def expiry_full_due(refreshed: str, now: Optional[datetime] = None,
@@ -24755,9 +24786,8 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
     counts: Counter = Counter()
     inn = client.inn
     _ease_background_thread()
-    con = store.connect()
     stopped = False
-    try:
+    with store.writer() as con:
         total = int(con.execute("SELECT COUNT(*) FROM codes WHERE " + ExpiryStore.ACTIVE_SQL).fetchone()[0])
         counts["checked"] = total
         last = ""
@@ -24834,8 +24864,6 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
                 counts["status_sync"] = stamp
             con.execute("DELETE FROM meta WHERE key IN ('sync_cursor','sync_counts')")
             con.commit()
-    finally:
-        con.close()
     counts["confirmed"] = counts["attempted"] - counts["not_found"]
     counts["stopped"] = stopped
     counts["processed"] = done - initial_done
@@ -24851,7 +24879,7 @@ def _stage_refresh_status(client: "ChzClient", con, counts: Counter, say: Callab
                           stop: Optional[threading.Event], workers: Optional[int], rps: Optional[float]) -> bool:
     """Статусы строк need=0 до обогащения. Для need=1 статус получит _stage_info. Строки не удаляются: выведенный из оборота
     остаётся в списке уже с актуальным статусом. → True — остановлено."""
-    total = int(con.execute("SELECT COUNT(*) FROM stage WHERE need=0").fetchone()[0])
+    total = int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE need=0").fetchone()[0])
     done = 0
     meter = _ExpiryProgress("Статусы")
     with closing(_expiry_stream(client, con, stop, workers, rps, need=0)) as stream:
@@ -24867,7 +24895,7 @@ def _stage_refresh_status(client: "ChzClient", con, counts: Counter, say: Callab
                 if (status, status_ex) != (old_status, old_ex or ""):
                     updates.append((status, status_ex, code))
             if updates:
-                con.executemany("UPDATE stage SET status=?, status_ex=? WHERE cis=?", updates)
+                con.executemany("UPDATE expiry_draft SET status=?, status_ex=? WHERE cis=?", updates)
             con.commit()
             del got
             done += len(rows)
@@ -24889,17 +24917,14 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
     counts: Counter = Counter()
     say = progress or (lambda frac, text: None)
     name = os.path.basename(path)
-    con = store.connect()
-    finished = False
-    try:
-        store.begin_stage(con)
+    with store.writer(draft=True) as con:
         say(-1.0, f"Читаю файл {name}…")
         added = _stage_rows(_iter_table_file(path), pg, res.inn, con, counts, say, stop, f"файл {name}")
         if added is None:
             res.stopped = True
             return res
         counts["listed"] = added
-        need = int(con.execute("SELECT COUNT(*) FROM stage WHERE need = 1").fetchone()[0])
+        need = int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE need = 1").fetchone()[0])
         # _stage_info сбрасывает need. Сначала проверяем остальные строки, включая
         # выведенные по файлу: их статус тоже мог измениться.
         if logged and client is not None and added > need:
@@ -24921,17 +24946,23 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
                              + ". Войдите в Честный знак и загрузите файл снова: программа доберёт их сама.")
         if logged and client is not None and added:
             counts["retired"] = int(con.execute(
-                "SELECT COUNT(*) FROM stage WHERE status IN ('RETIRED', 'WRITTEN_OFF')").fetchone()[0])
+                "SELECT COUNT(*) FROM expiry_draft WHERE status IN ('RETIRED', 'WRITTEN_OFF')").fetchone()[0])
         elif added and not logged:
             res.notes.append("Вход в Честный знак не выполнен — статусы как в файле. Войдите и загрузите файл "
                              "снова, чтобы подставить актуальные статусы из Честного знака.")
-        res.pgs = [r[0] for r in con.execute("SELECT DISTINCT pg FROM stage WHERE pg != ''")]
+        res.pgs = [r[0] for r in con.execute("SELECT DISTINCT pg FROM expiry_draft WHERE pg != ''")]
         if not res.pgs and pg:
             res.pgs = [pg]
         res.refreshed = datetime.now().strftime("%Y-%m-%d %H:%M")
         meta = {"refreshed": res.refreshed, "inn": res.inn, "pgs": json.dumps(res.pgs),
                 "sources": json.dumps({"файл": name}, ensure_ascii=False), "source_file": name}
-        final = store.finalize(con, dict(meta, counts="{}", notes="[]"))
+        if stop is not None and stop.is_set():
+            res.stopped = True
+            return res
+        final = store.finalize(con, dict(meta, counts="{}", notes="[]"), commit=False)
+        if stop is not None and stop.is_set():
+            res.stopped = True
+            return res
         counts.update(final)
         res.total = final["total"]
         if not added:
@@ -24946,17 +24977,7 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
         con.execute("INSERT OR REPLACE INTO meta VALUES ('notes', ?)", (json.dumps(res.notes, ensure_ascii=False),))
         con.commit()
         log_event("expiry_import_file", {"file": name, "counts": res.counts})
-        finished = True
         return res
-    finally:
-        if not finished:
-            try:
-                con.rollback()
-                con.execute("DROP TABLE IF EXISTS stage")
-                con.commit()
-            except Exception:
-                pass
-        con.close()
 
 
 def write_expiry_xlsx(path: str, rows, today, red: int, yellow: int, refreshed: str = "", inn: str = "",
@@ -30924,7 +30945,7 @@ def run_selftest(args: List[str]) -> int:
                 if sorted(seen) != expected or again["changed"] != 0:
                     raise RuntimeError("лишние обновления или пропущенные коды")
                 store.begin_stage(con)
-                con.execute("INSERT INTO stage(cis,need,status) SELECT cis,0,status FROM codes")
+                con.execute("INSERT INTO expiry_draft(cis,need,status) SELECT cis,0,status FROM codes")
                 con.commit()
                 seen.clear()
                 notes = []
@@ -30945,6 +30966,65 @@ def run_selftest(args: List[str]) -> int:
             con.close()
         return "медленный ответ, порядок, Стоп, продолжение, запись изменений и контроль памяти"
 
+    def expiry_writer_check():
+        import sqlite3
+        path = Path(tmp) / "writer.sqlite3"
+        first, second = ExpiryStore(path), ExpiryStore(path)
+        csv_path = Path(tmp) / "draft.csv"
+
+        def load(code, progress=None):
+            csv_path.write_text(f"КИ;GTIN;Статус КИ\n{code};123;В обороте\n", encoding="utf-8-sig")
+            return expiry_import_file(str(csv_path), None, first, progress)
+
+        def current():
+            with closing(second.connect()) as reader:
+                return reader.execute("SELECT cis FROM codes").fetchall()
+
+        load("OLD")
+        blocked = []
+
+        def collide(_frac, text):
+            if not text.startswith("Читаю файл"):
+                return
+            if current() != [("OLD",)]:
+                raise RuntimeError("прежний список недоступен при загрузке")
+            for operation in (lambda: expiry_import_file(str(csv_path), None, second),
+                              lambda: expiry_refresh(client, [], second),
+                              lambda: expiry_sync_statuses(client, second)):
+                try:
+                    operation()
+                except ChzError as exc:
+                    if "другом окне" not in str(exc):
+                        raise
+                    blocked.append(True)
+
+        class Offline:
+            inn = ""
+
+        client = Offline()
+        load("NEW", collide)
+        if len(blocked) != 3 or current() != [("NEW",)]:
+            raise RuntimeError("пересечение операций записи")
+        with closing(second.connect()) as con:
+            con.execute("CREATE TRIGGER fail_meta BEFORE INSERT ON meta "
+                        "BEGIN SELECT RAISE(ABORT, 'test rollback'); END")
+        try:
+            load("ABORT")
+        except sqlite3.IntegrityError as exc:
+            if "test rollback" not in str(exc):
+                raise
+        else:
+            raise RuntimeError("ожидался сбой записи метаданных")
+        if current() != [("NEW",)]:
+            raise RuntimeError("не восстановлен прежний список после ошибки")
+        with closing(second.connect()) as con:
+            con.execute("DROP TRIGGER fail_meta")
+        load("RETRY")
+        if current() != [("RETRY",)]:
+            raise RuntimeError("блокировка не снята после ошибки")
+        return "чтение во время импорта, конфликт, откат и повторная загрузка"
+
+    step("сроки годности: защита загрузки", expiry_writer_check)
     step("сроки годности: параллельные запросы", expiry_stream_check)
     step("сроки годности: коды на балансе (имитация ЧЗ)", expiry_check)
     def stop_send_check():
