@@ -118,7 +118,8 @@ import threading
 import time
 import traceback
 import zipfile
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
+from contextlib import closing, contextmanager
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
@@ -558,11 +559,17 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.43"
+APP_VERSION = "4.9.49"
 WHATS_NEW = (
-    "Убран раздел «Сканирование». «Сканер» и проверка кодов в Telegram остались.",
-    "«Вывод из оборота»: «Стоп» до отправки отменяет её. После отправки сохраняется номер документа.",
-    "«Сроки годности» показывают, сколько статусов ЧЗ не подтвердил, в том числе после продолжения проверки.",
+    "«Сроки годности» показывают этапы сохранения и прошедшее время после сверки статусов.",
+    "«Сроки годности» → «История проверок» сохраняет время этапов, скорость и итоги последних 50 запусков.",
+    "«Сроки годности» постепенно подключают до трёх потоков от 1 200 МБ и до четырёх от 1 500 МБ.",
+    "Видны текущая и средняя скорость этапа. Прогноз учитывает весь запуск и последние две минуты.",
+    "Внизу окна видна память процесса. При быстром расходе памяти программа снижает нагрузку.",
+    "«Сроки годности» защищают загрузку от одновременного изменения списка в другом окне.",
+    "«Сроки годности» подстраивают число запросов во время загрузки файла и проверки статусов.",
+    "Внизу окна видны свободная память, загрузка процессора, время ответа ЧЗ и ограничения скорости.",
+    "Программа запрашивает каждый код, а в базе обновляет только изменившиеся статусы.",
 )
 
 if IS_FROZEN:
@@ -9014,11 +9021,16 @@ class ChzClient:
                 return None
             with self.lock:
                 token, gen = self.token, self.token_gen
+            started = time.monotonic()
             try:
+                if isinstance(limiter, _ExpiryLimiter) and limiter.report is not None:
+                    limiter.report.network(attempt > 1, attempt == 1 and getattr(limiter.request_context, "gap", False))
                 status, payload = self._request("POST", CHZ_CISES_INFO, chunk, token=token)
+                if isinstance(limiter, _ExpiryLimiter) and status == 200:
+                    limiter.observe(time.monotonic() - started)
             except ChzError as exc:
                 if isinstance(limiter, _ExpiryLimiter):
-                    limiter.slowdown()
+                    limiter.slowdown("сбой связи")
                 if attempt <= net_retries and str(exc).startswith("Нет связи"):
                     (stop.wait if stop is not None else time.sleep)(2.0 * attempt)
                     continue
@@ -9036,7 +9048,7 @@ class ChzClient:
                     time.sleep(delay)
                 continue
             if status >= 500 and isinstance(limiter, _ExpiryLimiter):
-                limiter.slowdown()
+                limiter.slowdown(f"ЧЗ HTTP {status}")
             if status >= 500 and attempt <= 3:
                 (stop.wait if stop is not None else time.sleep)(2.0 * attempt)
                 continue
@@ -23205,21 +23217,92 @@ def available_ram_mb() -> int:
     return ram_mb()[0]
 
 
+def _expiry_process_mb() -> Optional[int]:
+    """Резидентная память текущего процесса, включая разделяемые страницы."""
+    try:
+        if sys.platform == "win32":
+            import ctypes as ct
+
+            class Counters(ct.Structure):
+                _fields_ = [("cb", ct.c_uint32), ("faults", ct.c_uint32),
+                            ("peak", ct.c_size_t), ("working_set", ct.c_size_t),
+                            ("remaining", ct.c_size_t * 6)]
+
+            counters = Counters()
+            counters.cb = ct.sizeof(counters)
+            current = ct.windll.kernel32.GetCurrentProcess
+            current.restype = ct.c_void_p
+            if ct.windll.psapi.GetProcessMemoryInfo(ct.c_void_p(current()), ct.byref(counters), counters.cb):
+                return counters.working_set // (1024 * 1024)
+        elif sys.platform.startswith("linux"):
+            with open("/proc/self/statm", encoding="ascii") as fh:
+                return int(fh.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") // (1024 * 1024)
+    except (AttributeError, OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+class _ExpiryMemory:
+    """На малом запасе памяти ограничиваем одновременно и очередь, и размер ответа."""
+    def __init__(self):
+        self.history = deque(maxlen=64)
+        self.until = 0.0
+        self.reason = ""
+        self.stable_since = None
+
+    def adjust(self, free, rss, batch, limit, now):
+        while self.history and now - self.history[0][0] > 5:
+            self.history.popleft()
+        if free < 2500:
+            drop = any(old_free - free >= 128 for _, old_free, _ in self.history)
+            growth = rss is not None and any(old is not None and rss - old >= 96
+                                             for _, _, old in self.history)
+            if drop or growth:
+                self.reason = "память быстро убывает" if drop else "растёт память программы"
+                self.until = now + 12
+                self.history.clear()
+        if not self.history or now - self.history[-1][0] >= 0.1:
+            self.history.append((now, free, rss))
+        if now < self.until:
+            self.stable_since = None
+            return CHZ_BATCH, 1, self.reason
+        if free < 1200:
+            self.stable_since = None
+            return CHZ_BATCH, 1, "мало свободной памяти"
+        if self.stable_since is None:
+            self.stable_since = now
+        if free < 2500:
+            if rss is None:
+                self.stable_since = None
+                return CHZ_BATCH, 1, "память процесса неизвестна"
+            # Ограничитель ЧЗ отдельно требует три успешных ответа на каждую прибавку.
+            elapsed = now - self.stable_since
+            ramp = 1 if elapsed < 3 else 2 if elapsed < 9 else 3 if elapsed < 15 else 4
+            if ramp < limit:
+                return batch, ramp, "проверка запаса памяти"
+        return batch, limit, ""
+
+
 def _expiry_plan(free: int, total: int, cores: int) -> Tuple[int, int, int]:
     """Строк из SQLite, кодов на запрос, верхняя граница параллельности."""
-    if free < 2000:
-        return 2000, CHZ_BATCH if free < 1500 else EXPIRY_API_BATCH, 1
+    if free < 1200:
+        return 2000, CHZ_BATCH, 1
     if total >= 28000 and free >= 8000 and cores >= 8:
-        return 40000, EXPIRY_API_BATCH, 6
+        return 40000, EXPIRY_API_BATCH, 8
     if total >= 12000 and free >= 4000 and cores >= 4:
-        return 20000, EXPIRY_API_BATCH, min(4, cores // 2)
-    return 5000, EXPIRY_API_BATCH, 2 if total and free >= 2500 and cores >= 4 else 1
+        return 20000, EXPIRY_API_BATCH, min(6, cores)
+    size = 2000 if free < 2000 else 5000
+    limit = (3 if free < 1500 else 4) if total and cores >= 4 else 1
+    return size, EXPIRY_API_BATCH, limit
 
 
-def expiry_sync_pace() -> Tuple[int, float, float]:
-    """Параллельность не повышает прежний предел частоты запросов."""
-    _, _, workers = _expiry_plan(*ram_mb(), os.cpu_count() or 2)
-    return workers, float(max(2, workers)), 0.05 if workers > 1 else EXPIRY_SYNC_PAUSE
+def _expiry_rps(size, cores):
+    """Сохраняем предел частоты 4.9.43 независимо от числа одновременных запросов."""
+    if size == 40000:
+        return 6
+    if size == 20000:
+        return min(4, cores // 2)
+    return 2
 
 
 def _expiry_cpu_times():
@@ -23237,7 +23320,12 @@ class _ExpiryLimiter(RateLimiter):
     """Отдельный регулятор для одной операции со сроками годности."""
     def __init__(self, rps):
         super().__init__(rps)
+        self.report = None
+        self.request_context = threading.local()
         self.capacity = 2
+        self.responses = deque(maxlen=20)
+        self.cpu_pct = None
+        self.reason = ""
         self.good = 0
         self.busy = False
         self.cpu = _expiry_cpu_times()
@@ -23257,71 +23345,222 @@ class _ExpiryLimiter(RateLimiter):
             else:
                 stop.wait(delay)
 
-    def slowdown(self):
+    def slowdown(self, reason):
         with self.lock:
             self.busy = True
+            self.reason = reason
             self.interval = max(self.interval, 1.0)
 
     def penalize(self, seconds):
-        self.slowdown()
+        self.slowdown("лимит ЧЗ (429)")
         super().penalize(seconds)
 
     def choose(self, limit, rps):
-        # Между группами все потоки предыдущей группы уже завершились.
         now = time.monotonic()
         if now - self.cpu_at >= 0.5:
             sample = _expiry_cpu_times()
             if sample and self.cpu and sample[1] > self.cpu[1]:
                 idle = (sample[0] - self.cpu[0]) / (sample[1] - self.cpu[1])
-                if idle < 0.15:
-                    self.busy = True
+                self.cpu_pct = round(100 * (1 - idle))
             self.cpu, self.cpu_at = sample, now
-        if self.busy:
-            self.capacity = max(1, self.capacity // 2)
-            self.good = 0
-            self.busy = False
-        elif self.good >= 3:
-            self.capacity += 1
-            self.good = 0
-        self.capacity = max(1, min(self.capacity, limit))
-        pace = min(rps, self.capacity) if rps > 0 else self.capacity
-        self.interval = 1.0 / pace
-        return self.capacity
+        with self.lock:
+            if self.busy or (self.cpu_pct or 0) >= 85:
+                if not self.busy:
+                    self.reason = "загрузка ЦП"
+                self.capacity = max(1, self.capacity // 2)
+                self.good = 0
+                self.busy = False
+            elif self.good >= 3:
+                self.capacity += 1
+                self.good = 0
+                self.reason = ""
+            self.capacity = max(1, min(self.capacity, limit))
+            pace = min(rps, self.capacity) if rps > 0 else self.capacity
+            self.interval = 1.0 / pace
+            return self.capacity
 
     def observe(self, seconds):
-        if seconds > 4:
-            self.slowdown()
-        elif not self.busy:
-            self.good += 1
+        # Время одного HTTP-запроса без ожидания очереди и паузы ограничителя.
+        with self.lock:
+            self.responses.append(seconds)
+            if seconds > 4:
+                self.reason = "ЧЗ отвечает дольше 4 с"
+                self.busy = True
+                self.interval = max(self.interval, 1.0)
+            elif not self.busy:
+                self.good += 1
+
+    def diagnostics(self, free, active, limit, rss, memory_reason):
+        with self.lock:
+            avg = f"{sum(self.responses) / len(self.responses):.2f} с" if self.responses else "—"
+            reason = memory_reason or self.reason
+            if not reason:
+                if self.capacity < limit:
+                    reason = "набор скорости"
+                else:
+                    reason = f"предел {1 / self.interval:g} запр/с" if self.interval else "заданный темп"
+        cpu = f"{self.cpu_pct}%" if self.cpu_pct is not None else "—"
+        used = f"{rss} МБ" if rss is not None else "—"
+        return (f"Потоки {active}/{limit} · свободно {free} МБ · программа {used} · "
+                f"ЦП {cpu} · ЧЗ {avg} · {reason}")
+
+
+def _expiry_history(path, entry=None):
+    """Отдельная локальная история без кодов, имён файлов, реквизитов и текстов ошибок."""
+    import sqlite3
+    if entry is None and not path.exists():
+        return []
+    with closing(sqlite3.connect(str(path), timeout=1)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+        if entry is not None:
+            db.execute("INSERT INTO reports(body) VALUES (?)", (entry,))
+            db.execute("DELETE FROM reports WHERE id NOT IN (SELECT id FROM reports ORDER BY id DESC LIMIT 50)")
+            return
+        return [r[0] for r in db.execute("SELECT body FROM reports ORDER BY id DESC LIMIT 50")]
+
+
+class _ExpiryReport:
+    """Один запуск. Сетевые потоки меняют только счётчики запросов под блокировкой."""
+    def __init__(self, mode, path=APP_HOME / "expiry_history.sqlite3"):
+        self.mode, self.path = mode, path
+        self.summary = ""
+        self.lock = threading.Lock()
+        self.requests = self.retries = self.gaps = 0
+        self.checked = self.missing = self.peak = self.rss = 0
+        self.phases = []
+        self.phase = ""
+        self.resumed = False
+
+    def __call__(self, frac, text):
+        self.progress(frac, text)
+
+    def switch(self, phase):
+        now = time.monotonic()
+        if self.phase:
+            self.phases.append((self.phase, now - self.since, self.checked - self.phase_start))
+        self.phase_start = self.checked
+        self.phase, self.since = phase, now
+
+    def network(self, retry, gap):
+        with self.lock:
+            self.requests += 1
+            self.retries += int(retry or gap)
+            self.gaps += int(gap)
+
+    def _sample(self, event):
+        while not event.wait(1):
+            self.rss = max(self.rss, _expiry_process_mb() or 0)
+
+    def wrap(self, work):
+        def measured(progress):
+            self.progress = progress
+            self.begin = datetime.now()
+            self.started = time.monotonic()
+            self.rss = _expiry_process_mb() or 0
+            end = threading.Event()
+            sampler = threading.Thread(target=self._sample, args=(end,), daemon=True)
+            try:
+                sampler.start()
+            except RuntimeError:
+                sampler = None
+            result = None
+            try:
+                result = work(self)
+                return result
+            finally:
+                end.set()
+                if sampler is not None:
+                    sampler.join()
+                try:
+                    self.finish(result)
+                except Exception as exc:
+                    self.summary += " Историю сохранить не удалось."
+                    log_event("expiry_history_error", error=type(exc).__name__)
+        return measured
+
+    def finish(self, result):
+        self.switch("")
+        elapsed = max(0.001, self.since - self.started)
+        self.rss = max(self.rss, _expiry_process_mb() or 0)
+        data, sync = result if isinstance(result, tuple) else (result, result)
+        sync = sync if isinstance(sync, dict) else {}
+        if result is None:
+            state = "Ошибка"
+        elif "low_memory" in sync:
+            state = "Остановка по памяти"
+        elif getattr(data, "stopped", False) or sync.get("stopped"):
+            state = "Остановлено"
+        elif self.missing:
+            state = "Есть неподтверждённые статусы"
+        elif not self.checked:
+            state = "Завершено без проверки статусов"
+        else:
+            state = "Завершено"
+        clock = _ExpiryProgress.clock
+        def number(n):
+            return f"{n:,.0f}".replace(",", " ")
+        timing = "\n".join(
+            f"  {name}  {clock(seconds)}" + (f"  ·  {number(n)} проверок  ·  {number(n / max(seconds, 0.001))} код/с"
+                                             if n else "")
+            for name, seconds, n in self.phases)
+        speed = number(self.checked / elapsed) if self.checked else "—"
+        peak = number(self.peak) if self.peak else "—"
+        memory = f"{self.rss} МБ" if self.rss else "—"
+        self.summary = f"Время {clock(elapsed)} · проверок {number(self.checked)} · в среднем {speed} код/с"
+        lines = [
+            f"{self.begin:%d.%m.%Y %H:%M:%S} → {datetime.now():%d.%m.%Y %H:%M:%S}   |   {APP_VERSION}",
+            f"{self.mode}{' (продолжение)' if self.resumed else ''}   ·   {state}",
+            self.summary + f" · пик {peak} код/с",
+            f"Подтверждено {number(self.checked - self.missing)} · без подтверждения {number(self.missing)}",
+            f"Запросов статусов {number(self.requests)} · повторных {number(self.retries)} "
+            f"(из них по пропущенным {number(self.gaps)}) · память до {memory}",
+            timing,
+        ]
+        if isinstance(data, ExpiryResult) and not data.stopped:
+            lines.insert(2, f"В списке после загрузки {number(data.total)}")
+        _expiry_history(self.path, "\n".join(lines))
 
 
 class _ExpiryProgress:
-    """Скорость за последние десять групп с учётом времени записи в SQLite."""
+    """Скорость последних десяти порций и всего этапа без кодов из прошлых запусков."""
     def __init__(self, label, initial=0):
         self.label = label
         self.started = time.monotonic()
-        self.samples = [(self.started, initial)]
+        self.initial = initial
+        self.samples = deque([(self.started, initial)], maxlen=11)
+        self.recent = deque([(self.started, initial)], maxlen=1024)
 
     @staticmethod
     def clock(seconds):
         minutes, sec = divmod(round(seconds), 60)
         return f"{minutes // 60}:{minutes % 60:02d}:{sec:02d}"
 
-    def report(self, say, done, total, window, batch, workers):
+    def report(self, say, done, total, window, batch, diagnostics):
         now = time.monotonic()
         self.samples.append((now, done))
-        self.samples = self.samples[-11:]
+        self.recent.append((now, done))
+        while len(self.recent) > 2 and self.recent[1][0] <= now - 120:
+            self.recent.popleft()
         start, first = self.samples[0]
         rate = (done - first) / max(0.001, now - start)
         frac = min(1.0, done / max(1, total))
         speed = "Расчёт скорости…"
         if rate > 0 and (now - self.started >= 2 or done == total):
-            eta = self.clock(max(0, total - done) / rate)
-            speed = f"{rate:,.0f} код/с · осталось ≈ {eta}".replace(",", " ")
+            if isinstance(say, _ExpiryReport):
+                say.peak = max(say.peak, rate)
+            average = (done - self.initial) / max(0.001, now - self.started)
+            since, base = self.recent[0]
+            recent = (done - base) / max(0.001, now - since)
+            forecast = 0.6 * recent + 0.4 * average
+            eta = self.clock(max(0, total - done) / max(0.001, forecast))
+            speed = (f"сейчас {rate:,.0f} код/с · в среднем {average:,.0f} код/с · "
+                     f"осталось ≈ {eta}").replace(",", " ")
+        if done >= total:
+            speed = speed.split(" · осталось")[0] + " · этап завершён"
         count = f"{done:,} из {total:,}".replace(",", " ")
         pct = f"{min(frac, 0.999) if done < total else frac:.1%}".replace(".", ",")
-        say(frac, f"{self.label}: {count} ({pct}) · {speed}\n"
-                  f"Прошло {self.clock(now - self.started)} · потоков {workers} · порция {window}, запрос до {batch}")
+        say(-1.0 if done >= total else frac, f"{self.label}: {count} ({pct}) · {speed}\n"
+                  f"Прошло {self.clock(now - self.started)} · порция {window}, запрос до {batch}\n{diagnostics}")
 
 
 def expiry_codes_requested(needle: str = "", show: str = "all", exp_kind: str = "",
@@ -23415,10 +23654,10 @@ def _kind_of(package: str) -> Optional[str]:
     return None
 
 
-def expiry_refine_kinds(con, table: str = "stage") -> None:
+def expiry_refine_kinds(con, table: str = "expiry_draft") -> None:
     """Код, внутри которого лежат только штуки, — групповая упаковка (КИГУ).
     Если внутри есть хотя бы одна упаковка — это палета. Штуки без вложений не трогаем."""
-    if table not in ("stage", "codes"):
+    if table not in ("expiry_draft", "codes"):
         raise ValueError(table)
     con.execute(f"""
         UPDATE {table} SET kind = 'G',
@@ -23728,7 +23967,7 @@ def _iter_csv_file(path: str):
 
 class ExpiryStore:
     """Список кодов на балансе — в SQLite (не в памяти): сотни тысяч и миллионы строк не съедают память, окно
-    берёт из базы только то, что показывает. Обновление пишется в таблицу stage и подменяет codes целиком
+    берёт из базы только то, что показывает. Обновление пишется в таблицу expiry_draft и подменяет codes целиком
     одним переименованием — прерванное обновление не портит прежний список."""
     COLS = ("cis", "pg", "kind", "gtin", "product", "status_ex", "parent", "expiration", "exp_src", "introduced",
             "production", "units_inside", "status")
@@ -23786,10 +24025,45 @@ class ExpiryStore:
         return con
 
     # ── обновление ──
+    @contextmanager
+    def writer(self, *, draft=False):
+        """Одна операция записи на базу, включая паузы между порциями и ожидание ЧЗ.
+        Отдельная блокировка SQLite не мешает чтению остатков. При завершении процесса
+        ОС освобождает её. Файл блокировки не удаляем, чтобы все открывали тот же файл.
+        Имя черновика отличается от stage старых версий, которые не берут блокировку."""
+        import sqlite3
+        with closing(sqlite3.connect(str(self.path.resolve()) + ".writer", timeout=0)) as guard:
+            try:
+                guard.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorcode", None) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                raise ChzError("В другом окне уже идёт загрузка или проверка статусов. "
+                               "Дождитесь её завершения и повторите попытку.") from exc
+            with closing(self.connect()) as con:
+                if draft:
+                    self.begin_stage(con)
+                try:
+                    yield con
+                except sqlite3.OperationalError as exc:
+                    log_event("expiry_sql_error", {"draft": draft, "error": str(exc)[:300]})
+                    if "no such table: expiry_draft" in str(exc):
+                        raise ChzError("Во время загрузки исчезла временная таблица. "
+                                       "Закройте другие копии программы и повторите загрузку файла.") from exc
+                    raise
+                finally:
+                    con.rollback()
+                    if draft:
+                        try:
+                            con.execute("DROP TABLE IF EXISTS expiry_draft")
+                            con.commit()
+                        except sqlite3.Error as exc:
+                            log_event("expiry_cleanup_error", error=str(exc))
+
     def begin_stage(self, con) -> None:
         con.executescript("""
-            DROP TABLE IF EXISTS stage;
-            CREATE TABLE stage(
+            DROP TABLE IF EXISTS expiry_draft;
+            CREATE TABLE expiry_draft(
                 cis TEXT PRIMARY KEY, pg TEXT DEFAULT '', kind TEXT DEFAULT '', gtin TEXT DEFAULT '',
                 product TEXT DEFAULT '', status_ex TEXT DEFAULT '', parent TEXT DEFAULT '',
                 expiration TEXT DEFAULT '', exp_src TEXT DEFAULT '', introduced TEXT DEFAULT '',
@@ -23803,46 +24077,62 @@ class ExpiryStore:
         """Строки (cis, pg, kind, gtin, product, status_ex, parent, expiration, exp_src, introduced, production,
         need, units_inside, status) → новых добавлено (повторы кода не добавляются)."""
         before = con.total_changes
-        con.executemany("INSERT OR IGNORE INTO stage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        con.executemany("INSERT OR IGNORE INTO expiry_draft VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         return con.total_changes - before
 
     @staticmethod
     def stage_count(con) -> int:
-        return int(con.execute("SELECT COUNT(*) FROM stage").fetchone()[0])
+        return int(con.execute("SELECT COUNT(*) FROM expiry_draft").fetchone()[0])
 
-    def finalize(self, con, meta: Dict[str, str]) -> Dict[str, int]:
+    def finalize(self, con, meta: Dict[str, str], *, commit=True, progress=None) -> Dict[str, int]:
         """Срок упаковок по вложенным, индексы, подмена списка. → итоговые количества."""
+        def step(index, title):
+            if progress is not None:
+                progress(-1.0, f"Сохранение · шаг {index} из 10 · {title}…")
+
+        # Индексы, список и метаданные меняются вместе, в том числе при нехватке места.
+        step(1, "Ожидаю доступ к базе")
+        con.commit()
+        con.execute("BEGIN IMMEDIATE")
         stamp = datetime.now().strftime("%Y%m%d%H%M%S%f")
-        con.execute(f"CREATE INDEX IF NOT EXISTS i_parent_{stamp} ON stage(parent)")
+        step(2, "Строю индекс вложений")
+        con.execute(f"CREATE INDEX IF NOT EXISTS i_parent_{stamp} ON expiry_draft(parent)")
+        step(3, "Определяю виды упаковок")
         expiry_refine_kinds(con)
+        step(4, "Рассчитываю сроки по вложенным кодам")
         con.execute("""
-            UPDATE stage SET exp_src = 'по вложенным',
-                expiration = (SELECT MIN(u.expiration) FROM stage u WHERE u.parent = stage.cis AND u.expiration != '')
+            UPDATE expiry_draft SET exp_src = 'по вложенным',
+                expiration = (SELECT MIN(u.expiration) FROM expiry_draft u WHERE u.parent = expiry_draft.cis AND u.expiration != '')
             WHERE kind = 'G' AND (expiration IS NULL OR expiration = '')
-              AND EXISTS (SELECT 1 FROM stage u WHERE u.parent = stage.cis AND u.expiration != '')""")
-        con.execute(f"CREATE INDEX IF NOT EXISTS i_exp_{stamp} ON stage(expiration)")
+              AND EXISTS (SELECT 1 FROM expiry_draft u WHERE u.parent = expiry_draft.cis AND u.expiration != '')""")
+        step(5, "Строю индекс сроков")
+        con.execute(f"CREATE INDEX IF NOT EXISTS i_exp_{stamp} ON expiry_draft(expiration)")
+        step(6, "Готовлю поиск по видам и срокам")
         con.execute("DROP INDEX IF EXISTS ix_codes_kind_exp")
         con.execute("DROP INDEX IF EXISTS ix_codes_status")
-        con.execute("CREATE INDEX ix_codes_kind_exp ON stage(kind, expiration)")
-        con.execute("CREATE INDEX ix_codes_status ON stage(status)")
+        con.execute("CREATE INDEX ix_codes_kind_exp ON expiry_draft(kind, expiration)")
+        step(7, "Строю индекс статусов")
+        con.execute("CREATE INDEX ix_codes_status ON expiry_draft(status)")
         self._indexes_ready = False
         self._overview_cache = None
         self._balance_cache = None
+        step(8, "Подсчитываю итоги")
         counts = {
-            "total": int(con.execute("SELECT COUNT(*) FROM stage").fetchone()[0]),
-            "units": int(con.execute("SELECT COUNT(*) FROM stage WHERE kind = 'U'").fetchone()[0]),
-            "groups": int(con.execute("SELECT COUNT(*) FROM stage WHERE kind = 'G'").fetchone()[0]),
-            "no_date": int(con.execute("SELECT COUNT(*) FROM stage WHERE expiration = ''").fetchone()[0]),
-            "units_inside": int(con.execute("SELECT IFNULL(SUM(units_inside), 0) FROM stage").fetchone()[0]),
+            "total": int(con.execute("SELECT COUNT(*) FROM expiry_draft").fetchone()[0]),
+            "units": int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE kind = 'U'").fetchone()[0]),
+            "groups": int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE kind = 'G'").fetchone()[0]),
+            "no_date": int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE expiration = ''").fetchone()[0]),
+            "units_inside": int(con.execute("SELECT IFNULL(SUM(units_inside), 0) FROM expiry_draft").fetchone()[0]),
         }
-        con.commit()
-        con.execute("BEGIN IMMEDIATE")
+        step(9, "Заменяю предыдущий список")
         con.execute("DROP TABLE IF EXISTS codes")
-        con.execute("ALTER TABLE stage RENAME TO codes")
+        con.execute("ALTER TABLE expiry_draft RENAME TO codes")
         con.execute("DELETE FROM meta")
         con.executemany("INSERT INTO meta VALUES (?, ?)", list(meta.items()))
-        con.commit()
-        self._indexes_ready = True
+        step(10, "Записываю изменения на диск")
+        if commit:
+            con.commit()
+        self._indexes_ready = commit
         return counts
 
     # ── чтение для окна ──
@@ -24133,14 +24423,14 @@ class ExpiryStore:
 
 def _stage_csv(path: str, pg: str, inn: str, con, counts: Counter, notes: List[str],
                say: Callable[[float, str], None], stop: Optional[threading.Event]) -> Optional[int]:
-    """Файл выгрузки ЧЗ (CSV/ZIP по API) → таблица stage. → сколько добавлено; None — остановлено."""
+    """Файл выгрузки ЧЗ (CSV/ZIP по API) → таблица expiry_draft. → сколько добавлено; None — остановлено."""
     return _stage_rows(_iter_csv_file(path), pg, inn, con, counts, say, stop,
                        f"выгрузку «{dict(CHZ_PRODUCT_GROUPS).get(pg, pg)}»")
 
 
 def _stage_rows(rows, pg: str, inn: str, con, counts: Counter, say: Callable[[float, str], None],
                 stop: Optional[threading.Event], label: str) -> Optional[int]:
-    """Строки таблицы (заголовок — первая строка со столбцом кода, перед ним могут быть строки-шапки) → stage
+    """Строки таблицы (заголовок — первая строка со столбцом кода, перед ним могут быть строки-шапки) → expiry_draft
     пачками. Чужие и не «в обороте» отсеиваются, если в файле есть эти столбцы. Транспортный код остаётся:
     если внутри только штуки, это групповая упаковка, иначе палета. Чего в файле
     нет (срок, вид упаковки, вложение) — помечается need=1 и добирается из cises/info.
@@ -24440,138 +24730,231 @@ def _list_by_search(client: "ChzClient", pg: str, con, counts: Counter, notes: L
     return True
 
 
-def _expiry_fetch(client, codes, stop, workers, batch, limiter, retry_missing=True):
-    """В памяти только одна группа ответов, даже если окно SQLite намного больше."""
-    if stop is not None and stop.is_set():
-        return {}, True
-    started = time.monotonic()
-    if len(codes) <= batch:
-        got = client.info_chunk(codes, limiter=limiter, stop=stop, net_retries=3)
-        halted = got is None or (stop is not None and stop.is_set())
-    else:
-        got, halted = _info_parallel(client, codes, stop, workers=workers, batch=batch, ease=True, limiter=limiter)
-    if not halted:
-        limiter.observe(time.monotonic() - started)
-        if retry_missing:
-            missing = [code for code in codes if not got.get(code)]
-            if missing:
-                extra, halted = _expiry_fetch(client, missing, stop, workers, batch, limiter, retry_missing=False)
-                if halted:
-                    return {}, True
-                got.update(extra)
-    return got, halted
+class _ExpiryStop:
+    """Отменяет ожидающие запросы при ошибке без изменения кнопки «Стоп»."""
+    def __init__(self, external):
+        self.external = external
+        self.cancel = threading.Event()
+
+    def is_set(self):
+        return self.cancel.is_set() or (self.external is not None and self.external.is_set())
+
+    def wait(self, seconds):
+        end = time.monotonic() + seconds
+        while not self.is_set():
+            left = end - time.monotonic()
+            if left <= 0:
+                return False
+            self.cancel.wait(min(0.1, left))
+        return True
 
 
-def _stage_groups(con, need, workers, limiter, rps, stop):
-    """Строки импорта по возрастанию rowid. Перед каждой группой проверяем запас памяти."""
-    last = offset = 0
-    window = []
-    while stop is None or not stop.is_set():
-        free, total = ram_mb()
-        if free < EXPIRY_LOW_RAM_MB:
-            raise ChzError(f"Свободно {free} МБ. Загрузка остановлена, прежний список сохранён. "
-                           "Закройте лишние программы и загрузите файл снова.")
-        size, batch, limit = _expiry_plan(free, total, os.cpu_count() or 2)
-        active = limiter.choose(min(workers, limit), rps)
-        if offset >= len(window):
-            window = con.execute("SELECT rowid, cis, pg FROM stage WHERE need=? AND rowid>? "
-                                 "ORDER BY rowid LIMIT ?", (need, last, size)).fetchall()
-            if not window:
-                return
-            offset = 0
-        rows = window[offset:offset + active * batch]
-        yield rows, active, batch, len(window)
-        last = rows[-1][0]
-        offset += len(rows)
+def _expiry_request(client, codes, limiter, stop):
+    if stop.is_set():
+        return None
+    got = client.info_chunk(codes, limiter=limiter, stop=stop, net_retries=3)
+    if got is None or stop.is_set():
+        return None
+    missing = [code for code in codes if not got.get(code)]
+    if missing:
+        limiter.request_context.gap = True
+        try:
+            extra = client.info_chunk(missing, limiter=limiter, stop=stop, net_retries=3)
+        finally:
+            limiter.request_context.gap = False
+        if extra is None or stop.is_set():
+            return None
+        got.update(extra)
+    return got
+
+
+def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed=False, counts=None, report=None):
+    """Только вызывающий поток читает SQLite. Сетевые задачи могут закончиться в любом порядке.
+    Порядок выдачи сохраняется, поэтому курсор никогда не перескакивает через незаписанный ответ.
+    need=0/1 — временная таблица импорта, None — повторная сверка остатков."""
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+    signal = _ExpiryStop(stop)
+    memory = _ExpiryMemory()
+    limiter = _ExpiryLimiter(rps)
+    limiter.report = report
+    ceiling = max(1, min(8, workers if workers is not None else 8))
+    cores = os.cpu_count() or 2
+    pending = deque()
+    window, offset = [], 0
+    if need is not None:
+        last = 0
+    with ThreadPoolExecutor(max_workers=ceiling, thread_name_prefix="expiry",
+                            initializer=_ease_background_thread) as pool:
+        try:
+            while not signal.is_set():
+                free, total = ram_mb()
+                if free < EXPIRY_LOW_RAM_MB:
+                    if need is not None:
+                        raise ChzError(f"Свободно {free} МБ. Загрузка остановлена, прежний список сохранён.")
+                    counts["low_memory"] = free
+                    return
+                size, batch, limit = _expiry_plan(free, total, cores)
+                rss = _expiry_process_mb()
+                memory_reason = ""
+                if fixed:
+                    # Явные параметры автономной сверки сохраняют групповые точки остановки.
+                    size, batch, active, limit = 5000, CHZ_BATCH, ceiling, ceiling
+                else:
+                    batch, limit, memory_reason = memory.adjust(free, rss, batch, limit, time.monotonic())
+                    limit = min(limit, ceiling)
+                    pace = _expiry_rps(size, cores)
+                    active = limiter.choose(limit, min(rps, pace) if rps else pace)
+                # Один снимок до запуска. Если ответ придёт во время submit(), wait()
+                # заметит его сразу, даже когда более ранний запрос всё ещё не завершён.
+                waiting = []
+                for future, *_ in pending:
+                    if not future.done():
+                        waiting.append(future)
+                    elif future.exception() is not None:
+                        future.result()
+                # Ограничиваем и готовые ответы за медленным первым запросом.
+                # При малом запасе не держим вторую очередь сырых ответов.
+                backlog = active if free < 2500 or memory_reason else 2 * active
+                while len(waiting) < active and len(pending) < backlog and not signal.is_set():
+                    if offset >= len(window):
+                        if need is None:
+                            window = con.execute(
+                                "SELECT cis, status, status_ex FROM codes WHERE cis > ? AND "
+                                + ExpiryStore.ACTIVE_SQL + " ORDER BY cis LIMIT ?", (last, size)).fetchall()
+                        else:
+                            window = con.execute(
+                                "SELECT rowid, cis, pg, status, status_ex FROM expiry_draft WHERE need=? AND rowid>? "
+                                "ORDER BY rowid LIMIT ?", (need, last, size)).fetchall()
+                        offset = 0
+                        if not window:
+                            break
+                    rows = window[offset:offset + batch]
+                    offset += len(rows)
+                    last = rows[-1][0]
+                    codes = [row[0 if need is None else 1] for row in rows]
+                    task = pool.submit(_expiry_request, client, codes, limiter, signal)
+                    pending.append((task, rows, batch, len(window)))
+                    waiting.append(task)
+                    if fixed and offset == len(window):
+                        break
+                if not pending or signal.is_set():
+                    return
+                if not fixed and not pending[0][0].done():
+                    wait(waiting, timeout=1.0, return_when=FIRST_COMPLETED)
+                    continue
+                del waiting
+                group = len(pending) if fixed else 1
+                rows, got = [], {}
+                for _ in range(group):
+                    task, part, width, length = pending.popleft()
+                    result = task.result()
+                    if signal.is_set():
+                        return
+                    if result is None:
+                        raise ChzError("ЧЗ прервал запрос. Проверка не завершена.")
+                    rows.extend(part)
+                    got.update(result)
+                    del result, task
+                diagnostics = limiter.diagnostics(free, sum(not f.done() for f, *_ in pending),
+                                                  limit, rss, memory_reason)
+                yield rows, got, width, length, diagnostics
+                del rows, got
+        finally:
+            signal.cancel.set()
+            for task, *_ in pending:
+                task.cancel()
 
 
 def _stage_info(client: "ChzClient", con, counts: Counter, say: Callable[[float, str], None],
-                stop: Optional[threading.Event], workers: int, rps: float) -> bool:
-    """cises/info для строк stage, где не хватает сведений: порциями по доступной памяти, ответ сразу
+                stop: Optional[threading.Event], workers: Optional[int], rps: Optional[float]) -> bool:
+    """cises/info для строк expiry_draft, где не хватает сведений: порциями по доступной памяти, ответ сразу
     сжимается до нужных полей и пишется в базу (сырые ответы в памяти не копятся). Вложения упаковок, которых нет
-    в списке, добавляются в stage и проходят тот же путь. → True — остановлено."""
+    в списке, добавляются в expiry_draft и проходят тот же путь. → True — остановлено."""
     inn = client.inn
-    total = int(con.execute("SELECT COUNT(*) FROM stage WHERE need = 1").fetchone()[0])
+    report = say if isinstance(say, _ExpiryReport) else None
+    if report:
+        report.switch("Данные кодов")
+    total = int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE need = 1").fetchone()[0])
     done = 0
-    limiter = _ExpiryLimiter(rps)
     meter = _ExpiryProgress("Сроки годности")
-    for rows, active, batch, window_size in _stage_groups(con, 1, workers, limiter, rps, stop):
-        codes = [r[1] for r in rows]
-        got, stopped = _expiry_fetch(client, codes, stop, active, batch, limiter)
-        if stopped:
-            return True
-        updates, deletes, kids = [], [], []
-        for _rowid, code, pg in rows:
-            record = got.get(code)
-            info = ChzInfo.from_record(code, record)
-            package = _package_type(record)
-            if info.found and package != "UNIT":
-                kids.extend((c, pg) for c in info.child_codes)
-            if not info.status and not (record and (record.get("errorMessage") or record.get("errorCode"))):
-                raise ChzError("ЧЗ не вернул обязательные сведения по части кодов. "
-                               "Прежний список сохранён. Повторите загрузку.")
-            if not info.found:
-                counts["not_found"] += 1
-                deletes.append((code,))
-                continue
-            if info.status not in ("INTRODUCED", "DISAGGREGATION") + EXPIRY_RETIRED:
-                counts["not_introduced"] += 1
-                deletes.append((code,))
-                continue
-            if info.status in EXPIRY_RETIRED:
-                counts["retired"] += 1
-            elif info.status == "DISAGGREGATION":
-                counts["disaggregated"] += 1
-            if inn and info.owner_inn and info.owner_inn != inn:
-                counts["not_ours"] += 1
-                deletes.append((code,))
-                continue
-            kind = _kind_of(package)
-            if kind is None:
-                counts["other_pack"] += 1
-                deletes.append((code,))
-                continue
-            ci = record.get("cisInfo") if isinstance(record, dict) and isinstance(record.get("cisInfo"), dict) \
-                else (record or {})
-            exp = _expiry_date(ci.get("expirationDate") or ci.get("expireDate"))
-            updates.append((kind, info.gtin, info.product, _status_ex_code(info.status_ex), info.parent, exp,
-                            "ЧЗ" if exp else "",
-                            info.introduced, info.production, len(info.child_codes) if kind == "G" else 0,
-                            info.status, code))
-        del got
-        con.executemany("UPDATE stage SET kind=?, gtin=?, product=?, status_ex=?, parent=?, expiration=?, exp_src=?, "
-                        "introduced=?, production=?, units_inside=MAX(IFNULL(units_inside, 0), ?), status=?, need=0 "
-                        "WHERE cis=?", updates)
-        # Добавляем вложения до удаления строк, чтобы SQLite не переиспользовал уже пройденные rowid.
-        if kids:
-            before = con.total_changes
-            con.executemany("INSERT OR IGNORE INTO stage(cis, pg, need) VALUES (?, ?, 1)", kids)
-            added = con.total_changes - before
-            counts["from_packs"] += added
-            total += added
-        con.executemany("DELETE FROM stage WHERE cis=?", deletes)
-        con.commit()
-        done += len(rows)
-        meter.report(say, done, total, window_size, batch, (len(codes) + batch - 1) // batch)
-        if kids and ExpiryStore.stage_count(con) > EXPIRY_MAX_CODES:
-            raise ChzError(f"Кодов больше {EXPIRY_MAX_CODES} — остановлено, чтобы не перегрузить компьютер.")
+    with closing(_expiry_stream(client, con, stop, workers, rps, need=1, report=report)) as stream:
+        for rows, got, batch, window_size, diagnostics in stream:
+            before_missing = counts["not_found"]
+            updates, deletes, kids = [], [], []
+            for _rowid, code, pg, _, _ in rows:
+                record = got.get(code)
+                info = ChzInfo.from_record(code, record)
+                package = _package_type(record)
+                if info.found and package != "UNIT":
+                    kids.extend((c, pg) for c in info.child_codes)
+                if not info.status and not (record and (record.get("errorMessage") or record.get("errorCode"))):
+                    raise ChzError("ЧЗ не вернул обязательные сведения по части кодов. "
+                                   "Прежний список сохранён. Повторите загрузку.")
+                if not info.found:
+                    counts["not_found"] += 1
+                    deletes.append((code,))
+                    continue
+                if info.status not in ("INTRODUCED", "DISAGGREGATION") + EXPIRY_RETIRED:
+                    counts["not_introduced"] += 1
+                    deletes.append((code,))
+                    continue
+                if info.status in EXPIRY_RETIRED:
+                    counts["retired"] += 1
+                elif info.status == "DISAGGREGATION":
+                    counts["disaggregated"] += 1
+                if inn and info.owner_inn and info.owner_inn != inn:
+                    counts["not_ours"] += 1
+                    deletes.append((code,))
+                    continue
+                kind = _kind_of(package)
+                if kind is None:
+                    counts["other_pack"] += 1
+                    deletes.append((code,))
+                    continue
+                ci = record.get("cisInfo") if isinstance(record, dict) and isinstance(record.get("cisInfo"), dict) \
+                    else (record or {})
+                exp = _expiry_date(ci.get("expirationDate") or ci.get("expireDate"))
+                updates.append((kind, info.gtin, info.product, _status_ex_code(info.status_ex), info.parent, exp,
+                                "ЧЗ" if exp else "",
+                                info.introduced, info.production, len(info.child_codes) if kind == "G" else 0,
+                                info.status, code))
+            del got
+            con.executemany("UPDATE expiry_draft SET kind=?, gtin=?, product=?, status_ex=?, parent=?, expiration=?, exp_src=?, "
+                            "introduced=?, production=?, units_inside=MAX(IFNULL(units_inside, 0), ?), status=?, need=0 "
+                            "WHERE cis=?", updates)
+            # Добавляем вложения до удаления строк, чтобы SQLite не переиспользовал уже пройденные rowid.
+            if kids:
+                before = con.total_changes
+                con.executemany("INSERT OR IGNORE INTO expiry_draft(cis, pg, need) VALUES (?, ?, 1)", kids)
+                added = con.total_changes - before
+                counts["from_packs"] += added
+                total += added
+            con.executemany("DELETE FROM expiry_draft WHERE cis=?", deletes)
+            con.commit()
+            done += len(rows)
+            if report:
+                report.checked += len(rows)
+                report.missing += counts["not_found"] - before_missing
+            meter.report(say, done, total, window_size, batch, diagnostics)
+            if kids and ExpiryStore.stage_count(con) > EXPIRY_MAX_CODES:
+                raise ChzError(f"Кодов больше {EXPIRY_MAX_CODES} — остановлено, чтобы не перегрузить компьютер.")
     return stop is not None and stop.is_set()
 
 
 def expiry_refresh(client: "ChzClient", pgs: List[str], store: ExpiryStore,
                    progress: Optional[Callable[[float, str], None]] = None, stop: Optional[threading.Event] = None,
-                   workers: int = ACCEPT_WORKERS, rps: float = ACCEPT_RPS,
+                   workers: Optional[int] = None, rps: Optional[float] = None,
                    use_dispenser: bool = True) -> ExpiryResult:
     """Все коды организации «в обороте» (штуки и групповые упаковки) + срок годности → в базу store.
     Список — выгрузкой ЧЗ (не вышла — постранично), сведения о кодах — cises/info, если выгрузка их не дала."""
     res = ExpiryResult(inn=client.inn, pgs=list(pgs))
     counts: Counter = Counter()
     say = progress or (lambda frac, text: None)
+    report = say if isinstance(say, _ExpiryReport) else None
+    if report:
+        report.switch("Получение списка")
     sources: Dict[str, str] = {}
-    con = store.connect()
-    finished = False
-    try:
-        store.begin_stage(con)
+    with store.writer(draft=True) as con:
         for pg in pgs:
             got = _list_by_dispenser(client, pg, con, counts, res.notes, say, stop) if use_dispenser else False
             if got is None:
@@ -24596,7 +24979,15 @@ def expiry_refresh(client: "ChzClient", pgs: List[str], store: ExpiryStore,
                              f"{counts['from_packs']}.")
         meta = {"refreshed": res.refreshed, "inn": res.inn, "pgs": json.dumps(res.pgs),
                 "sources": json.dumps(sources, ensure_ascii=False)}
-        final = store.finalize(con, dict(meta, counts="{}", notes="[]"))
+        if stop is not None and stop.is_set():
+            res.stopped = True
+            return res
+        if report:
+            report.switch("Сохранение")
+        final = store.finalize(con, dict(meta, counts="{}", notes="[]"), commit=False, progress=say)
+        if stop is not None and stop.is_set():
+            res.stopped = True
+            return res
         counts.update(final)
         res.total = final["total"]
         if counts["listed"] == 0:
@@ -24607,17 +24998,7 @@ def expiry_refresh(client: "ChzClient", pgs: List[str], store: ExpiryStore,
         con.execute("INSERT OR REPLACE INTO meta VALUES ('notes', ?)", (json.dumps(res.notes, ensure_ascii=False),))
         con.commit()
         log_event("expiry_refresh", {"pgs": pgs, "sources": sources, "counts": res.counts})
-        finished = True
         return res
-    finally:
-        if not finished:                     # остановлено или ошибка: прежний список не тронут, черновик — убрать
-            try:
-                con.rollback()
-                con.execute("DROP TABLE IF EXISTS stage")
-                con.commit()
-            except Exception:
-                pass
-        con.close()
 
 
 def expiry_full_due(refreshed: str, now: Optional[datetime] = None,
@@ -24641,16 +25022,17 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
     Чужой код (владелец уже другой) из списка убирается. Коды, по которым ЧЗ ничего не ответил, не трогаются.
     Спрашиваем только то, что ещё может быть на балансе: выведенные и расформированные второй раз не качаем.
     Таблицу по ходу не перерисовываем: окно обновляется один раз в конце, чтобы не рисовать миллионы строк.
-    adapt=True — темп заново перед каждой порцией: на 8 ГБ до двух запросов, на более сильном компьютере до шести,
-    но не все ядра. Если памяти осталось мало — останавливаемся.
+    adapt=True — до восьми одновременных запросов с ограничением частоты и контролем памяти.
     resume=True — после «Стоп» следующий запуск продолжается с последнего сохранённого кода."""
     say = progress or (lambda frac, text: None)
+    report = say if isinstance(say, _ExpiryReport) else None
+    if report:
+        report.switch("Сверка списка")
     counts: Counter = Counter()
     inn = client.inn
     _ease_background_thread()
-    con = store.connect()
     stopped = False
-    try:
+    with store.writer() as con:
         total = int(con.execute("SELECT COUNT(*) FROM codes WHERE " + ExpiryStore.ACTIVE_SQL).fetchone()[0])
         counts["checked"] = total
         last = ""
@@ -24669,6 +25051,8 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
             con.execute("DELETE FROM meta WHERE key IN ('sync_counts','sync_cursor')")
         con.commit()
         counts["resumed"] = bool(last)
+        if report:
+            report.resumed = bool(last)
         done = 0
         if last:
             done = int(con.execute("SELECT COUNT(*) FROM codes WHERE cis <= ? AND " + ExpiryStore.ACTIVE_SQL,
@@ -24676,87 +25060,62 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
             say(done / max(1, total), f"Проверяю статусы: продолжаю с сохранённого места, {done} из {total}…")
         started = time.monotonic()
         initial_done = done
-        window = []
-        offset = 0
-        limiter = _ExpiryLimiter(rps)
         meter = _ExpiryProgress("Статусы", done)
-        while True:
-            if stop is not None and stop.is_set():
-                stopped = True
-                break
-            free, memory = ram_mb()
-            if free < EXPIRY_LOW_RAM_MB:
-                counts["low_memory"] = free
-                break
-            size, batch, limit = _expiry_plan(free, memory, os.cpu_count() or 2)
-            if adapt:
-                workers = limiter.choose(limit, max(2, limit))
-                pause = 0.05 if workers > 1 else EXPIRY_SYNC_PAUSE
-            else:
-                # Явный режим используется автономной проверкой с заданным числом потоков.
-                batch = CHZ_BATCH
-                size = 5000
-            if offset >= len(window):
-                window = [row[0] for row in con.execute(
-                    "SELECT cis FROM codes WHERE cis > ? AND " + ExpiryStore.ACTIVE_SQL + " ORDER BY cis LIMIT ?",
-                    (last, size))]
-                offset = 0
-                if not window:
-                    break
-            # Сохраняем только целую группу в порядке cis, даже если ответы пришли вразнобой.
-            width = batch * max(1, min(6, workers))
-            codes = window[offset:offset + width]
-            got, halted = _expiry_fetch(client, codes, stop, workers, batch, limiter)
-            if halted:
-                stopped = True
-                break
-            last = codes[-1]
-            updates, deletes = [], []
-            for code in codes:
-                info = ChzInfo.from_record(code, got.get(code))
-                if not info.found or not info.status:
-                    counts["not_found"] += 1
-                    continue
-                status = _expiry_status(info.status) or info.status
-                if (inn and info.owner_inn and info.owner_inn != inn
-                        and status not in EXPIRY_RETIRED and status != "DISAGGREGATION"):
-                    deletes.append((code,))
-                    counts["not_ours"] += 1
-                    continue
-                updates.append((status, _status_ex_code(info.status_ex), code))
-                if status in EXPIRY_RETIRED:
-                    counts["retired"] += 1
-                elif status == "DISAGGREGATION":
-                    counts["disaggregated"] += 1
-            if updates:
-                con.executemany("UPDATE codes SET status=?, status_ex=? WHERE cis=?", updates)
-            if deletes:
-                con.executemany("DELETE FROM codes WHERE cis=?", deletes)
-            counts["attempted"] += len(codes)
-            snapshot = {k: counts[k] for k in ("attempted", "not_found", "retired", "disaggregated",
-                                               "not_ours", "legacy_cursor")}
-            con.execute("INSERT OR REPLACE INTO meta VALUES ('sync_counts', ?)", (json.dumps(snapshot),))
-            con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('sync_cursor', ?)", (last,))
-            con.commit()
-            del got
-            done += len(codes)
-            offset += len(codes)
-            meter.report(say, done, total, len(window), batch, (len(codes) + batch - 1) // batch)
-            if pause > 0 and (offset < len(window) or len(window) == size):
-                if stop is None:
-                    time.sleep(pause)
-                elif stop.wait(pause):
-                    stopped = True
-                    break
-        if not stopped and not counts.get("low_memory"):
+        with closing(_expiry_stream(client, con, stop, None if adapt else workers, None if adapt else rps,
+                                    last=last, fixed=not adapt, counts=counts, report=report)) as stream:
+            for rows, got, batch, window_size, diagnostics in stream:
+                before_missing = counts["not_found"]
+                last = rows[-1][0]
+                updates, deletes = [], []
+                for code, old_status, old_ex in rows:
+                    info = ChzInfo.from_record(code, got.get(code))
+                    if not info.found or not info.status:
+                        counts["not_found"] += 1
+                        continue
+                    status = _expiry_status(info.status) or info.status
+                    if (inn and info.owner_inn and info.owner_inn != inn
+                            and status not in EXPIRY_RETIRED and status != "DISAGGREGATION"):
+                        deletes.append((code,))
+                        counts["not_ours"] += 1
+                        continue
+                    status_ex = _status_ex_code(info.status_ex)
+                    if (status, status_ex) != (old_status, old_ex or ""):
+                        updates.append((status, status_ex, code))
+                    if status in EXPIRY_RETIRED:
+                        counts["retired"] += 1
+                    elif status == "DISAGGREGATION":
+                        counts["disaggregated"] += 1
+                if updates:
+                    con.executemany("UPDATE codes SET status=?, status_ex=? WHERE cis=?", updates)
+                if deletes:
+                    con.executemany("DELETE FROM codes WHERE cis=?", deletes)
+                counts["attempted"] += len(rows)
+                counts["changed"] += len(updates)
+                snapshot = {k: counts[k] for k in ("attempted", "not_found", "retired", "disaggregated",
+                                                   "not_ours", "legacy_cursor")}
+                con.execute("INSERT OR REPLACE INTO meta VALUES ('sync_counts', ?)", (json.dumps(snapshot),))
+                con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('sync_cursor', ?)", (last,))
+                con.commit()
+                del got
+                done += len(rows)
+                if report:
+                    report.checked += len(rows)
+                    report.missing += counts["not_found"] - before_missing
+                meter.report(say, done, total, window_size, batch, diagnostics)
+                if not adapt and pause > 0 and done < total:
+                    if stop is None:
+                        time.sleep(pause)
+                    elif stop.wait(pause):
+                        break
+        stopped = stop is not None and stop.is_set()
+        if not stopped and "low_memory" not in counts:
+            say(-1.0, "Завершаю сверку и сохраняю результат…")
             if not counts["not_found"] and not counts["legacy_cursor"]:
                 stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
                 con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('status_sync', ?)", (stamp,))
                 counts["status_sync"] = stamp
             con.execute("DELETE FROM meta WHERE key IN ('sync_cursor','sync_counts')")
             con.commit()
-    finally:
-        con.close()
     counts["confirmed"] = counts["attempted"] - counts["not_found"]
     counts["stopped"] = stopped
     counts["processed"] = done - initial_done
@@ -24769,31 +25128,37 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
 
 
 def _stage_refresh_status(client: "ChzClient", con, counts: Counter, say: Callable[[float, str], None],
-                          stop: Optional[threading.Event], workers: int, rps: float) -> bool:
+                          stop: Optional[threading.Event], workers: Optional[int], rps: Optional[float]) -> bool:
     """Статусы строк need=0 до обогащения. Для need=1 статус получит _stage_info. Строки не удаляются: выведенный из оборота
     остаётся в списке уже с актуальным статусом. → True — остановлено."""
-    total = int(con.execute("SELECT COUNT(*) FROM stage WHERE need=0").fetchone()[0])
+    report = say if isinstance(say, _ExpiryReport) else None
+    if report:
+        report.switch("Статусы файла")
+    total = int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE need=0").fetchone()[0])
     done = 0
-    limiter = _ExpiryLimiter(rps)
     meter = _ExpiryProgress("Статусы")
-    for rows, active, batch, window_size in _stage_groups(con, 0, workers, limiter, rps, stop):
-        codes = [r[1] for r in rows]
-        got, stopped = _expiry_fetch(client, codes, stop, active, batch, limiter)
-        if stopped:
-            return True
-        updates = []
-        for _rowid, code, _pg in rows:
-            info = ChzInfo.from_record(code, got.get(code))
-            if not info.found or not info.status:
-                counts["status_unchanged"] += 1
-                continue
-            updates.append((_expiry_status(info.status) or info.status, _status_ex_code(info.status_ex), code))
-        if updates:
-            con.executemany("UPDATE stage SET status=?, status_ex=? WHERE cis=?", updates)
-        con.commit()
-        del got
-        done += len(rows)
-        meter.report(say, done, total, window_size, batch, (len(codes) + batch - 1) // batch)
+    with closing(_expiry_stream(client, con, stop, workers, rps, need=0, report=report)) as stream:
+        for rows, got, batch, window_size, diagnostics in stream:
+            before_missing = counts["status_unchanged"]
+            updates = []
+            for _rowid, code, _pg, old_status, old_ex in rows:
+                info = ChzInfo.from_record(code, got.get(code))
+                if not info.found or not info.status:
+                    counts["status_unchanged"] += 1
+                    continue
+                status = _expiry_status(info.status) or info.status
+                status_ex = _status_ex_code(info.status_ex)
+                if (status, status_ex) != (old_status, old_ex or ""):
+                    updates.append((status, status_ex, code))
+            if updates:
+                con.executemany("UPDATE expiry_draft SET status=?, status_ex=? WHERE cis=?", updates)
+            con.commit()
+            del got
+            done += len(rows)
+            if report:
+                report.checked += len(rows)
+                report.missing += counts["status_unchanged"] - before_missing
+            meter.report(say, done, total, window_size, batch, diagnostics)
     return stop is not None and stop.is_set()
 
 
@@ -24807,25 +25172,21 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
     Если вход выполнен, статус каждого кода в файле спрашивается заново. Темп — по памяти компьютера,
     если число потоков не задано явно."""
     logged = client is not None and client.logged_in
-    if workers is None or rps is None:
-        pace_w, pace_r, _pause = expiry_sync_pace()
-        workers = pace_w if workers is None else workers
-        rps = pace_r if rps is None else rps
     res = ExpiryResult(inn=(client.inn or "") if client is not None else "", pgs=[])   # ИНН последнего входа
     counts: Counter = Counter()
     say = progress or (lambda frac, text: None)
+    report = say if isinstance(say, _ExpiryReport) else None
+    if report:
+        report.switch("Чтение файла")
     name = os.path.basename(path)
-    con = store.connect()
-    finished = False
-    try:
-        store.begin_stage(con)
+    with store.writer(draft=True) as con:
         say(-1.0, f"Читаю файл {name}…")
         added = _stage_rows(_iter_table_file(path), pg, res.inn, con, counts, say, stop, f"файл {name}")
         if added is None:
             res.stopped = True
             return res
         counts["listed"] = added
-        need = int(con.execute("SELECT COUNT(*) FROM stage WHERE need = 1").fetchone()[0])
+        need = int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE need = 1").fetchone()[0])
         # _stage_info сбрасывает need. Сначала проверяем остальные строки, включая
         # выведенные по файлу: их статус тоже мог измениться.
         if logged and client is not None and added > need:
@@ -24833,6 +25194,7 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
                 res.stopped = True
                 return res
         if need and logged and client is not None:
+            say(-1.0, "Получаю недостающие данные кодов и упаковок…")
             if _stage_info(client, con, counts, say, stop, workers, rps):
                 res.stopped = True
                 return res
@@ -24845,19 +25207,28 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
                              + (" — у упаковок без своего срока он не определится по вложенным"
                                 if what == ["кода упаковки, в которую вложен код"] else " — эти сведения не заполнены")
                              + ". Войдите в Честный знак и загрузите файл снова: программа доберёт их сама.")
+        say(-1.0, "Подсчитываю статусы и товарные группы перед сохранением…")
         if logged and client is not None and added:
             counts["retired"] = int(con.execute(
-                "SELECT COUNT(*) FROM stage WHERE status IN ('RETIRED', 'WRITTEN_OFF')").fetchone()[0])
+                "SELECT COUNT(*) FROM expiry_draft WHERE status IN ('RETIRED', 'WRITTEN_OFF')").fetchone()[0])
         elif added and not logged:
             res.notes.append("Вход в Честный знак не выполнен — статусы как в файле. Войдите и загрузите файл "
                              "снова, чтобы подставить актуальные статусы из Честного знака.")
-        res.pgs = [r[0] for r in con.execute("SELECT DISTINCT pg FROM stage WHERE pg != ''")]
+        res.pgs = [r[0] for r in con.execute("SELECT DISTINCT pg FROM expiry_draft WHERE pg != ''")]
         if not res.pgs and pg:
             res.pgs = [pg]
         res.refreshed = datetime.now().strftime("%Y-%m-%d %H:%M")
         meta = {"refreshed": res.refreshed, "inn": res.inn, "pgs": json.dumps(res.pgs),
                 "sources": json.dumps({"файл": name}, ensure_ascii=False), "source_file": name}
-        final = store.finalize(con, dict(meta, counts="{}", notes="[]"))
+        if stop is not None and stop.is_set():
+            res.stopped = True
+            return res
+        if report:
+            report.switch("Сохранение")
+        final = store.finalize(con, dict(meta, counts="{}", notes="[]"), commit=False, progress=say)
+        if stop is not None and stop.is_set():
+            res.stopped = True
+            return res
         counts.update(final)
         res.total = final["total"]
         if not added:
@@ -24872,17 +25243,7 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
         con.execute("INSERT OR REPLACE INTO meta VALUES ('notes', ?)", (json.dumps(res.notes, ensure_ascii=False),))
         con.commit()
         log_event("expiry_import_file", {"file": name, "counts": res.counts})
-        finished = True
         return res
-    finally:
-        if not finished:
-            try:
-                con.rollback()
-                con.execute("DROP TABLE IF EXISTS stage")
-                con.commit()
-            except Exception:
-                pass
-        con.close()
 
 
 def write_expiry_xlsx(path: str, rows, today, red: int, yellow: int, refreshed: str = "", inn: str = "",
@@ -25127,12 +25488,11 @@ class ExpiryTab(ttk.Frame):
                                   command=self.ask_refresh)
         self.btn_run.pack(side="left", padx=(14, 0))
         Tooltip(self.btn_run, lambda: "Заказывает выгрузку выбранных групп и затем проверяет статус каждого кода "
-                                      "в этом списке. Само при входе не запускается. На компьютере с 8 ГБ проверка "
-                                      "идёт в один или два потока, на более мощном ПК — до шести.")
+                                      "в этом списке. Число запросов зависит от нагрузки и свободной памяти.")
         self.btn_status = ttk.Button(top, text="Проверить статусы", command=self.check_statuses)
         self.btn_status.pack(side="left", padx=(6, 0))
         Tooltip(self.btn_status, lambda: "Спрашивает у Честного знака статус кодов, которые уже лежат в этом списке. "
-                                         "Новый список склада не качает. На 8 ГБ — до двух запросов сразу, окно не "
+                                         "Новый список склада не качает. Окно не "
                                          "перерисовывается на каждом шаге. «Стоп» сохраняет уже проверенное, "
                                          "следующий запуск продолжит с этого места. На миллионах кодов это десятки минут.")
         self.btn_file = ttk.Button(top, text="Загрузить вручную…", command=self.import_file)
@@ -25144,6 +25504,7 @@ class ExpiryTab(ttk.Frame):
         self.btn_stop = ttk.Button(top, text="Стоп", style="Danger.TButton", command=self.stop_flag.set,
                                    state="disabled")
         self.btn_stop.pack(side="left", padx=(6, 0))
+        ttk.Button(top, text="История проверок", command=self.show_reports).pack(side="left", padx=(6, 0))
         self.progress = ttk.Progressbar(top, mode="determinate", length=px(160), maximum=1000)
         self.progress.pack(side="right")
 
@@ -25446,6 +25807,7 @@ class ExpiryTab(ttk.Frame):
 
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
+        self._cancel_stage_clock()
         self._page_controls()
         self.btn_run.configure(state="disabled" if busy else "normal")
         self.btn_status.configure(state="disabled" if busy else "normal")
@@ -25456,6 +25818,7 @@ class ExpiryTab(ttk.Frame):
             self.progress.configure(mode="determinate", value=0)
 
     def _on_progress(self, frac: float, text: str) -> None:
+        self._cancel_stage_clock()
         if frac < 0:
             if str(self.progress.cget("mode")) != "indeterminate":
                 self.progress.configure(mode="indeterminate")
@@ -25466,9 +25829,42 @@ class ExpiryTab(ttk.Frame):
                 self.progress.configure(mode="determinate")
             self.progress.configure(value=int(frac * 1000))
         self.status.configure(text=text)
+        if frac < 0 and self.busy:
+            started = time.monotonic()
+
+            def tick():
+                self._stage_clock = None
+                if self.busy:
+                    elapsed = _ExpiryProgress.clock(time.monotonic() - started)
+                    self.status.configure(text=f"{text} · на этапе {elapsed}")
+                    self._stage_clock = self.after(1000, tick)
+
+            self._stage_clock = self.after(1000, tick)
+
+    def _cancel_stage_clock(self):
+        if getattr(self, "_stage_clock", None) is not None:
+            self.after_cancel(self._stage_clock)
+            self._stage_clock = None
+
+    def show_reports(self):
+        try:
+            rows = _expiry_history(APP_HOME / "expiry_history.sqlite3")
+        except Exception as exc:
+            show_error(APP_TITLE, f"Не удалось прочитать историю проверок. {exc}", parent=self.root)
+            return
+        note = ("Последние 50 запусков на этом компьютере. Сверка после паузы учитывает только новый запуск.\n"
+                "Один код может проверяться на разных этапах. Повтор запроса внутри этапа не удваивает счётчик.\n"
+                "Средняя скорость учитывает всё время обработки. Пик рассчитан по последним порциям каждого этапа.\n"
+                "Память основного процесса измеряется раз в секунду. Время указано по часам компьютера.\n\n")
+        _text_dialog(self.app, "Сроки годности — история проверок",
+                     note + ("\n\n".join(rows) if rows else "Отчёты появятся после первой проверки или загрузки."))
+
+    def _report_summary(self, report):
+        if report.summary:
+            self.status.configure(text=report.summary + "\n" + self.status.cget("text"))
 
     def _sync_tail(self, sync: Dict[str, Any]) -> str:
-        if sync.get("low_memory"):
+        if "low_memory" in sync:
             return (f" Проверку кодов остановил: свободно {sync['low_memory']} МБ, чтобы компьютер не завис. "
                     "Список уже сохранён, проверенное тоже. Закройте лишнее и нажмите кнопку ещё раз.")
         if sync.get("stopped"):
@@ -25496,10 +25892,10 @@ class ExpiryTab(ttk.Frame):
             return
         self.stop_flag.clear()
 
+        report = _ExpiryReport("Автообновление" if auto else "Обновление из ЧЗ")
+
         def work(progress):
-            workers, rps, _pause = expiry_sync_pace()
-            res = expiry_refresh(self.app.chz.client, pgs, self.store, progress, self.stop_flag,
-                                 workers=workers, rps=rps)
+            res = expiry_refresh(self.app.chz.client, pgs, self.store, progress, self.stop_flag)
             if res.stopped:
                 return res, None
             progress(-1.0, "Список получен. Проверяю статус каждого кода…")
@@ -25510,9 +25906,11 @@ class ExpiryTab(ttk.Frame):
             res, sync = pair
             self._refresh_done(res, auto)
             if res.stopped or sync is None:
+                self._report_summary(report)
                 return
             self.status.configure(text=(self.status.cget("text") or "").rstrip() + self._sync_tail(sync))
             self.refill()
+            self._report_summary(report)
 
         def failed(exc):
             self._set_busy(False)
@@ -25521,7 +25919,7 @@ class ExpiryTab(ttk.Frame):
                 show_error(APP_TITLE, str(exc), parent=self.root)
 
         self._set_busy(True)
-        started = self.app.chz.run(self, work, done, failed, self._on_progress, stop=self.stop_flag)
+        started = self.app.chz.run(self, report.wrap(work), done, failed, self._on_progress, stop=self.stop_flag)
         if not started:
             self._set_busy(False)
 
@@ -25534,6 +25932,8 @@ class ExpiryTab(ttk.Frame):
             return
         self.stop_flag.clear()
 
+        report = _ExpiryReport("Проверка статусов")
+
         def work(progress):
             return expiry_sync_statuses(self.app.chz.client, self.store, progress, self.stop_flag, adapt=True)
 
@@ -25541,7 +25941,7 @@ class ExpiryTab(ttk.Frame):
             self._set_busy(False)
             self.meta = self.store.meta() or self.meta
             self.refill()
-            if sync.get("low_memory"):
+            if "low_memory" in sync:
                 tail = (f"Остановил проверку: свободно {sync['low_memory']} МБ. Уже проверенное сохранено. "
                         "Закройте лишнее и нажмите «Проверить статусы» ещё раз — продолжит с этого места.")
             elif sync.get("stopped"):
@@ -25552,6 +25952,7 @@ class ExpiryTab(ttk.Frame):
                 if sync.get("resumed"):
                     tail += " Продолжено с прошлого места."
             self.status.configure(text=tail)
+            self._report_summary(report)
 
         def failed(exc):
             self._set_busy(False)
@@ -25559,7 +25960,7 @@ class ExpiryTab(ttk.Frame):
             show_error(APP_TITLE, str(exc), parent=self.root)
 
         self._set_busy(True)
-        started = self.app.chz.run(self, work, done, failed, self._on_progress, stop=self.stop_flag)
+        started = self.app.chz.run(self, report.wrap(work), done, failed, self._on_progress, stop=self.stop_flag)
         if not started:
             self._set_busy(False)
 
@@ -25606,11 +26007,14 @@ class ExpiryTab(ttk.Frame):
         self.stop_flag.clear()
         client = self.app.chz.client
 
+        report = _ExpiryReport("Загрузка файла")
+
         def work(progress):
             return expiry_import_file(path, client, self.store, progress, self.stop_flag)
 
         def done(res: ExpiryResult):
             self._refresh_done(res)
+            self._report_summary(report)
 
         def failed(exc):
             self._set_busy(False)
@@ -25621,7 +26025,7 @@ class ExpiryTab(ttk.Frame):
         if not client.logged_in:
             self.status.configure(text="Вход в Честный знак не выполнен: что есть в файле — покажу, недостающие сроки "
                                        "дозаполнить не смогу.")
-        BackgroundTask(self, work, done, failed, self._on_progress)
+        BackgroundTask(self, report.wrap(work), done, failed, self._on_progress)
 
     def _tick(self):
         """Раз в час пересчитать цвета: наступил новый день, сроки сдвинулись."""
@@ -30459,9 +30863,10 @@ def run_selftest(args: List[str]) -> int:
             con.commit()
         finally:
             con.close()
-        for hardware, plan in [((1100, 5970, 8), (2000, 500, 1)), ((1700, 5970, 8), (2000, 1000, 1)),
-                               ((3000, 5970, 8), (5000, 1000, 2)), ((5000, 16000, 8), (20000, 1000, 4)),
-                               ((9000, 32000, 8), (40000, 1000, 6)), ((1200, 32000, 8), (2000, 500, 1))]:
+        for hardware, plan in [((1100, 5970, 8), (2000, 500, 1)), ((1700, 5970, 8), (2000, 1000, 4)),
+                               ((2200, 5970, 8), (5000, 1000, 4)), ((3300, 5970, 8), (5000, 1000, 4)),
+                               ((3000, 5970, 8), (5000, 1000, 4)), ((5000, 16000, 8), (20000, 1000, 6)),
+                               ((9000, 32000, 8), (40000, 1000, 8)), ((1200, 32000, 8), (2000, 1000, 3))]:
             if _expiry_plan(*hardware) != plan:
                 raise RuntimeError(f"неверная нагрузка проверки для {hardware}")
         control = _ExpiryLimiter(4)
@@ -30545,11 +30950,8 @@ def run_selftest(args: List[str]) -> int:
         hidden_rows = sync_store.query(bounds, limit=0)
         if hidden_rows["rows"] or hidden_rows["matched"] < 1:
             raise RuntimeError("запрос только итогов не должен забирать строки")
-        free, total = ram_mb()
-        pace_w, pace_r, pace_p = expiry_sync_pace()
-        if (free <= 0 or not (1 <= pace_w <= 6) or not (1 <= pace_r <= 6) or pace_p < 0
-                or (total and total < 12000 and (pace_w > 2 or pace_r > 2))):
-            raise RuntimeError(f"темп проверки не по компьютеру: {free} из {total}, {pace_w}, {pace_r}, {pace_p}")
+        if [_expiry_rps(n, 8) for n in (2000, 5000, 20000, 40000)] != [2, 2, 4, 6]:
+            raise RuntimeError("превышение частоты запросов")
         if (expiry_codes_requested() or not expiry_codes_requested(needle="пиво")
                 or not expiry_codes_requested(show="red") or not expiry_codes_requested(exp_kind="month")
                 or not expiry_codes_requested(unit="U") or not expiry_codes_requested(date_from="2026-01-01")):
@@ -30806,6 +31208,269 @@ def run_selftest(args: List[str]) -> int:
     step("приёмка УПД: строка из 1С и подпись покупателя", acceptance_1c)
     step("УПД: цена, НДС, итоги", upd_arith)
     step("зависшие документы и ответ Telegram-бота", pending_and_bot)
+    def expiry_stream_check():
+        from unittest.mock import patch
+        store = ExpiryStore(Path(tmp) / "pipeline.sqlite3")
+        expected = [f"P{i:05d}" for i in range(6501)]
+        con = store.connect()
+        try:
+            con.executemany("INSERT INTO codes(cis,kind,status,status_ex) VALUES (?,'U','INTRODUCED','')",
+                            [(c,) for c in expected])
+            con.commit()
+            third = threading.Event()
+            seen = []
+            progress = []
+            cancel = threading.Event()
+
+            class SlowFirst:
+                inn = ""
+
+                def info_chunk(self, chunk, **kwargs):
+                    seen.extend(chunk)
+                    if chunk[0] == expected[0] and not third.wait(5):
+                        raise RuntimeError("медленный первый ответ заблокировал третий запрос")
+                    if chunk[0] == expected[2000]:
+                        third.set()
+                    return {c: {"cis": c, "status": "INTRODUCED",
+                                "statusEx": "WAIT_SHIPMENT" if c in (expected[0], expected[-1]) else ""}
+                            for c in chunk}
+
+            def pause(_f, note):
+                progress.append(note)
+                cancel.set()
+
+            with patch.dict(globals(), ram_mb=lambda: (3300, 5970), _expiry_cpu_times=lambda: None), \
+                    patch.object(os, "cpu_count", return_value=8):
+                partial = expiry_sync_statuses(SlowFirst(), store, pause, cancel, adapt=True)
+                cursor = con.execute("SELECT value FROM meta WHERE key='sync_cursor'").fetchone()
+                if (not partial["stopped"] or not third.is_set() or cursor != (expected[999],)
+                        or partial["changed"] != 1 or "3300 МБ" not in progress[0]):
+                    raise RuntimeError(f"неверная точка остановки: {partial}, {cursor}")
+                seen.clear()
+                final = expiry_sync_statuses(SlowFirst(), store, adapt=True)
+                if (sorted(seen) != expected[1000:] or final["changed"] != 1
+                        or final["confirmed"] != len(expected)):
+                    raise RuntimeError(f"ошибка продолжения: {final}")
+                seen.clear()
+                again = expiry_sync_statuses(SlowFirst(), store, adapt=True)
+                if sorted(seen) != expected or again["changed"] != 0:
+                    raise RuntimeError("лишние обновления или пропущенные коды")
+                store.begin_stage(con)
+                con.execute("INSERT INTO expiry_draft(cis,need,status) SELECT cis,0,status FROM codes")
+                con.commit()
+                seen.clear()
+                notes = []
+                memory = [1700]
+                def increase(_f, note):
+                    notes.append(note)
+                    memory[0] = 3300
+                with patch.dict(globals(), ram_mb=lambda: (memory[0], 5970)):
+                    _stage_refresh_status(SlowFirst(), con, Counter(), increase, stop=None,
+                                          workers=None, rps=None)
+                if (sorted(seen) != expected or "/1 " not in notes[0] or "/4 " not in notes[-1]):
+                    raise RuntimeError("предел импорта не изменился вслед за доступной памятью")
+                with patch.dict(globals(), ram_mb=lambda: (800, 5970)):
+                    low = expiry_sync_statuses(SlowFirst(), store, adapt=True)
+                if low.get("low_memory") != 800 or low.get("status_sync") or low["processed"]:
+                    raise RuntimeError("не сработала защита памяти")
+        finally:
+            con.close()
+        return "медленный ответ, порядок, Стоп, продолжение, запись изменений и контроль памяти"
+
+    def expiry_writer_check():
+        import sqlite3
+        path = Path(tmp) / "writer.sqlite3"
+        first, second = ExpiryStore(path), ExpiryStore(path)
+        csv_path = Path(tmp) / "draft.csv"
+
+        def load(code, progress=None):
+            csv_path.write_text(f"КИ;GTIN;Статус КИ\n{code};123;В обороте\n", encoding="utf-8-sig")
+            return expiry_import_file(str(csv_path), None, first, progress)
+
+        def current():
+            with closing(second.connect()) as reader:
+                return reader.execute("SELECT cis FROM codes").fetchall()
+
+        load("OLD")
+        blocked = []
+
+        def collide(_frac, text):
+            if not text.startswith("Читаю файл"):
+                return
+            if current() != [("OLD",)]:
+                raise RuntimeError("прежний список недоступен при загрузке")
+            for operation in (lambda: expiry_import_file(str(csv_path), None, second),
+                              lambda: expiry_refresh(client, [], second),
+                              lambda: expiry_sync_statuses(client, second)):
+                try:
+                    operation()
+                except ChzError as exc:
+                    if "другом окне" not in str(exc):
+                        raise
+                    blocked.append(True)
+
+        class Offline:
+            inn = ""
+
+        client = Offline()
+        load("NEW", collide)
+        if len(blocked) != 3 or current() != [("NEW",)]:
+            raise RuntimeError("пересечение операций записи")
+        with closing(second.connect()) as con:
+            con.execute("CREATE TRIGGER fail_meta BEFORE INSERT ON meta "
+                        "BEGIN SELECT RAISE(ABORT, 'test rollback'); END")
+        try:
+            load("ABORT")
+        except sqlite3.IntegrityError as exc:
+            if "test rollback" not in str(exc):
+                raise
+        else:
+            raise RuntimeError("ожидался сбой записи метаданных")
+        if current() != [("NEW",)]:
+            raise RuntimeError("не восстановлен прежний список после ошибки")
+        with closing(second.connect()) as con:
+            con.execute("DROP TRIGGER fail_meta")
+        load("RETRY")
+        if current() != [("RETRY",)]:
+            raise RuntimeError("блокировка не снята после ошибки")
+        return "чтение во время импорта, конфликт, откат и повторная загрузка"
+
+    def expiry_memory_check():
+        monitor = _ExpiryMemory()
+
+        def verify(now, free, rss, expected):
+            _, batch, limit = _expiry_plan(free, 5970, 8)
+            result = monitor.adjust(free, rss, batch, limit, now)
+            if result[:2] != expected:
+                raise RuntimeError(f"режим при {free} МБ, {now} с: {result}")
+
+        verify(0, 1247, 210, (1000, 1))
+        verify(3, 1247, 220, (1000, 2))
+        verify(4, 1240, 320, (500, 1))
+        verify(12, 1250, 310, (500, 1))
+        verify(16, 1400, 310, (1000, 1))
+        verify(19, 1400, 312, (1000, 2))
+        verify(20, 1250, 312, (500, 1))
+        verify(33, 1199, 312, (500, 1))
+        verify(34, 1247, None, (500, 1))
+        verify(38, 3300, 310, (1000, 4))
+        details = _ExpiryLimiter(2).diagnostics(1247, 2, 2, 210, "")
+        if "программа 210 МБ" not in details or "1247 МБ" not in details:
+            raise RuntimeError(details)
+        return "запуск, два запроса, быстрый расход ОЗУ, замедление и восстановление"
+
+    def expiry_pace_check():
+        from unittest.mock import patch
+        mem = _ExpiryMemory()
+        control = _ExpiryLimiter(2)
+        control.cpu_at = float("inf")
+        for sec, free, expected in [(0, 1284, 1), (3, 1284, 2), (9, 1284, 3), (15, 1284, 3),
+                                    (18, 1500, 4), (19, 1499, 3), (20, 1199, 1)]:
+            _, batch, limit = _expiry_plan(free, 5970, 8)
+            width, cap, _ = mem.adjust(free, 253, batch, limit, sec)
+            if control.choose(cap, 2) != expected or control.interval < 0.5:
+                raise RuntimeError(f"неверная нагрузка при {free} МБ на {sec} с")
+            if free < 1200 and width != 500:
+                raise RuntimeError("не уменьшился запрос")
+            for _ in range(3):
+                control.observe(2.34)
+        output = []
+        with patch.object(time, "monotonic", return_value=0) as clock:
+            meter = _ExpiryProgress("Статусы", 100000)
+            for i in range(1, 26):
+                clock.return_value = i * 10
+                done = 100000 + min(i, 13) * 10000 + max(0, i - 13) * 5000
+                meter.report(lambda _, note: output.append(note), done, 355600, 2000, 1000, "")
+        if not all(v in output[-1] for v in ("сейчас 500 код/с", "в среднем 760 код/с", "0:01:49")):
+            raise RuntimeError(output[-1])
+        return "лимиты, снижение нагрузки и прогноз при продолжении проверки"
+
+    def expiry_report_check():
+        path = Path(tmp) / "reports.sqlite3"
+        store = ExpiryStore(Path(tmp) / "metrics.sqlite3")
+        source = Path(tmp) / "private.csv"
+        source.write_text("КИ;GTIN;Статус КИ\nSECRET1;123;Выбыл\nSECRET2;123;Выбыл\n", encoding="utf-8-sig")
+        client = ChzClient()
+        client.token, client.token_time = "local", time.time()
+        requests = []
+
+        def fake_request(method, url, codes, **kwargs):
+            requests.append(len(codes))
+            if len(requests) == 1:
+                return 200, [{"cisInfo": {"cis": codes[0], "status": "INTRODUCED"}}]
+            return 200, []
+
+        client._request = fake_request
+        report = _ExpiryReport("Загрузка файла", path)
+        def load(progress):
+            return expiry_import_file(str(source), client, store, progress)
+
+        result = report.wrap(load)(lambda *_: None)
+        rows = _expiry_history(path)
+        if (result.total != 2 or requests != [2, 1] or report.requests != 2 or report.retries != 1
+                or report.gaps != 1 or report.checked != 2 or report.missing != 1 or len(rows) != 1
+                or any(word in rows[0] for word in ("SECRET", "private.csv"))
+                or not all(word in rows[0] for word in ("Чтение файла", "Статусы файла", "Сохранение", APP_VERSION))):
+            raise RuntimeError(f"неверный отчёт: {requests}, {rows}")
+        stop = threading.Event()
+        stop.set()
+        stopped = _ExpiryReport("Статусы", path)
+        stopped.wrap(lambda p: expiry_sync_statuses(client, store, p, stop))(lambda *_: None)
+        if "Остановлено" not in _expiry_history(path)[0]:
+            raise RuntimeError("пропущена остановка")
+        unavailable = _ExpiryReport("Файл", Path(tmp))
+        if unavailable.wrap(lambda p: ExpiryResult(total=7))(lambda *_: None).total != 7:
+            raise RuntimeError("ошибка истории прервала операцию")
+        if "сохранить не удалось" not in unavailable.summary:
+            raise RuntimeError("нет предупреждения о недоступной истории")
+        failed = _ExpiryReport("Файл", path)
+        try:
+            failed.wrap(lambda p: expiry_import_file(str(source) + ".missing", None, store, p))(lambda *_: None)
+        except Exception:
+            pass
+        if "Ошибка" not in _expiry_history(path)[0]:
+            raise RuntimeError("не отмечена ошибка")
+        for idx in range(52):
+            _expiry_history(path, str(idx))
+        if _expiry_history(path) != list(map(str, range(51, 1, -1))):
+            raise RuntimeError("порядок истории")
+        return "время этапов, повтор, пропуск, остановка, ошибка, последние 50 отчётов"
+
+    def expiry_save_progress_check():
+        store = ExpiryStore(Path(tmp) / "save-progress.sqlite3")
+        source = Path(tmp) / "stages.csv"
+        client = ChzClient()
+        client.token, client.token_time = "local", time.time()
+        client._request = lambda method, url, codes, **kw: (
+            200, [{"cisInfo": {"cis": c, "status": "RETIRED"}} for c in codes])
+        messages = []
+        def load(code, cancel=False):
+            source.write_text(f"КИ;GTIN;Статус КИ\n{code};123;Выбыл\n", encoding="utf-8-sig")
+            stop = threading.Event()
+            def progress(frac, text):
+                messages.append((frac, text))
+                if cancel and "шаг 10 из 10" in text:
+                    stop.set()
+            return expiry_import_file(str(source), client, store, progress, stop)
+        if load("OLD").total != 1:
+            raise RuntimeError("список не сохранён")
+        steps = [t for f, t in messages if f < 0 and t.startswith("Сохранение ·")]
+        if (len(steps) != 10 or "шаг 10 из 10" not in steps[-1]
+                or not any(f < 0 and "этап завершён" in t and "осталось" not in t for f, t in messages)):
+            raise RuntimeError(f"неверные этапы сохранения: {messages}")
+        if not load("NEW", True).stopped:
+            raise RuntimeError("остановка при сохранении не учтена")
+        with closing(store.connect()) as db:
+            if db.execute("SELECT cis FROM codes").fetchall() != [("OLD",)]:
+                raise RuntimeError("при остановке заменён прежний список")
+        return "завершение сверки, 10 шагов сохранения, откат при остановке"
+
+    step("сроки годности: индикация сохранения", expiry_save_progress_check)
+    step("сроки годности: история проверок", expiry_report_check)
+    step("сроки годности: темп и прогноз", expiry_pace_check)
+    step("сроки годности: контроль памяти", expiry_memory_check)
+    step("сроки годности: защита загрузки", expiry_writer_check)
+    step("сроки годности: параллельные запросы", expiry_stream_check)
     step("сроки годности: коды на балансе (имитация ЧЗ)", expiry_check)
     def stop_send_check():
         from unittest.mock import MagicMock, patch
