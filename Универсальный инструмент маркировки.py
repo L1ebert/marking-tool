@@ -559,8 +559,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.45"
+APP_VERSION = "4.9.46"
 WHATS_NEW = (
+    "«Сроки годности» могут проверять по 1 000 кодов в двух потоках от 1 200 МБ свободной памяти.",
+    "Внизу окна видна память процесса. При быстром расходе памяти программа снижает нагрузку.",
     "«Сроки годности» защищают загрузку от одновременного изменения списка в другом окне.",
     "«Сроки годности» подстраивают число запросов во время загрузки файла и проверки статусов.",
     "Внизу окна видны свободная память, загрузка процессора, время ответа ЧЗ и ограничения скорости.",
@@ -23210,10 +23212,74 @@ def available_ram_mb() -> int:
     return ram_mb()[0]
 
 
+def _expiry_process_mb() -> Optional[int]:
+    """Резидентная память текущего процесса, включая разделяемые страницы."""
+    try:
+        if sys.platform == "win32":
+            import ctypes as ct
+
+            class Counters(ct.Structure):
+                _fields_ = [("cb", ct.c_uint32), ("faults", ct.c_uint32),
+                            ("peak", ct.c_size_t), ("working_set", ct.c_size_t),
+                            ("remaining", ct.c_size_t * 6)]
+
+            counters = Counters()
+            counters.cb = ct.sizeof(counters)
+            current = ct.windll.kernel32.GetCurrentProcess
+            current.restype = ct.c_void_p
+            if ct.windll.psapi.GetProcessMemoryInfo(ct.c_void_p(current()), ct.byref(counters), counters.cb):
+                return counters.working_set // (1024 * 1024)
+        elif sys.platform.startswith("linux"):
+            with open("/proc/self/statm", encoding="ascii") as fh:
+                return int(fh.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") // (1024 * 1024)
+    except (AttributeError, OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+class _ExpiryMemory:
+    """На малом запасе памяти ограничиваем одновременно и очередь, и размер ответа."""
+    def __init__(self):
+        self.history = deque(maxlen=64)
+        self.until = 0.0
+        self.reason = ""
+        self.stable_since = None
+
+    def adjust(self, free, rss, batch, limit, now):
+        while self.history and now - self.history[0][0] > 5:
+            self.history.popleft()
+        if free < 2500:
+            drop = any(old_free - free >= 128 for _, old_free, _ in self.history)
+            growth = rss is not None and any(old is not None and rss - old >= 96
+                                             for _, _, old in self.history)
+            if drop or growth:
+                self.reason = "память быстро убывает" if drop else "растёт память программы"
+                self.until = now + 12
+                self.history.clear()
+        if not self.history or now - self.history[-1][0] >= 0.1:
+            self.history.append((now, free, rss))
+        if now < self.until:
+            self.stable_since = None
+            return CHZ_BATCH, 1, self.reason
+        if free < 1200:
+            self.stable_since = None
+            return CHZ_BATCH, 1, "мало свободной памяти"
+        if self.stable_since is None:
+            self.stable_since = now
+        if free < 2000:
+            if rss is None:
+                return CHZ_BATCH, 1, "память процесса неизвестна"
+            if now - self.stable_since < 3:
+                return batch, 1, "проверка запаса памяти"
+        return batch, limit, ""
+
+
 def _expiry_plan(free: int, total: int, cores: int) -> Tuple[int, int, int]:
     """Строк из SQLite, кодов на запрос, верхняя граница параллельности."""
     if free < 2000:
-        return 2000, CHZ_BATCH if free < 1500 else EXPIRY_API_BATCH, 1
+        if free < 1200:
+            return 2000, CHZ_BATCH, 1
+        return 2000, EXPIRY_API_BATCH, 2 if total and cores >= 4 else 1
     if total >= 28000 and free >= 8000 and cores >= 8:
         return 40000, EXPIRY_API_BATCH, 8
     if total >= 12000 and free >= 4000 and cores >= 4:
@@ -23315,19 +23381,19 @@ class _ExpiryLimiter(RateLimiter):
             elif not self.busy:
                 self.good += 1
 
-    def diagnostics(self, free, active, limit):
+    def diagnostics(self, free, active, limit, rss, memory_reason):
         with self.lock:
             avg = f"{sum(self.responses) / len(self.responses):.2f} с" if self.responses else "—"
-            reason = self.reason
+            reason = memory_reason or self.reason
             if not reason:
-                if free < 2500:
-                    reason = "мало свободной памяти"
-                elif self.capacity < limit:
+                if self.capacity < limit:
                     reason = "набор скорости"
                 else:
                     reason = f"предел {1 / self.interval:g} запр/с" if self.interval else "заданный темп"
         cpu = f"{self.cpu_pct}%" if self.cpu_pct is not None else "—"
-        return f"Потоки {active}/{limit} · свободно {free} МБ · ЦП {cpu} · ЧЗ {avg} · {reason}"
+        used = f"{rss} МБ" if rss is not None else "—"
+        return (f"Потоки {active}/{limit} · свободно {free} МБ · программа {used} · "
+                f"ЦП {cpu} · ЧЗ {avg} · {reason}")
 
 
 class _ExpiryProgress:
@@ -24552,6 +24618,7 @@ def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed
     need=0/1 — временная таблица импорта, None — повторная сверка остатков."""
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
     signal = _ExpiryStop(stop)
+    memory = _ExpiryMemory()
     limiter = _ExpiryLimiter(rps)
     ceiling = max(1, min(8, workers if workers is not None else 8))
     cores = os.cpu_count() or 2
@@ -24570,10 +24637,13 @@ def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed
                     counts["low_memory"] = free
                     return
                 size, batch, limit = _expiry_plan(free, total, cores)
+                rss = _expiry_process_mb()
+                memory_reason = ""
                 if fixed:
                     # Явные параметры автономной сверки сохраняют групповые точки остановки.
                     size, batch, active, limit = 5000, CHZ_BATCH, ceiling, ceiling
                 else:
+                    batch, limit, memory_reason = memory.adjust(free, rss, batch, limit, time.monotonic())
                     limit = min(limit, ceiling)
                     pace = _expiry_rps(size, cores)
                     active = limiter.choose(limit, min(rps, pace) if rps else pace)
@@ -24586,7 +24656,9 @@ def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed
                     elif future.exception() is not None:
                         future.result()
                 # Ограничиваем и готовые ответы за медленным первым запросом.
-                while len(waiting) < active and len(pending) < 2 * active and not signal.is_set():
+                # При малом запасе не держим вторую очередь сырых ответов.
+                backlog = active if free < 2000 or memory_reason else 2 * active
+                while len(waiting) < active and len(pending) < backlog and not signal.is_set():
                     if offset >= len(window):
                         if need is None:
                             window = con.execute(
@@ -24611,7 +24683,7 @@ def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed
                 if not pending or signal.is_set():
                     return
                 if not fixed and not pending[0][0].done():
-                    wait(waiting, return_when=FIRST_COMPLETED)
+                    wait(waiting, timeout=1.0, return_when=FIRST_COMPLETED)
                     continue
                 del waiting
                 group = len(pending) if fixed else 1
@@ -24626,7 +24698,8 @@ def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed
                     rows.extend(part)
                     got.update(result)
                     del result, task
-                diagnostics = limiter.diagnostics(free, sum(not f.done() for f, *_ in pending), limit)
+                diagnostics = limiter.diagnostics(free, sum(not f.done() for f, *_ in pending),
+                                                  limit, rss, memory_reason)
                 yield rows, got, width, length, diagnostics
                 del rows, got
         finally:
@@ -30552,10 +30625,10 @@ def run_selftest(args: List[str]) -> int:
             con.commit()
         finally:
             con.close()
-        for hardware, plan in [((1100, 5970, 8), (2000, 500, 1)), ((1700, 5970, 8), (2000, 1000, 1)),
+        for hardware, plan in [((1100, 5970, 8), (2000, 500, 1)), ((1700, 5970, 8), (2000, 1000, 2)),
                                ((2200, 5970, 8), (5000, 1000, 2)), ((3300, 5970, 8), (5000, 1000, 4)),
                                ((3000, 5970, 8), (5000, 1000, 3)), ((5000, 16000, 8), (20000, 1000, 6)),
-                               ((9000, 32000, 8), (40000, 1000, 8)), ((1200, 32000, 8), (2000, 500, 1))]:
+                               ((9000, 32000, 8), (40000, 1000, 8)), ((1200, 32000, 8), (2000, 1000, 2))]:
             if _expiry_plan(*hardware) != plan:
                 raise RuntimeError(f"неверная нагрузка проверки для {hardware}")
         control = _ExpiryLimiter(4)
@@ -31024,6 +31097,31 @@ def run_selftest(args: List[str]) -> int:
             raise RuntimeError("блокировка не снята после ошибки")
         return "чтение во время импорта, конфликт, откат и повторная загрузка"
 
+    def expiry_memory_check():
+        monitor = _ExpiryMemory()
+
+        def verify(now, free, rss, expected):
+            _, batch, limit = _expiry_plan(free, 5970, 8)
+            result = monitor.adjust(free, rss, batch, limit, now)
+            if result[:2] != expected:
+                raise RuntimeError(f"режим при {free} МБ, {now} с: {result}")
+
+        verify(0, 1247, 210, (1000, 1))
+        verify(3, 1247, 220, (1000, 2))
+        verify(4, 1240, 320, (500, 1))
+        verify(12, 1250, 310, (500, 1))
+        verify(16, 1400, 310, (1000, 1))
+        verify(19, 1400, 312, (1000, 2))
+        verify(20, 1250, 312, (500, 1))
+        verify(33, 1199, 312, (500, 1))
+        verify(34, 1247, None, (500, 1))
+        verify(38, 3300, 310, (1000, 4))
+        details = _ExpiryLimiter(2).diagnostics(1247, 2, 2, 210, "")
+        if "программа 210 МБ" not in details or "1247 МБ" not in details:
+            raise RuntimeError(details)
+        return "запуск, два запроса, быстрый расход ОЗУ, замедление и восстановление"
+
+    step("сроки годности: контроль памяти", expiry_memory_check)
     step("сроки годности: защита загрузки", expiry_writer_check)
     step("сроки годности: параллельные запросы", expiry_stream_check)
     step("сроки годности: коды на балансе (имитация ЧЗ)", expiry_check)
