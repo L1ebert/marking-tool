@@ -559,8 +559,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.49"
+APP_VERSION = "4.9.50"
 WHATS_NEW = (
+    "«Сроки годности» сохраняют загрузку файла после остановки. Нажмите «Продолжить загрузку…».",
+    "При потере связи проверка повторяется автоматически. Защита от второго запуска с той же базой.",
     "«Сроки годности» показывают этапы сохранения и прошедшее время после сверки статусов.",
     "«Сроки годности» → «История проверок» сохраняет время этапов, скорость и итоги последних 50 запусков.",
     "«Сроки годности» постепенно подключают до трёх потоков от 1 200 МБ и до четырёх от 1 500 МБ.",
@@ -23467,6 +23469,12 @@ class _ExpiryReport:
             try:
                 result = work(self)
                 return result
+            except Exception as exc:
+                self.failure = type(exc).__name__
+                log_event("expiry_failure", {"mode": self.mode, "stage": self.phase, "checked": self.checked,
+                                              "requests": self.requests, "error": self.failure,
+                                              "http": getattr(exc, "status", None)})
+                raise
             finally:
                 end.set()
                 if sampler is not None:
@@ -23485,7 +23493,7 @@ class _ExpiryReport:
         data, sync = result if isinstance(result, tuple) else (result, result)
         sync = sync if isinstance(sync, dict) else {}
         if result is None:
-            state = "Ошибка"
+            state = "Ошибка · " + getattr(self, "failure", "нет результата")
         elif "low_memory" in sync:
             state = "Остановка по памяти"
         elif getattr(data, "stopped", False) or sync.get("stopped"):
@@ -24026,7 +24034,7 @@ class ExpiryStore:
 
     # ── обновление ──
     @contextmanager
-    def writer(self, *, draft=False):
+    def writer(self, *, draft=False, resume=False):
         """Одна операция записи на базу, включая паузы между порциями и ожидание ЧЗ.
         Отдельная блокировка SQLite не мешает чтению остатков. При завершении процесса
         ОС освобождает её. Файл блокировки не удаляем, чтобы все открывали тот же файл.
@@ -24041,6 +24049,12 @@ class ExpiryStore:
                 raise ChzError("В другом окне уже идёт загрузка или проверка статусов. "
                                "Дождитесь её завершения и повторите попытку.") from exc
             with closing(self.connect()) as con:
+                pending = self.pending(con)
+                if draft and pending:
+                    raise ChzError("Есть незавершённая загрузка файла. Нажмите «Продолжить загрузку…» "
+                                   "и завершите или удалите черновик.")
+                if resume and not pending:
+                    raise ChzError("Нет сохранённой загрузки файла.")
                 if draft:
                     self.begin_stage(con)
                 try:
@@ -24051,18 +24065,44 @@ class ExpiryStore:
                         raise ChzError("Во время загрузки исчезла временная таблица. "
                                        "Закройте другие копии программы и повторите загрузку файла.") from exc
                     raise
+                except Exception as exc:
+                    log_event("expiry_operation_failed", {"draft": draft, "resume": resume,
+                              "exception": type(exc).__name__, "sqlite": getattr(exc, "sqlite_errorname", "")})
+                    raise
                 finally:
                     con.rollback()
                     if draft:
                         try:
-                            con.execute("DROP TABLE IF EXISTS expiry_draft")
+                            if not self.pending(con):
+                                con.execute("DROP TABLE IF EXISTS expiry_draft")
                             con.commit()
                         except sqlite3.Error as exc:
                             log_event("expiry_cleanup_error", error=str(exc))
 
+    def pending(self, con=None):
+        if con is None:
+            with closing(self.connect()) as db:
+                return self.pending(db)
+        # Триггер принадлежит черновику и исчезает вместе с ним даже при откате версии.
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' "
+                           "AND name='expiry_file_marker' AND tbl_name='expiry_draft'").fetchone():
+            return None
+        return json.loads(con.execute("SELECT state FROM expiry_resume WHERE id=1").fetchone()[0])
+
+    def discard(self, job):
+        with self.writer(resume=True) as db:
+            if self.pending(db)["id"] != job:
+                raise ChzError("Черновик изменился. Откройте его заново.")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DROP TABLE expiry_draft")
+            db.execute("DROP TABLE expiry_resume")
+            db.commit()
+            log_event("expiry_discard", {"job": job})
+
     def begin_stage(self, con) -> None:
         con.executescript("""
             DROP TABLE IF EXISTS expiry_draft;
+            DROP TABLE IF EXISTS expiry_resume;
             CREATE TABLE expiry_draft(
                 cis TEXT PRIMARY KEY, pg TEXT DEFAULT '', kind TEXT DEFAULT '', gtin TEXT DEFAULT '',
                 product TEXT DEFAULT '', status_ex TEXT DEFAULT '', parent TEXT DEFAULT '',
@@ -24126,6 +24166,8 @@ class ExpiryStore:
         }
         step(9, "Заменяю предыдущий список")
         con.execute("DROP TABLE IF EXISTS codes")
+        con.execute("DROP TRIGGER IF EXISTS expiry_file_marker")
+        con.execute("DROP TABLE IF EXISTS expiry_resume")
         con.execute("ALTER TABLE expiry_draft RENAME TO codes")
         con.execute("DELETE FROM meta")
         con.executemany("INSERT INTO meta VALUES (?, ?)", list(meta.items()))
@@ -24428,8 +24470,38 @@ def _stage_csv(path: str, pg: str, inn: str, con, counts: Counter, notes: List[s
                        f"выгрузку «{dict(CHZ_PRODUCT_GROUPS).get(pg, pg)}»")
 
 
+def _expiry_checkpoint(con, job, counts, **fields):
+    """Позиция и данные фиксируются одной транзакцией. Курсор только по обработанным ответам."""
+    if job["phase"] == "read":
+        stat = os.stat(job["path"])
+        if job["stamp"] != [stat.st_size, stat.st_mtime_ns, stat.st_ino]:
+            raise ChzError("Файл изменился во время чтения. Верните исходный файл или начните заново.")
+    if "counts" not in job:
+        if not con.in_transaction:
+            con.execute("BEGIN IMMEDIATE")
+        con.execute("CREATE TABLE expiry_resume(id INTEGER PRIMARY KEY, state TEXT NOT NULL)")
+        con.execute("CREATE TRIGGER expiry_file_marker BEFORE DELETE ON expiry_draft "
+                    "WHEN 0 BEGIN SELECT 1; END")
+    job.update(fields, counts=dict(counts))
+    con.execute("INSERT OR REPLACE INTO expiry_resume VALUES(1, ?)", (json.dumps(job),))
+    con.commit()
+
+
+def _expiry_digest(path, stop):
+    import hashlib
+    digest = hashlib.sha256()
+    with open(path, "rb") as src:
+        while True:
+            if stop is not None and stop.is_set():
+                return None
+            chunk = src.read(1024 * 1024)
+            if not chunk:
+                return digest.hexdigest()
+            digest.update(chunk)
+
+
 def _stage_rows(rows, pg: str, inn: str, con, counts: Counter, say: Callable[[float, str], None],
-                stop: Optional[threading.Event], label: str) -> Optional[int]:
+                stop: Optional[threading.Event], label: str, job=None) -> Optional[int]:
     """Строки таблицы (заголовок — первая строка со столбцом кода, перед ним могут быть строки-шапки) → expiry_draft
     пачками. Чужие и не «в обороте» отсеиваются, если в файле есть эти столбцы. Транспортный код остаётся:
     если внутри только штуки, это групповая упаковка, иначе палета. Чего в файле
@@ -24473,8 +24545,19 @@ def _stage_rows(rows, pg: str, inn: str, con, counts: Counter, say: Callable[[fl
 
     batch: List[Tuple[Any, ...]] = []
     added = seen = 0
+    if job is not None:
+        added, seen = job["added"], job["seen"]
+        if seen:
+            say(-1.0, f"Перехожу к строке {seen + 1}…")
+            for i in range(seen):
+                if i % 1000 == 0 and stop is not None and stop.is_set():
+                    return None
+                if next(rows, None) is None:
+                    raise ChzError("Файл короче сохранённой позиции.")
     for row in rows:
         seen += 1
+        if seen % 1000 == 0 and stop is not None and stop.is_set():
+            return None
         code = col(row, "cis")
         if not code:
             continue
@@ -24517,7 +24600,12 @@ def _stage_rows(rows, pg: str, inn: str, con, counts: Counter, say: Callable[[fl
         if len(batch) >= 5000:
             added += ExpiryStore.stage_add(con, batch)
             batch.clear()
-            con.commit()
+            if job is not None:
+                if added > EXPIRY_MAX_CODES:
+                    raise ChzError("Превышен предел количества кодов.")
+                _expiry_checkpoint(con, job, counts, seen=seen, added=added)
+            else:
+                con.commit()
             say(-1.0, f"Разбираю {label}: строк {seen}…")
             if stop is not None and stop.is_set():
                 return None
@@ -24526,7 +24614,10 @@ def _stage_rows(rows, pg: str, inn: str, con, counts: Counter, say: Callable[[fl
                                "перегрузить компьютер.")
     if batch:
         added += ExpiryStore.stage_add(con, batch)
-        con.commit()
+        if job is None:
+            con.commit()
+    if added > EXPIRY_MAX_CODES:
+        raise ChzError("Превышен предел количества кодов.")
     return added
 
 
@@ -24768,7 +24859,34 @@ def _expiry_request(client, codes, limiter, stop):
     return got
 
 
-def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed=False, counts=None, report=None):
+def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed=False,
+                   counts=None, report=None, say=None):
+    """После коротких повторов клиента перезапустить очередь с последней записанной порции."""
+    failures = 0
+    while stop is None or not stop.is_set():
+        try:
+            with closing(_expiry_queue(client, con, stop, workers, rps, need=need, last=last,
+                                       fixed=fixed, counts=counts, report=report)) as queue:
+                for part in queue:
+                    yield part
+                    last = part[0][-1][0]
+                    failures = 0
+            return
+        except ChzError as exc:
+            if not str(exc).startswith("Нет связи") or failures >= 5:
+                raise
+            delay = (10, 20, 40, 60, 60)[failures]
+            failures += 1
+            log_event("expiry_reconnect", {"attempt": failures, "delay": delay})
+            if say:
+                say(-1.0, f"Нет связи с ЧЗ. Повтор {failures} из 5 через {delay} с. Можно нажать «Стоп».")
+            if stop is None:
+                time.sleep(delay)
+            elif stop.wait(delay):
+                return
+
+
+def _expiry_queue(client, con, stop, workers, rps, *, need, last, fixed, counts, report):
     """Только вызывающий поток читает SQLite. Сетевые задачи могут закончиться в любом порядке.
     Порядок выдачи сохраняется, поэтому курсор никогда не перескакивает через незаписанный ответ.
     need=0/1 — временная таблица импорта, None — повторная сверка остатков."""
@@ -24781,7 +24899,7 @@ def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed
     cores = os.cpu_count() or 2
     pending = deque()
     window, offset = [], 0
-    if need is not None:
+    if need is not None and not last:
         last = 0
     with ThreadPoolExecutor(max_workers=ceiling, thread_name_prefix="expiry",
                             initializer=_ease_background_thread) as pool:
@@ -24866,7 +24984,7 @@ def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed
 
 
 def _stage_info(client: "ChzClient", con, counts: Counter, say: Callable[[float, str], None],
-                stop: Optional[threading.Event], workers: Optional[int], rps: Optional[float]) -> bool:
+                stop: Optional[threading.Event], workers: Optional[int], rps: Optional[float], job=None) -> bool:
     """cises/info для строк expiry_draft, где не хватает сведений: порциями по доступной памяти, ответ сразу
     сжимается до нужных полей и пишется в базу (сырые ответы в памяти не копятся). Вложения упаковок, которых нет
     в списке, добавляются в expiry_draft и проходят тот же путь. → True — остановлено."""
@@ -24877,8 +24995,10 @@ def _stage_info(client: "ChzClient", con, counts: Counter, say: Callable[[float,
     total = int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE need = 1").fetchone()[0])
     done = 0
     meter = _ExpiryProgress("Сроки годности")
-    with closing(_expiry_stream(client, con, stop, workers, rps, need=1, report=report)) as stream:
+    with closing(_expiry_stream(client, con, stop, workers, rps, need=1, report=report, say=say)) as stream:
         for rows, got, batch, window_size, diagnostics in stream:
+            if job and (client.inn or "") != job["inn"]:
+                raise ChzError("Во время загрузки изменился ИНН. Войдите за прежнюю организацию.")
             before_missing = counts["not_found"]
             updates, deletes, kids = [], [], []
             for _rowid, code, pg, _, _ in rows:
@@ -24930,13 +25050,18 @@ def _stage_info(client: "ChzClient", con, counts: Counter, say: Callable[[float,
                 counts["from_packs"] += added
                 total += added
             con.executemany("DELETE FROM expiry_draft WHERE cis=?", deletes)
-            con.commit()
+            if job is not None:
+                if kids and ExpiryStore.stage_count(con) > EXPIRY_MAX_CODES:
+                    raise ChzError("Превышен предел количества кодов.")
+                _expiry_checkpoint(con, job, counts, enriched=job["enriched"] + len(rows))
+            else:
+                con.commit()
             done += len(rows)
             if report:
                 report.checked += len(rows)
                 report.missing += counts["not_found"] - before_missing
             meter.report(say, done, total, window_size, batch, diagnostics)
-            if kids and ExpiryStore.stage_count(con) > EXPIRY_MAX_CODES:
+            if job is None and kids and ExpiryStore.stage_count(con) > EXPIRY_MAX_CODES:
                 raise ChzError(f"Кодов больше {EXPIRY_MAX_CODES} — остановлено, чтобы не перегрузить компьютер.")
     return stop is not None and stop.is_set()
 
@@ -25062,7 +25187,7 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
         initial_done = done
         meter = _ExpiryProgress("Статусы", done)
         with closing(_expiry_stream(client, con, stop, None if adapt else workers, None if adapt else rps,
-                                    last=last, fixed=not adapt, counts=counts, report=report)) as stream:
+                                    last=last, fixed=not adapt, counts=counts, report=report, say=say)) as stream:
             for rows, got, batch, window_size, diagnostics in stream:
                 before_missing = counts["not_found"]
                 last = rows[-1][0]
@@ -25128,17 +25253,20 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
 
 
 def _stage_refresh_status(client: "ChzClient", con, counts: Counter, say: Callable[[float, str], None],
-                          stop: Optional[threading.Event], workers: Optional[int], rps: Optional[float]) -> bool:
+                          stop: Optional[threading.Event], workers: Optional[int], rps: Optional[float], job=None) -> bool:
     """Статусы строк need=0 до обогащения. Для need=1 статус получит _stage_info. Строки не удаляются: выведенный из оборота
     остаётся в списке уже с актуальным статусом. → True — остановлено."""
     report = say if isinstance(say, _ExpiryReport) else None
     if report:
         report.switch("Статусы файла")
     total = int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE need=0").fetchone()[0])
-    done = 0
-    meter = _ExpiryProgress("Статусы")
-    with closing(_expiry_stream(client, con, stop, workers, rps, need=0, report=report)) as stream:
+    done = job["done"] if job else 0
+    meter = _ExpiryProgress("Статусы", done)
+    with closing(_expiry_stream(client, con, stop, workers, rps, need=0, report=report,
+                                last=job["cursor"] if job else 0, say=say)) as stream:
         for rows, got, batch, window_size, diagnostics in stream:
+            if job and (client.inn or "") != job["inn"]:
+                raise ChzError("Во время загрузки изменился ИНН. Войдите за прежнюю организацию.")
             before_missing = counts["status_unchanged"]
             updates = []
             for _rowid, code, _pg, old_status, old_ex in rows:
@@ -25152,7 +25280,10 @@ def _stage_refresh_status(client: "ChzClient", con, counts: Counter, say: Callab
                     updates.append((status, status_ex, code))
             if updates:
                 con.executemany("UPDATE expiry_draft SET status=?, status_ex=? WHERE cis=?", updates)
-            con.commit()
+            if job is not None:
+                _expiry_checkpoint(con, job, counts, cursor=rows[-1][0], done=done + len(rows))
+            else:
+                con.commit()
             del got
             done += len(rows)
             if report:
@@ -25165,7 +25296,7 @@ def _stage_refresh_status(client: "ChzClient", con, counts: Counter, say: Callab
 def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpiryStore,
                        progress: Optional[Callable[[float, str], None]] = None,
                        stop: Optional[threading.Event] = None, workers: Optional[int] = None,
-                       rps: Optional[float] = None, pg: str = "") -> ExpiryResult:
+                       rps: Optional[float] = None, pg: str = "", *, resume_id=None) -> ExpiryResult:
     """Файл выгрузки из ЛК ЧЗ (.xlsx / .csv / .zip) → список вместо полученного по API. Срок, вид упаковки
     и вложение — из файла; чего в файле нет — из cises/info, если выполнен вход (иначе остаётся пустым).
     pg — запасная группа, если в файле нет своего столбца. Окно её не спрашивает: ручная загрузка берёт группу из файла.
@@ -25176,26 +25307,60 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
     counts: Counter = Counter()
     say = progress or (lambda frac, text: None)
     report = say if isinstance(say, _ExpiryReport) else None
-    if report:
-        report.switch("Чтение файла")
-    name = os.path.basename(path)
-    with store.writer(draft=True) as con:
-        say(-1.0, f"Читаю файл {name}…")
-        added = _stage_rows(_iter_table_file(path), pg, res.inn, con, counts, say, stop, f"файл {name}")
-        if added is None:
-            res.stopped = True
-            return res
-        counts["listed"] = added
-        need = int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE need = 1").fetchone()[0])
-        # _stage_info сбрасывает need. Сначала проверяем остальные строки, включая
-        # выведенные по файлу: их статус тоже мог измениться.
-        if logged and client is not None and added > need:
-            if _stage_refresh_status(client, con, counts, say, stop, workers, rps):
+    with store.writer(draft=not resume_id, resume=bool(resume_id)) as con:
+        if resume_id:
+            job = store.pending(con)
+            if job["id"] != resume_id:
+                raise ChzError("Черновик изменился. Откройте его заново.")
+            if job["online"] and (not logged or job["inn"] != res.inn):
+                raise ChzError("Для продолжения войдите в ЧЗ с тем же ИНН.")
+            if not job["online"]:
+                if res.inn and job["inn"] and job["inn"] != res.inn:
+                    raise ChzError("Черновик относится к другому ИНН.")
+                logged = False
+                res.inn = job["inn"]
+            path, pg = job["path"], job["pg"]
+            counts = Counter(job["counts"])
+            if report:
+                report.resumed = True
+            log_event("expiry_resume", {"job": resume_id, "phase": job["phase"], "done": job["done"]})
+        else:
+            job = dict(id=os.urandom(12).hex(), path=os.path.abspath(path), pg=pg, inn=res.inn,
+                       online=bool(logged), started=datetime.now().strftime("%d.%m.%Y %H:%M"),
+                       phase="read", seen=0, added=0, done=0, cursor=0, enriched=0)
+        name = os.path.basename(path)
+        if job["phase"] == "read":
+            if report:
+                report.switch("Чтение файла")
+            say(-1.0, f"Читаю файл {name}…")
+            stat = os.stat(path)
+            digest = _expiry_digest(path, stop)
+            if digest is None:
                 res.stopped = True
                 return res
-        if need and logged and client is not None:
+            if resume_id:
+                if digest != job["digest"]:
+                    raise ChzError("Исходный файл изменён. Верните прежний файл или удалите черновик.")
+            else:
+                job["digest"] = digest
+            job["stamp"] = [stat.st_size, stat.st_mtime_ns, stat.st_ino]
+            added = _stage_rows(_iter_table_file(path), pg, res.inn, con, counts, say, stop, f"файл {name}", job)
+            if added is None:
+                res.stopped = True
+                return res
+            counts["listed"] = added
+            _expiry_checkpoint(con, job, counts, phase="status", added=added)
+        added = job["added"]
+        need = int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE need = 1").fetchone()[0])
+        if job["phase"] == "status":
+            if logged and added > need:
+                if _stage_refresh_status(client, con, counts, say, stop, workers, rps, job):
+                    res.stopped = True
+                    return res
+            _expiry_checkpoint(con, job, counts, phase="info")
+        if need and logged:
             say(-1.0, "Получаю недостающие данные кодов и упаковок…")
-            if _stage_info(client, con, counts, say, stop, workers, rps):
+            if _stage_info(client, con, counts, say, stop, workers, rps, job):
                 res.stopped = True
                 return res
         elif need:
@@ -25207,6 +25372,7 @@ def expiry_import_file(path: str, client: Optional["ChzClient"], store: ExpirySt
                              + (" — у упаковок без своего срока он не определится по вложенным"
                                 if what == ["кода упаковки, в которую вложен код"] else " — эти сведения не заполнены")
                              + ". Войдите в Честный знак и загрузите файл снова: программа доберёт их сама.")
+        _expiry_checkpoint(con, job, counts, phase="save")
         say(-1.0, "Подсчитываю статусы и товарные группы перед сохранением…")
         if logged and client is not None and added:
             counts["retired"] = int(con.execute(
@@ -25472,6 +25638,7 @@ class ExpiryTab(ttk.Frame):
         self._loading_page = False
         self._build()
         self.after(1200, self._load_cache)
+        self.after(1500, self._draft_hint)
         self.after(self.TICK_MS, self._tick)
 
     # ── окно ──
@@ -25993,9 +26160,54 @@ class ExpiryTab(ttk.Frame):
         if auto:
             log_event("expiry_auto", {"rows": res.total})
 
-    def import_file(self):
-        """Файл выгрузки с компьютера → список. Группу не спрашивает: она берётся из файла, если столбец есть."""
+    def _draft_hint(self):
         if self.busy:
+            return
+        try:
+            job = self.store.pending()
+        except Exception as exc:
+            log_event("expiry_resume_read_error", error=type(exc).__name__)
+            return
+        self.btn_file.configure(text="Продолжить загрузку…" if job else "Загрузить вручную…")
+        if job:
+            self.status.configure(text=f"Сохранена загрузка {os.path.basename(job['path'])} от {job['started']}. "
+                                       "Нажмите «Продолжить загрузку…». До завершения показан прежний список.")
+
+    def import_file(self):
+        if self.busy:
+            return
+        try:
+            job = self.store.pending()
+        except Exception as exc:
+            show_error(APP_TITLE, str(exc), parent=self.root)
+            return
+        if job:
+            phase = {"read": f"Прочитано строк {job['seen']}", "status": f"Проверено статусов {job['done']}",
+                     "info": f"Дополнительно обработано кодов {job['enriched']}", "save": "Осталось сохранение"}
+            mode = "с проверкой в ЧЗ" if job["online"] else "без проверки в ЧЗ"
+            choice = messagebox.askyesnocancel("Незавершённая загрузка",
+                f"{os.path.basename(job['path'])} · {job['started']} · {mode}\n{phase[job['phase']]}\n\n"
+                "Да — продолжить. Уже полученные статусы останутся на момент проверки.\n"
+                "Нет — перейти к удалению черновика.\nОтмена — оставить на потом.", parent=self.root)
+            if choice is None:
+                return
+            if choice:
+                if job["online"] and not self.app.chz.client.logged_in:
+                    self.status.configure(text="Войдите в ЧЗ за ту же организацию и нажмите «Продолжить загрузку…».")
+                    return
+                self._start_import(job["path"], job["id"])
+            elif messagebox.askyesno(APP_TITLE, "Удалить только черновик загрузки? Проверку придётся начать заново. "
+                                     "Прежний список останется.", default="no", parent=self.root):
+                self._set_busy(True)
+                self.status.configure(text="Удаляю черновик…")
+                def finish(exc=None):
+                    self._set_busy(False)
+                    if exc:
+                        show_error(APP_TITLE, str(exc), parent=self.root)
+                    else:
+                        self.status.configure(text="Черновик удалён. Можно загрузить новый файл.")
+                    self._draft_hint()
+                BackgroundTask(self, lambda _: self.store.discard(job["id"]), finish, finish)
             return
         path = filedialog.askopenfilename(parent=self.root, title="Загрузить выгрузку вручную",
                                           filetypes=[("Выгрузка ЧЗ", "*.xlsx *.xlsm *.csv *.zip *.xls"),
@@ -26004,21 +26216,25 @@ class ExpiryTab(ttk.Frame):
         if not path:
             return
         self.last_dir = os.path.dirname(path)
+        self._start_import(path)
+
+    def _start_import(self, path, resume_id=None):
         self.stop_flag.clear()
         client = self.app.chz.client
-
         report = _ExpiryReport("Загрузка файла")
 
         def work(progress):
-            return expiry_import_file(path, client, self.store, progress, self.stop_flag)
+            return expiry_import_file(path, client, self.store, progress, self.stop_flag, resume_id=resume_id)
 
         def done(res: ExpiryResult):
             self._refresh_done(res)
+            self._draft_hint()
             self._report_summary(report)
 
         def failed(exc):
             self._set_busy(False)
             self.status.configure(text=f"Файл не загружен: {_short(str(exc), 400)}")
+            self._draft_hint()
             show_error(APP_TITLE, str(exc), parent=self.root)
 
         self._set_busy(True)
@@ -31330,6 +31546,17 @@ def run_selftest(args: List[str]) -> int:
             raise RuntimeError("не восстановлен прежний список после ошибки")
         with closing(second.connect()) as con:
             con.execute("DROP TRIGGER fail_meta")
+        pending = first.pending()
+        if not pending or pending["phase"] != "save":
+            raise RuntimeError("черновик не пережил ошибку записи")
+        try:
+            load("RETRY")
+            raise RuntimeError("новая загрузка затёрла черновик")
+        except ChzError as exc:
+            if "незавершённая" not in str(exc):
+                raise
+        if expiry_import_file("", None, first, resume_id=pending["id"]).total != 1 or current() != [("ABORT",)]:
+            raise RuntimeError("не удалось завершить запись черновика")
         load("RETRY")
         if current() != [("RETRY",)]:
             raise RuntimeError("блокировка не снята после ошибки")
@@ -31465,6 +31692,85 @@ def run_selftest(args: List[str]) -> int:
                 raise RuntimeError("при остановке заменён прежний список")
         return "завершение сверки, 10 шагов сохранения, откат при остановке"
 
+    def expiry_resume_check():
+        from unittest.mock import patch
+        db = Path(tmp) / "resume.sqlite3"
+        source = Path(tmp) / "resume.csv"
+        store = ExpiryStore(db)
+        with _gui_instance(db):
+            try:
+                with _gui_instance(db):
+                    raise RuntimeError("пропущен второй запуск")
+            except ChzError:
+                pass
+        with _gui_instance(db):
+            pass
+        stop = threading.Event()
+        requested = []
+        class Local:
+            inn, logged_in = "test", True
+            def info_chunk(self, chunk, **kw):
+                requested.extend(chunk)
+                return {c: {"cis": c, "status": "INTRODUCED", "packageType": "UNIT"} for c in chunk}
+        client = Local()
+        source.write_text("КИ;GTIN;Статус КИ\n" + "".join(
+            f"C{i};123;{'Выбыл' if i < 5100 else 'В обороте'}\n" for i in range(5200)), encoding="utf-8-sig")
+        def load(until, job=None):
+            stop.clear()
+            def progress(f, text):
+                if text.startswith(until):
+                    stop.set()
+            return expiry_import_file(str(source), client, ExpiryStore(db), progress, stop,
+                                      workers=1, rps=1000, resume_id=job)
+        if not load("Разбираю").stopped or store.pending()["seen"] != 5000:
+            raise RuntimeError("нет позиции чтения")
+        job = store.pending()["id"]
+        original = source.read_bytes()
+        source.write_bytes(original + b"extra")
+        try:
+            load("!", job)
+            raise RuntimeError("подмена исходного файла")
+        except ChzError:
+            pass
+        source.write_bytes(original)
+        if not load("Статусы:", job).stopped or not store.pending()["done"]:
+            raise RuntimeError("нет позиции статусов")
+        saved = store.pending()["done"]
+        requested.clear()
+        source.unlink()
+        client.inn = "other"
+        try:
+            load("!", job)
+            raise RuntimeError("другой ИНН")
+        except ChzError:
+            pass
+        client.inn = "test"
+        if not load("Сроки годности:", job).stopped or set(requested) != {f"C{i}" for i in range(saved, 5200)}:
+            raise RuntimeError("пропущены коды или повторены сохранённые")
+        requested.clear()
+        if not load("Сохранение · шаг 10", job).stopped or store.meta():
+            raise RuntimeError("преждевременная подмена списка")
+        if load("!", job).total != 5200 or requested or store.pending():
+            raise RuntimeError("ошибка восстановления после сохранения")
+        source.write_bytes(original)
+        with patch.object(client, "info_chunk", side_effect=ChzError("Нет связи")):
+            if not load("Нет связи").stopped:
+                raise RuntimeError("остановка во время ожидания")
+        store.discard(store.pending()["id"])
+        if store.pending() or not store.meta():
+            raise RuntimeError("сброс черновика")
+        calls = []
+        def outage(chunk, **kw):
+            calls.append(chunk)
+            if len(calls) == 2:
+                raise ChzError("Нет связи")
+            return Local.info_chunk(client, chunk, **kw)
+        with patch.object(client, "info_chunk", side_effect=outage), patch.object(stop, "wait", return_value=False):
+            if load("!").total != 5200 or calls[1] != calls[2] or calls[0] == calls[2]:
+                raise RuntimeError("повтор после обрыва")
+        return "чтение, ИНН, статусы, дополнение, сохранение, обрыв, сброс и блокировка"
+
+    step("сроки годности: восстановление загрузки", expiry_resume_check)
     step("сроки годности: индикация сохранения", expiry_save_progress_check)
     step("сроки годности: история проверок", expiry_report_check)
     step("сроки годности: темп и прогноз", expiry_pace_check)
@@ -31658,6 +31964,22 @@ def run_gui(initial: List[str]):
     root.mainloop()
 
 
+@contextmanager
+def _gui_instance(path):
+    """Блокировка на весь срок работы окна. После аварии ОС освобождает её сама."""
+    import sqlite3
+    path = Path(path).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(str(path) + ".gui", timeout=0)) as guard:
+        try:
+            guard.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower():
+                raise
+            raise ChzError("Программа уже открыта с этой базой. Перейдите в первое окно.") from exc
+        yield
+
+
 def main():
     args = sys.argv[1:]
     for stream in (sys.stdout, sys.stderr):
@@ -31679,7 +32001,10 @@ def main():
               "Переустановите Python с python.org с галочкой «tcl/tk and IDLE»\n"
               "или запускайте без окна:  python \"Универсальный инструмент маркировки.py\" --cli файл.pdf")
     try:
-        run_gui([a for a in args if not a.startswith("--")])
+        with _gui_instance(EXPIRY_CACHE_FILE):
+            run_gui([a for a in args if not a.startswith("--")])
+    except ChzError as exc:
+        fatal(str(exc))
     except Exception:
         err = traceback.format_exc()
         logger.error("FATAL:\n%s", err)
