@@ -558,10 +558,11 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.42"
+APP_VERSION = "4.9.43"
 WHATS_NEW = (
-    "«Статусы ЧЗ» и «Вывод из оборота» сохраняют 13 символов серии КИ, если внутри встречается 93.",
-    "Для полного кода с короткой серией без разделителя укажите <GS> перед полем 93.",
+    "Убран раздел «Сканирование». «Сканер» и проверка кодов в Telegram остались.",
+    "«Вывод из оборота»: «Стоп» до отправки отменяет её. После отправки сохраняется номер документа.",
+    "«Сроки годности» показывают, сколько статусов ЧЗ не подтвердил, в том числе после продолжения проверки.",
 )
 
 if IS_FROZEN:
@@ -4023,11 +4024,6 @@ def _icon_image(name: str, size: int, color: str):
         line((4, 7), (20, 7))
         line((4, 12), (20, 12))
         line((4, 17), (20, 17))
-    elif name == "gun":            # ручной сканер: головка, рукоять, луч
-        line((3.4, 5.2), (16.8, 5.2), (19.6, 8.4), (19.6, 10.8), (12.6, 10.8), (10.2, 19.2), (6.6, 19.2),
-             (8.2, 10.8), (3.4, 10.8), (3.4, 5.2))
-        line((21.2, 4.0), (22.6, 2.8))
-        line((21.6, 8.0), (23.0, 8.0))
     elif name == "hourglass":      # зависшие документы
         line((6, 3), (18, 3))
         line((6, 21), (18, 21))
@@ -8890,7 +8886,7 @@ class ChzClient:
         self.token, self.token_time = None, 0.0
 
     def _request(self, method: str, path: str, body: Any = None, token: Optional[str] = None,
-                 timeout: int = 90) -> Tuple[int, Any]:
+                 timeout: int = 90, stop: Optional[threading.Event] = None) -> Tuple[int, Any]:
         import urllib.error
         import urllib.request
         data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -8903,6 +8899,7 @@ class ChzClient:
             request.add_header("Authorization", f"Bearer {token}")
         headers = None
         try:
+            _check_send_stop(stop)
             with urllib.request.urlopen(request, timeout=timeout) as resp:
                 status, raw, headers = resp.status, resp.read(), resp.headers
         except urllib.error.HTTPError as exc:
@@ -9181,21 +9178,28 @@ class ChzClient:
         raise ChzError("Не удалось скачать файл выгрузки.")
 
     # ── документы ──
-    def _call(self, method: str, path: str, body: Any = None) -> Tuple[int, Any]:
+    def _call(self, method: str, path: str, body: Any = None,
+              stop: Optional[threading.Event] = None) -> Tuple[int, Any]:
         """Запрос с токеном: повторный вход при 401, ожидание при 429 и сбоях сервера."""
         if not self.token:
             raise ChzError("Сначала выполните вход в Честный знак.")
         relogged, attempt = False, 0
         while True:
             attempt += 1
-            status, payload = self._request(method, path, body, token=self.token)
+            _check_send_stop(stop)
+            status, payload = self._request(method, path, body, token=self.token, **({"stop": stop} if stop is not None else {}))
             if status == 401 and not relogged and self.thumb:
+                _check_send_stop(stop)
                 relogged = True
                 self.login(self.thumb, self.inn)
                 continue
             if status == 429 and attempt <= 6:
                 retry = payload.get("_retry_after") if isinstance(payload, dict) else None
-                time.sleep(min(30.0, float(retry) if retry and str(retry).isdigit() else 1.5 * attempt))
+                delay = min(30.0, float(retry) if retry and str(retry).isdigit() else 1.5 * attempt)
+                if stop is None:
+                    time.sleep(delay)
+                elif stop.wait(delay):
+                    _check_send_stop(stop)
                 continue
             if status >= 500 and attempt <= 3 and method == "GET":
                 time.sleep(2.0 * attempt)
@@ -9203,13 +9207,13 @@ class ChzClient:
             return status, payload
 
     def create_document(self, document: bytes, doc_type: str, pg: str, signature: str,
-                        doc_format: str = "MANUAL") -> str:
+                        doc_format: str = "MANUAL", stop: Optional[threading.Event] = None) -> str:
         """Единый метод создания документов → номер (id) документа в ГИС МТ."""
         import base64
         import urllib.parse
         body = {"document_format": doc_format, "product_document": base64.b64encode(document).decode("ascii"),
                 "type": doc_type, "signature": signature}
-        status, payload = self._call("POST", f"{CHZ_DOC_CREATE}?pg={urllib.parse.quote(pg)}", body)
+        status, payload = self._call("POST", f"{CHZ_DOC_CREATE}?pg={urllib.parse.quote(pg)}", body, stop=stop)
         if status in (200, 201, 202):
             doc_id = _doc_id_from(payload)
             if doc_id:
@@ -9968,15 +9972,25 @@ def _save_sent_document(doc_id: str, doc_type: str, document: bytes, signature: 
         return None
 
 
+def _check_send_stop(stop: Optional[threading.Event]) -> None:
+    if stop is not None and stop.is_set():
+        raise ChzError("Остановлено пользователем до отправки документа.")
+
+
+
 def send_signed_document(client: "ChzClient", document: bytes, doc_type: str, pg: str, doc_format: str = "MANUAL",
-                         log: Optional[Callable[[str], None]] = None) -> Tuple[str, Optional[Path]]:
+                         log: Optional[Callable[[str], None]] = None,
+                         stop: Optional[threading.Event] = None) -> Tuple[str, Optional[Path]]:
     """Подписать открепленной подписью и отправить документ → (номер документа, путь к сохранённой копии)."""
     import base64
+    options = {"stop": stop} if stop is not None else {}
+    _check_send_stop(stop)
     signature = sign_detached(document, client.thumb, log)
     if log:
         log("Отправляю документ в Честный знак…")
+    _check_send_stop(stop)
     try:
-        doc_id = client.create_document(document, doc_type, pg, signature, doc_format)
+        doc_id = client.create_document(document, doc_type, pg, signature, doc_format, **options)
     except ChzError as exc:
         if not re.search(r"подпис|signature", str(exc), re.I):
             raise
@@ -9987,8 +10001,10 @@ def send_signed_document(client: "ChzClient", document: bytes, doc_type: str, pg
         # запасной вариант: подпись строки base64 документа (так проверяют некоторые методы ГИС МТ)
         if log:
             log("Честный знак отклонил подпись — подписываю документ в виде base64 и отправляю ещё раз…")
+        _check_send_stop(stop)
         signature = sign_detached(base64.b64encode(document), client.thumb, log)
-        doc_id = client.create_document(document, doc_type, pg, signature, doc_format)
+        _check_send_stop(stop)
+        doc_id = client.create_document(document, doc_type, pg, signature, doc_format, **options)
     return doc_id, _save_sent_document(doc_id, doc_type, document, signature)
 
 
@@ -10021,6 +10037,8 @@ def wait_document(client: "ChzClient", doc_id: str, pg: str, timeout: float = 18
     t0, delay = time.time(), 2.0
     result = DocResult(doc_id, pg)
     while True:
+        if stop is not None and stop.is_set():
+            return result
         info = client.document_info(doc_id, pg)
         if info is not None:
             result = DocResult.from_info(doc_id, pg, info)
@@ -22173,10 +22191,8 @@ class AiSettingsDialog:
 
 
 # =========================
-# Сканирование 2D-сканером, зависшие документы, Telegram-бот (4.7): общая логика без окон
+# Зависшие документы, Telegram-бот (4.7): общая логика без окон
 # =========================
-SCAN_SESSION_BATCH = 200            # кодов в одном запросе к ЧЗ из «Сканирования»
-SCAN_SESSION_DELAY_MS = 350         # пауза после последнего скана перед запросом (сканируют пачкой — один запрос)
 
 
 def scan_verdict(check: CodeCheck, info: Optional[ChzInfo], our_inn: str) -> Tuple[str, str]:
@@ -22428,7 +22444,7 @@ class TelegramBot(threading.Thread):
     тем, кто прислал код привязки. Коды — текстом, фото или файлом (снимок, PDF); статус — через вход в ЧЗ,
     уже выполненный в программе (сам бот не входит: вход по УКЭП может спросить ПИН-код).
     О ходе работы сообщает через очередь events: ("status", уровень, текст), ("log", текст), ("paired", id, имя),
-    ("codes", имя, [коды]), ("stopped",)."""
+    ("stopped",)."""
 
     def __init__(self, token: str, events: "queue.Queue", allowed: Dict[int, str], pair_code: str,
                  client_getter: Callable[[], Optional["ChzClient"]], base: str = TG_API,
@@ -22624,7 +22640,6 @@ class TelegramBot(threading.Thread):
         self.send(chat_id, reply)
         levels = Counter(scan_verdict(c, (infos or {}).get(c.key), client.inn if client else "")[0]
                          for c in checks) if infos is not None else Counter()
-        self.emit("codes", name, [c.code or c.source for c in checks if chz_candidates(c)])
         self.emit("log", f"{name}: {what}, кодов {len(checks)}"
                          + (f" — OK {levels['ok']}, внимание {levels['warn']}, ошибки {levels['error']}"
                             if infos is not None else " — без статуса ЧЗ"))
@@ -22644,477 +22659,6 @@ class TelegramBot(threading.Thread):
                 os.remove(path)
             except OSError:
                 pass
-
-
-def _journal_chz(app, infos: Dict[str, ChzInfo], label: str = "проверка ЧЗ") -> str:
-    """Статусы — в журнал кодов (как в «Статусах ЧЗ»). → текст сбоя записи или пусто."""
-    stamp = datetime.now()
-    rows = []
-    for key, info in infos.items():
-        text = info.status_text or info.error
-        if info.owner_text:
-            text += f"; владелец {info.owner_text}"
-        rows.append((key, info.cis, info.gtin, "chz", f"{label} {stamp:%d.%m.%Y %H:%M}",
-                     f"chz:{stamp:%Y%m%d%H%M%S}", "", text))
-    return journal_add(app.journal, rows)
-
-
-def _beep(root, level: str) -> None:
-    """Звук на проблемном коде: в Windows — системный «ошибка» / «внимание», иначе — звонок Tk."""
-    try:
-        if sys.platform == "win32":
-            import winsound
-            winsound.MessageBeep(winsound.MB_ICONHAND if level == "error" else winsound.MB_ICONEXCLAMATION)
-            return
-    except Exception:
-        pass
-    try:
-        root.bell()
-    except Exception:
-        pass
-
-
-# =========================
-# Вкладка «Сканирование» (ручной 2D-сканер)
-# =========================
-class ScanSessionTab(ttk.Frame):
-    """Ручной 2D-сканер (USB или Bluetooth, режим клавиатуры): код и Enter. Код сразу в таблице (новые сверху),
-    повтор виден сразу, статус в ЧЗ — пачкой в фоне; проблемные — цветом, крупной строкой итога и звуком.
-    Поле ввода ловит сканер, даже если курсор ушёл в таблицу."""
-    COLUMNS = [("n", "№", 52, "e"), ("time", "Время", 72, "w"), ("verdict", "Итог", 84, "w"),
-               ("ki", "Код (КИ)", 300, "w"), ("status", "Статус в ЧЗ", 190, "w"), ("notes", "Пояснение", 360, "w"),
-               ("product", "Товар", 240, "w"), ("exp", "Годен до", 90, "w"),
-               ("parent", "Вложен в упаковку", 230, "w"), ("src", "Откуда", 130, "w")]
-    VERDICT_RU = {"ok": "OK", "warn": "Внимание", "error": "Ошибка", "": "…"}
-    BANNER = {"ok": ("row_ok", "ok"), "warn": ("row_warn", "warn"), "error": ("row_bad", "bad"),
-              "": ("row_neutral", "muted")}
-
-    def __init__(self, master, app):
-        super().__init__(master)
-        self.app, self.root = app, app.root
-        self.rows: List[Dict[str, Any]] = []           # по порядку сканирования
-        self.first: Dict[str, int] = {}                # ключ кода → номер его первой строки
-        self.infos: Dict[str, ChzInfo] = {}
-        self.pending: List[str] = []                   # ключи, ждущие запроса в ЧЗ
-        self.busy = False
-        self.paused = False                            # ЧЗ не ответил — до «Проверить в ЧЗ» не спрашиваем сами
-        self.stop_flag = threading.Event()
-        self._flush_job = None
-        self._banner_level = ""
-        self.last_dir = ""
-        self._build()
-        THEME.listen(self._paint_banner)
-        self.root.bind_all("<KeyPress>", self._catch_key, add="+")
-
-    # ── интерфейс ──
-    def _build(self):
-        px = self.app.px
-        self.login_bar = ChzLoginBar(self, self.app)
-        self.login_bar.pack(fill="x", padx=10, pady=(8, 0))
-        top = ttk.Frame(self, padding=(10, 8, 10, 2))
-        top.pack(fill="x")
-        ttk.Label(top, text="Сканируйте код:", font=self.app.bold).pack(side="left")
-        self.entry = ttk.Entry(top, width=56, font=(THEME.fonts["mono"].cget("family"), 13))
-        self.entry.pack(side="left", padx=(8, 0), fill="x", expand=True)
-        for seq in ("<Return>", "<KP_Enter>"):
-            self.entry.bind(seq, lambda e: (self.submit(), "break")[1])
-        self.entry.bind("<Tab>", self._on_tab)
-        self.btn_check = ttk.Button(top, text="Проверить в ЧЗ", style="Accent.TButton", command=self.check_now)
-        self.btn_check.pack(side="left", padx=(12, 0))
-        self.btn_stop = ttk.Button(top, text="Стоп", style="Danger.TButton", command=self.stop_flag.set,
-                                   state="disabled")
-        self.btn_stop.pack(side="left", padx=(6, 0))
-        ttk.Button(top, text="Очистить", command=self.clear).pack(side="left", padx=(6, 0))
-        opts = ttk.Frame(self, padding=(10, 2, 10, 4))
-        opts.pack(fill="x")
-        self.auto_var = tk.BooleanVar(value=True)
-        self.sound_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(opts, text="сразу проверять в Честном знаке", variable=self.auto_var).pack(side="left")
-        ttk.Checkbutton(opts, text="звук на повторах и проблемных", variable=self.sound_var).pack(side="left",
-                                                                                            padx=(14, 0))
-        ttk.Label(opts, style="Muted.TLabel",
-                  text="2D-сканер в режиме клавиатуры: код и Enter. Курсор в поле возвращается сам — "
-                       "сканируйте, даже если щёлкнули по таблице.").pack(side="left", padx=(14, 0))
-        self.banner = tk.Label(self, text="Отсканируйте первый код", anchor="w", padx=px(12), pady=px(6),
-                               font=(THEME.fonts["bold"].cget("family"), 16, "bold"))
-        self.banner.pack(fill="x", padx=10, pady=(4, 0))
-        self._paint_banner()
-        self.lbl_counts = ttk.Label(self, text="", font=self.app.bold, padding=(10, 4, 10, 2))
-        self.lbl_counts.pack(fill="x")
-        self.status = ttk.Label(self, anchor="w", padding=(10, 2, 10, 8),
-                                text="Подключите 2D-сканер и сканируйте коды подряд: повторы, чужие, выбывшие и не "
-                                     "введённые в оборот коды подсветятся и прозвучат сразу.")
-        self.status.pack(side="bottom", fill="x")
-        bf = ttk.Frame(self, padding=(10, 4, 10, 0))
-        bf.pack(side="bottom", fill="x")
-        ttk.Label(bf, text="Формат:").pack(side="left")
-        self.fmt_var = tk.StringVar(value=CODE_FORMATS["ki"])
-        ttk.Combobox(bf, textvariable=self.fmt_var, state="readonly", width=32,
-                     values=list(CODE_FORMATS.values())).pack(side="left", padx=6)
-        ttk.Button(bf, text="Копировать выделенные", command=self.copy_selected).pack(side="left")
-        ttk.Button(bf, text="Копировать все", command=self.copy_all).pack(side="left", padx=6)
-        ttk.Button(bf, text="Сохранить Excel…", command=self.save_xlsx).pack(side="left")
-        tf, self.tree = _make_tree(self, self.app, self.COLUMNS, stretch_key="notes")
-        tf.pack(fill="both", expand=True, padx=10, pady=(4, 0))
-        THEME.tags(self.tree, err="row_bad", warn="row_warn", ok="row_ok", wait="row_neutral")
-        self.tree.bind("<Double-1>", lambda e: self.show_details())
-        for seq in ("<Button-3>", "<Button-2>") if sys.platform == "darwin" else ("<Button-3>",):
-            self.tree.bind(seq, self.on_menu)
-        self.menu = tk.Menu(self, tearoff=0)
-        self.menu.add_command(label="Подробно…", command=self.show_details)
-        self.menu.add_command(label="Убрать выделенные (лишний скан)", command=self.remove_selected)
-        self.menu.add_separator()
-        for key, label in CODE_FORMATS.items():
-            self.menu.add_command(label=f"Копировать: {label}", command=lambda k=key: self.copy_selected(k))
-        self.menu.add_separator()
-        self.menu.add_command(label="В «Статусы ЧЗ»", command=lambda: self.app.send_to_gis(self._entries()))
-        self.menu.add_command(label="Печать DataMatrix", command=lambda: self.app.send_to_print(self._entries()))
-        self.menu.add_command(label="В файлы для ЛК", command=lambda: self.app.send_to_lk(self._entries()))
-        self.menu.add_command(label="В сверку — список А", command=lambda: self.app.send_to_reconcile(
-            self._entries(), "a"))
-        self.menu.add_command(label="В сверку — список Б", command=lambda: self.app.send_to_reconcile(
-            self._entries(), "b"))
-        self._update_counts()
-
-    def _paint_banner(self):
-        bg, fg = self.BANNER.get(self._banner_level, self.BANNER[""])
-        try:
-            self.banner.configure(bg=THEME.color(bg), fg=THEME.color(fg))
-        except tk.TclError:
-            pass
-
-    def focus_entry(self):
-        try:
-            self.entry.focus_set()
-        except tk.TclError:
-            pass
-
-    # ── ввод со сканера ──
-    def _catch_key(self, event):
-        """Сканер «печатает» в то место, где курсор. На этой странице, если курсор не в поле ввода, — переносим
-        знак в поле сканирования (Enter — отправить)."""
-        try:
-            if self.app.current_tab() is not self:
-                return None
-        except Exception:
-            return None
-        w = event.widget
-        if w is self.entry or isinstance(w, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox, tk.Spinbox)):
-            return None
-        if event.state & 0x4:                                      # Ctrl+… — сочетания клавиш программы
-            return None
-        if event.keysym in ("Return", "KP_Enter"):
-            if self.entry.get().strip():
-                self.submit()
-                return "break"
-            return None
-        ch = event.char
-        if ch and (ch.isprintable() or ch == GS):
-            self.entry.focus_set()
-            self.entry.insert("end", ch)
-            return "break"
-        return None
-
-    def _on_tab(self, _event):
-        if self.entry.get().strip():                               # сканер с суффиксом Tab вместо Enter
-            self.submit()
-            return "break"
-        return None
-
-    def submit(self):
-        raw = self.entry.get()
-        self.entry.delete(0, "end")
-        tokens = [t for t in _TOKEN_SPLIT.split(raw) if t.strip()]
-        for t in tokens:
-            self.add_code(t, "сканер")
-
-    def add_codes(self, raws: Sequence[str], source: str) -> None:
-        """Коды со стороны (например, из Telegram-бота) — как отсканированные."""
-        for raw in raws:
-            if raw and raw.strip():
-                self.add_code(raw.strip(), source)
-
-    def add_code(self, raw: str, source: str = "сканер") -> Dict[str, Any]:
-        chk = check_code(raw)
-        key = chk.key or norm_query(raw) or raw
-        n = len(self.rows) + 1 if not self.rows else self.rows[-1]["n"] + 1
-        row = {"n": n, "time": datetime.now().strftime("%H:%M:%S"), "raw": raw, "check": chk, "key": key,
-               "src": source, "dup": self.first.get(key), "level": "", "text": "", "beeped": False}
-        if row["dup"] is None:
-            self.first[key] = n
-        self.rows.append(row)
-        self._evaluate(row)
-        self.tree.insert("", 0, iid=str(n), values=self._values(row), tags=self._tags(row))
-        if row["dup"] is None and chz_candidates(chk) and key not in self.infos and self.auto_var.get():
-            self.pending.append(key)
-            if not self.paused:
-                self._schedule_flush()
-        self._show_banner(row)
-        if row["level"] in ("error", "warn"):
-            row["beeped"] = True
-            if self.sound_var.get():
-                _beep(self.root, row["level"])
-        self._update_counts()
-        return row
-
-    def _our_inn(self) -> str:
-        return self.app.chz.client.inn or re.sub(r"\D", "", self.app.chz.inn_var.get())
-
-    def _row_by_n(self, n: int) -> Optional[Dict[str, Any]]:
-        return next((r for r in self.rows if r["n"] == n), None)
-
-    def _evaluate(self, row: Dict[str, Any]) -> None:
-        if row["dup"] is not None:
-            first = self._row_by_n(row["dup"])
-            when = f" в {first['time']} (строка №{first['n']})" if first else ""
-            row["level"], row["text"] = "error", f"ПОВТОР: этот код уже сканировали{when}"
-            return
-        level, text = scan_verdict(row["check"], self.infos.get(row["key"]), self._our_inn())
-        if level == "" and chz_candidates(row["check"]):
-            if not self.auto_var.get():
-                text = "в ЧЗ не проверялся — нажмите «Проверить в ЧЗ»"
-            elif self.paused:
-                text = "ждёт: Честный знак не ответил — нажмите «Проверить в ЧЗ»"
-        row["level"], row["text"] = level, text
-
-    def _values(self, row):
-        info = self.infos.get(row["key"])
-        chk = row["check"]
-        return (row["n"], row["time"], self.VERDICT_RU.get(row["level"], ""), chk.ki or chk.plain or row["raw"],
-                info.status_text if info is not None else "", row["text"],
-                info.product if info is not None else "", _ru_date(info.expiration) if info is not None else "",
-                info.parent if info is not None else "", row["src"])
-
-    @staticmethod
-    def _tags(row):
-        return ({"ok": "ok", "warn": "warn", "error": "err"}.get(row["level"], "wait"),)
-
-    def _refresh(self, row):
-        iid = str(row["n"])
-        if self.tree.exists(iid):
-            self.tree.item(iid, values=self._values(row), tags=self._tags(row))
-
-    def _show_banner(self, row):
-        chk = row["check"]
-        code = chk.ki or chk.plain or row["raw"]
-        mark = {"ok": "✔", "warn": "⚠", "error": "✖"}.get(row["level"], "…")
-        self._banner_level = row["level"]
-        self.banner.configure(text=f"{mark} №{row['n']}  {self.VERDICT_RU.get(row['level'], '')}: {row['text']}"
-                                   f"   ·   {_short(code, 40)}")
-        self._paint_banner()
-
-    def _update_counts(self):
-        levels = Counter(r["level"] for r in self.rows if r["dup"] is None)
-        dups = sum(1 for r in self.rows if r["dup"] is not None)
-        waiting = sum(1 for r in self.rows if r["dup"] is None and r["level"] == "" and chz_candidates(r["check"]))
-        text = (f"Сканов: {len(self.rows)}   ·   кодов: {len(self.first)}   ·   OK: {levels['ok']}   ·   "
-                f"внимание: {levels['warn']}   ·   ошибки: {levels['error']}   ·   повторы: {dups}")
-        if waiting:
-            text += f"   ·   без статуса ЧЗ: {waiting}"
-        self.lbl_counts.configure(text=text if self.rows else "")
-        if getattr(self.app, "sidebar", None) is not None:      # при постройке окна меню ещё нет
-            self.app.set_badge(self, levels["error"] + dups)
-
-    # ── Честный знак ──
-    def _schedule_flush(self):
-        if self._flush_job is not None:
-            try:
-                self.after_cancel(self._flush_job)
-            except Exception:
-                pass
-        self._flush_job = self.after(SCAN_SESSION_DELAY_MS, self._flush)
-
-    def check_now(self):
-        """Кнопка: спросить ЧЗ о всех кодах сессии (новые и уже проверенные — статус мог измениться)."""
-        self.paused = False
-        keys = [r["key"] for r in self.rows if r["dup"] is None and chz_candidates(r["check"])]
-        if not keys:
-            self.status.configure(text="Кодов маркировки для проверки нет — отсканируйте коды.")
-            return
-        self.pending = list(dict.fromkeys(self.pending + keys))
-        self._flush()
-
-    def _flush(self):
-        self._flush_job = None
-        if self.busy or not self.pending:
-            return
-        keys = list(dict.fromkeys(self.pending))[:SCAN_SESSION_BATCH]
-        self.pending = [k for k in self.pending if k not in set(keys)]
-        checks = [self._row_by_n(self.first[k])["check"] for k in keys if k in self.first]
-        if not checks:
-            return
-        self.busy = True
-        self.stop_flag.clear()
-        self.btn_stop.configure(state="normal")
-        self.status.configure(text=f"Спрашиваю Честный знак: {_plural_codes(len(checks))}…")
-
-        def work(progress):
-            return chz_lookup(self.app.chz.client, checks, None, self.stop_flag)
-
-        def done(infos):
-            self.busy = False
-            self.btn_stop.configure(state="disabled")
-            self.infos.update({k: v for k, v in infos.items() if not v.error.startswith("не проверен")})
-            journal_note = _journal_chz(self.app, infos, "сканирование, проверка ЧЗ")
-            problem = ""
-            for row in self.rows:
-                if row["key"] in infos:
-                    self._evaluate(row)
-                    self._refresh(row)
-                    if row["level"] in ("error", "warn") and not row["beeped"]:
-                        row["beeped"] = True
-                        problem = "error" if "error" in (problem, row["level"]) else "warn"
-            if self.rows:
-                self._show_banner(self.rows[-1])
-            if problem and self.sound_var.get():
-                _beep(self.root, problem)
-            self._update_counts()
-            self.status.configure(text=f"Честный знак ответил по {_plural_codes(len(infos))} "
-                                       f"({datetime.now():%H:%M:%S}). Двойной щелчок — подробности."
-                                       + ((" " + journal_note) if journal_note else ""))
-            if self.pending and not self.paused:
-                self._schedule_flush()
-
-        def failed(exc):
-            self.busy = False
-            self.btn_stop.configure(state="disabled")
-            self.pending = keys + [k for k in self.pending if k not in set(keys)]
-            self.paused = True
-            for row in self.rows:
-                if row["key"] in set(keys) and row["dup"] is None:
-                    self._evaluate(row)
-                    self._refresh(row)
-            self._update_counts()
-            self.status.configure(text=f"Честный знак: {_short(str(exc), 300)} Коды ждут — после входа нажмите "
-                                       "«Проверить в ЧЗ».")
-
-        self.app.chz.run(self, work, done, failed, lambda f, t: self.status.configure(text=t))
-
-    # ── таблица ──
-    def _selected_rows(self) -> List[Dict[str, Any]]:
-        ids = set(self.tree.selection())
-        return [r for r in self.rows if str(r["n"]) in ids]
-
-    def _entries(self) -> List[ListEntry]:
-        rows = self._selected_rows() or [r for r in self.rows if r["dup"] is None]
-        return [ListEntry(r["check"].code or r["raw"], f"{r['src']} {r['time']}") for r in rows]
-
-    def on_menu(self, event):
-        row = self.tree.identify_row(event.y)
-        if row and row not in self.tree.selection():
-            self.tree.selection_set(row)
-        _popup(self.menu, event)
-
-    def on_ctrl(self, key, widget) -> bool:
-        if widget is self.tree:
-            if key == "c":
-                self.copy_selected()
-                return True
-            if key == "a":
-                self.tree.selection_set(self.tree.get_children())
-                return True
-        return False
-
-    def _fmt(self) -> str:
-        label = self.fmt_var.get()
-        return next((k for k, v in CODE_FORMATS.items() if v == label), "ki")
-
-    def _clipboard(self, values):
-        values = [v for v in values if v]
-        if not values:
-            self.status.configure(text="Нечего копировать.")
-            return
-        self.root.clipboard_clear()
-        self.root.clipboard_append("\n".join(values))
-        self.status.configure(text=f"Скопировано: {len(values)}")
-
-    def copy_selected(self, fmt=None):
-        fmt = fmt or self._fmt()
-        self._clipboard([r["check"].value(fmt) or r["raw"] for r in self._selected_rows()])
-
-    def copy_all(self):
-        fmt = self._fmt()
-        self._clipboard([r["check"].value(fmt) or r["raw"] for r in self.rows if r["dup"] is None])
-
-    def remove_selected(self):
-        drop = {r["n"] for r in self._selected_rows()}
-        if not drop:
-            return
-        self.rows = [r for r in self.rows if r["n"] not in drop]
-        self.first = {}
-        for r in self.rows:
-            r["dup"] = self.first.get(r["key"])
-            if r["dup"] is None:
-                self.first[r["key"]] = r["n"]
-            self._evaluate(r)
-        self.pending = [k for k in self.pending if k in self.first]
-        self.tree.delete(*self.tree.get_children())
-        for r in self.rows:
-            self.tree.insert("", 0, iid=str(r["n"]), values=self._values(r), tags=self._tags(r))
-        self._update_counts()
-        self.status.configure(text=f"Убрано строк: {len(drop)}")
-
-    def clear(self):
-        if self.rows and not messagebox.askyesno(APP_TITLE, f"Очистить список ({len(self.rows)} сканов)?",
-                                                 parent=self.root):
-            return
-        self.rows, self.first, self.pending = [], {}, []
-        self.paused = False
-        self.tree.delete(*self.tree.get_children())
-        self._banner_level = ""
-        self.banner.configure(text="Отсканируйте первый код")
-        self._paint_banner()
-        self._update_counts()
-        self.focus_entry()
-
-    def show_details(self):
-        rows = self._selected_rows()
-        if not rows:
-            return
-        r = rows[0]
-        chk, info = r["check"], self.infos.get(r["key"])
-        lines = [f"№{r['n']}, {r['time']}, {r['src']}", f"Итог: {self.VERDICT_RU.get(r['level'], '')} — {r['text']}",
-                 "", f"Код: {to_display_text(chk.code or r['raw'])}", f"КИ: {chk.ki or '—'}"]
-        if info is not None:
-            lines += ["", f"Статус: {info.status_ru} ({info.status})" if info.status else "Статус: —",
-                      f"Доп. статус: {info.status_ex_text}", f"Владелец: {info.owner_text or '—'}",
-                      f"Товар: {info.product or '—'}", f"GTIN: {info.gtin or '—'}",
-                      f"Вложен в упаковку: {info.parent or '—'}", f"Годен до: {_ru_date(info.expiration) or '—'}",
-                      "", "Ответ Честного знака:", json.dumps(info.raw, ensure_ascii=False, indent=2)]
-        _text_dialog(self.app, "Отсканированный код", "\n".join(lines))
-
-    def save_xlsx(self):
-        if not self.rows:
-            self.status.configure(text="Список пуст.")
-            return
-        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".xlsx",
-                                            filetypes=[("Excel", "*.xlsx")],
-                                            initialfile=f"сканирование_{datetime.now():%Y-%m-%d_%H%M}.xlsx",
-                                            initialdir=self.last_dir or None)
-        if not path:
-            return
-        self.last_dir = os.path.dirname(path)
-        rows = [(ListEntry(r["raw"], f"{r['src']} {r['time']}"), r["check"], self.infos.get(r["key"]), r["level"],
-                 r["text"]) for r in self.rows]
-        try:
-            write_chz_xlsx(path, rows)
-        except Exception as exc:
-            show_error(APP_TITLE, f"Не удалось сохранить:\n{exc}", parent=self.root)
-            return
-        self.status.configure(text=f"Сохранено {len(rows)} → {path}")
-
-    def collect_settings(self) -> Dict[str, Any]:
-        return {"auto": bool(self.auto_var.get()), "sound": bool(self.sound_var.get()), "format": self._fmt(),
-                "last_dir": self.last_dir}
-
-    def apply_settings(self, s: Dict[str, Any]) -> None:
-        if isinstance(s.get("auto"), bool):
-            self.auto_var.set(s["auto"])
-        if isinstance(s.get("sound"), bool):
-            self.sound_var.set(s["sound"])
-        if s.get("format") in CODE_FORMATS:
-            self.fmt_var.set(CODE_FORMATS[s["format"]])
-        self.last_dir = str(s.get("last_dir") or "")
 
 
 # =========================
@@ -24896,7 +24440,7 @@ def _list_by_search(client: "ChzClient", pg: str, con, counts: Counter, notes: L
     return True
 
 
-def _expiry_fetch(client, codes, stop, workers, batch, limiter):
+def _expiry_fetch(client, codes, stop, workers, batch, limiter, retry_missing=True):
     """В памяти только одна группа ответов, даже если окно SQLite намного больше."""
     if stop is not None and stop.is_set():
         return {}, True
@@ -24908,6 +24452,13 @@ def _expiry_fetch(client, codes, stop, workers, batch, limiter):
         got, halted = _info_parallel(client, codes, stop, workers=workers, batch=batch, ease=True, limiter=limiter)
     if not halted:
         limiter.observe(time.monotonic() - started)
+        if retry_missing:
+            missing = [code for code in codes if not got.get(code)]
+            if missing:
+                extra, halted = _expiry_fetch(client, missing, stop, workers, batch, limiter, retry_missing=False)
+                if halted:
+                    return {}, True
+                got.update(extra)
     return got, halted
 
 
@@ -24956,6 +24507,9 @@ def _stage_info(client: "ChzClient", con, counts: Counter, say: Callable[[float,
             package = _package_type(record)
             if info.found and package != "UNIT":
                 kids.extend((c, pg) for c in info.child_codes)
+            if not info.status and not (record and (record.get("errorMessage") or record.get("errorCode"))):
+                raise ChzError("ЧЗ не вернул обязательные сведения по части кодов. "
+                               "Прежний список сохранён. Повторите загрузку.")
             if not info.found:
                 counts["not_found"] += 1
                 deletes.append((code,))
@@ -25103,6 +24657,17 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
         if resume:
             row = con.execute("SELECT value FROM meta WHERE key='sync_cursor'").fetchone()
             last = str(row[0] or "") if row else ""
+        # Сохраняем счётчики вместе с курсором. В старых версиях их ещё не было.
+        if last:
+            saved = con.execute("SELECT value FROM meta WHERE key='sync_counts'").fetchone()
+            if saved:
+                counts.update(json.loads(saved[0]))
+            else:
+                counts["legacy_cursor"] = True
+        con.execute("DELETE FROM meta WHERE key='status_sync'")
+        if not last:
+            con.execute("DELETE FROM meta WHERE key IN ('sync_counts','sync_cursor')")
+        con.commit()
         counts["resumed"] = bool(last)
         done = 0
         if last:
@@ -25167,6 +24732,10 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
                 con.executemany("UPDATE codes SET status=?, status_ex=? WHERE cis=?", updates)
             if deletes:
                 con.executemany("DELETE FROM codes WHERE cis=?", deletes)
+            counts["attempted"] += len(codes)
+            snapshot = {k: counts[k] for k in ("attempted", "not_found", "retired", "disaggregated",
+                                               "not_ours", "legacy_cursor")}
+            con.execute("INSERT OR REPLACE INTO meta VALUES ('sync_counts', ?)", (json.dumps(snapshot),))
             con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('sync_cursor', ?)", (last,))
             con.commit()
             del got
@@ -25180,13 +24749,15 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
                     stopped = True
                     break
         if not stopped and not counts.get("low_memory"):
-            stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-            con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('status_sync', ?)", (stamp,))
-            con.execute("DELETE FROM meta WHERE key='sync_cursor'")
+            if not counts["not_found"] and not counts["legacy_cursor"]:
+                stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+                con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('status_sync', ?)", (stamp,))
+                counts["status_sync"] = stamp
+            con.execute("DELETE FROM meta WHERE key IN ('sync_cursor','sync_counts')")
             con.commit()
-            counts["status_sync"] = stamp
     finally:
         con.close()
+    counts["confirmed"] = counts["attempted"] - counts["not_found"]
     counts["stopped"] = stopped
     counts["processed"] = done - initial_done
     counts["elapsed_s"] = round(time.monotonic() - started, 2)
@@ -25910,7 +25481,11 @@ class ExpiryTab(ttk.Frame):
         if sync.get("not_ours"):
             bits.append(f"чужие убраны {sync['not_ours']}")
         tail = ", ".join(bits) if bits else "состав не изменился"
-        return f" Проверены статусы всех кодов ({sync.get('checked', 0)}): {tail}."
+        if sync.get("not_found") or sync.get("legacy_cursor"):
+            note = " Для начала проверки из старой версии нет статистики." if sync.get("legacy_cursor") else ""
+            return (f" ЧЗ подтвердил статусов: {sync['confirmed']}. Без подтверждения: {sync.get('not_found', 0)}."
+                    f" Для них сохранены прежние значения.{note} {tail.capitalize()}.")
+        return f" Проверены статусы всех кодов ({sync['confirmed']}): {tail}."
 
     def run(self, auto: bool = False):
         if self.busy:
@@ -26007,6 +25582,8 @@ class ExpiryTab(ttk.Frame):
                    if c.get(k)]
         src = (f"Загружен файл {self.meta['source_file']}" if self.meta and self.meta.get("source_file")
                else f"Получено из Честного знака {self._when(res.refreshed)}")
+        if c.get("status_unchanged"):
+            src = f"ЧЗ не подтвердил {c['status_unchanged']} статусов, оставлены значения файла. " + src
         retired_n = int(c.get("retired") or 0)
         self.status.configure(text=f"{src}: в обороте {res.total - retired_n}"
                                    + (f", выведены из оборота {retired_n} (в таблице не показаны)" if retired_n else "")
@@ -27140,9 +26717,9 @@ def wd_chz_withdrawals(client: "ChzClient", pg: str, stop: Optional[threading.Ev
 
 def _wd_chz_list_span(client: "ChzClient", pg: str, doc_type: str, start: datetime, end: datetime,
                       stop: Optional[threading.Event], depth: int = 0) -> List[Dict[str, Any]]:
-    if stop is not None and stop.is_set():
-        return []
+    _check_send_stop(stop)
     items = client.document_list(start, end, pg, DOC_SEARCH_LIMIT, doc_type)
+    _check_send_stop(stop)
     if len(items) >= DOC_SEARCH_LIMIT and depth < 14 and (end - start) > timedelta(minutes=10):
         mid = start + (end - start) / 2
         return (_wd_chz_list_span(client, pg, doc_type, start, mid, stop, depth + 1)
@@ -27156,6 +26733,7 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
     """Последний номер первичного документа этой группы по Честному знаку. Счётчик только поднимает, не уменьшает."""
     say = progress or (lambda frac, text: None)
     say(-1.0, "Сверяю номер вывода с Честным знаком…")
+    _check_send_stop(stop)
     docs = wd_chz_withdrawals(client, pg, stop)
     cache = _wd_chz_cache()
     known = dict(cache.get(pg) or {})
@@ -27180,6 +26758,7 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
             if doc_id:
                 known[doc_id] = number
         last = number if last is None else max(last, number)
+    _check_send_stop(stop)
     cache[pg] = known
     try:
         _wd_chz_cache_save(cache)
@@ -27262,20 +26841,23 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
         out.append(sent)
         codes = [it.cis for it in items if it.ok and it.cis]   # вычеркнутые в документ не попадают
         try:
+            _check_send_stop(stop)
             say(-1.0, f"«{name}»: сверяю номер с Честным знаком…")
             try:
                 chz_last = wd_sync_from_chz(client, pg, progress, stop)
             except ChzError as exc:
                 raise ChzError("Не удалось сверить номер с Честным знаком. Документ не отправлен, "
                                "чтобы номер не повторился на другом компьютере.\n\n" + str(exc)) from exc
+            _check_send_stop(stop)
             n_want = _wd_int(number)
             if chz_last is not None and n_want is not None and n_want <= chz_last:
                 raise ChzError(f"Номер {n_want} уже есть в Честном знаке у группы «{name}». "
                                f"Следующий свободный — №{chz_last + 1}. Документ не отправлен.")
             say(-1.0, f"«{name}»: подписываю документ №{number} ({len(codes)} кодов)…")
+            _check_send_stop(stop)
             document = wd_document_json(check.inn, p, number, codes, fias_key=fias_key)
             try:
-                sent.doc_id, _path = send_signed_document(client, document, WD_DOC_TYPE, pg, "MANUAL", announce)
+                sent.doc_id, _path = send_signed_document(client, document, WD_DOC_TYPE, pg, "MANUAL", announce, stop=stop)
             except ChzError as exc:
                 if not (p.fias and re.search(r"fias", str(exc), re.I)):
                     raise
@@ -27286,7 +26868,7 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
                 fias_key = "fiasId" if fias_key == "fias_id" else "fias_id"
                 announce(f"Честный знак отклонил поле ФИАС — отправляю с другим именем поля ({fias_key})…")
                 document = wd_document_json(check.inn, p, number, codes, fias_key=fias_key)
-                sent.doc_id, _path = send_signed_document(client, document, WD_DOC_TYPE, pg, "MANUAL", announce)
+                sent.doc_id, _path = send_signed_document(client, document, WD_DOC_TYPE, pg, "MANUAL", announce, stop=stop)
             try:
                 setattr(client, "_wd_fias_key", fias_key)
             except AttributeError:
@@ -27301,6 +26883,9 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
             _wd_journal_add(rec)
             say(-1.0, f"«{name}»: документ №{number} отправлен, жду обработки в ЧЗ…")
             sent.result = wait_document(client, sent.doc_id, pg, timeout=180.0, progress=progress, stop=stop)
+            if stop is not None and stop.is_set() and not sent.result.final:
+                sent.error = "Остановлено ожидание. Проверьте документ в журнале."
+                break
             _wd_journal_add({"doc_id": sent.doc_id, "status": sent.result.status or "SENT",
                              "errors": sent.result.errors[:20]})
         except Exception as exc:
@@ -27308,6 +26893,8 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
             log_event("withdrawal_send_error", {"pg": pg, "number": number, "error": str(exc)[:500]})
             if not sent.doc_id:
                 break                        # документ не ушёл — следующие номера не тратим
+        if stop is not None and stop.is_set():
+            break
     return out
 
 
@@ -27968,11 +27555,21 @@ class WithdrawTab(ttk.Frame):
 
         def work(progress):
             check = withdrawal_check(self.app.chz.client, codes, criteria, progress, self.stop_flag, pg=pg)
-            wd_sync_from_chz(self.app.chz.client, pg, progress, self.stop_flag)
+            if check.stopped or self.stop_flag.is_set():
+                check.stopped = True
+                return check
+            try:
+                wd_sync_from_chz(self.app.chz.client, pg, progress, self.stop_flag)
+            except ChzError:
+                if not self.stop_flag.is_set():
+                    raise
+                check.stopped = True
+                return check
             check.number, check.number_note = wd_next_number(pg)
             return check
 
         def done(check: WdCheck):
+            check.stopped = check.stopped or self.stop_flag.is_set()
             self._set_busy(False)
             if check.pg != self._pg():       # пока проверяли, группу сменили — результат уже не про неё
                 self.status.configure(text="Группа сменилась во время проверки — проверьте коды заново.")
@@ -28510,12 +28107,9 @@ class BotTab(ttk.Frame):
         opts.pack(fill="x", pady=(8, 0))
         self.autostart_var = tk.BooleanVar(value=False)
         self.check_var = tk.BooleanVar(value=True)
-        self.to_scan_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(opts, text="запускать вместе с программой", variable=self.autostart_var).pack(side="left")
         ttk.Checkbutton(opts, text="отвечать статусом из Честного знака", variable=self.check_var,
                         command=self._sync).pack(side="left", padx=(14, 0))
-        ttk.Checkbutton(opts, text="коды из бота — ещё и в «Сканирование»", variable=self.to_scan_var).pack(
-            side="left", padx=(14, 0))
         net = ttk.Frame(self)
         net.pack(fill="x", pady=(8, 0))
         ttk.Label(net, text="Прокси:").pack(side="left")
@@ -28650,9 +28244,6 @@ class BotTab(ttk.Frame):
                     self.allowed[int(ev[1])] = str(ev[2])
                     self._fill_users()
                     self._show_state()
-                elif kind == "codes":
-                    if self.to_scan_var.get() and ev[2]:
-                        self.app.ensure_tab("scan").add_codes(ev[2], f"Telegram: {ev[1]}")
                 elif kind == "stopped":
                     self.btn_start.configure(state="normal")
                     self.btn_stop.configure(state="disabled")
@@ -28669,7 +28260,7 @@ class BotTab(ttk.Frame):
 
     def collect_settings(self) -> Dict[str, Any]:
         return {"token": protect_secret(self.token_var.get()), "autostart": bool(self.autostart_var.get()),
-                "check_chz": bool(self.check_var.get()), "to_scan": bool(self.to_scan_var.get()),
+                "check_chz": bool(self.check_var.get()),
                 "proxy": protect_secret(self.proxy_var.get().strip()) if self.proxy_var.get().strip() else "",
                 "server": self.server_var.get().strip() if self.server_var.get().strip() != TG_API else "",
                 "allowed": [[uid, name] for uid, name in self.allowed.items()], "pair": self.pair_code}
@@ -28680,8 +28271,7 @@ class BotTab(ttk.Frame):
             self.token_var.set(token)
         self.proxy_var.set(unprotect_secret(str(s.get("proxy") or "")))
         self.server_var.set(str(s.get("server") or "") or TG_API)
-        for key, var in (("autostart", self.autostart_var), ("check_chz", self.check_var),
-                         ("to_scan", self.to_scan_var)):
+        for key, var in (("autostart", self.autostart_var), ("check_chz", self.check_var)):
             if isinstance(s.get(key), bool):
                 var.set(s[key])
         allowed = {}
@@ -28713,8 +28303,6 @@ PAGES = [
     ("watch", "watch_tab", "Папка-наблюдатель", "eye", "Новые файлы в выбранной папке сканируются сами"),
     ("qr", "qr_tab", "QR PDF (SSCC)", "qr", "Этикетки с QR-кодом для коробов и паллет по номерам SSCC"),
     ("xml", "xml_tab", "Агрегация", "code", "Формирование упаковок и выгрузка Excel"),
-    ("scan", "scan_tab", "Сканирование", "gun",
-     "Ручной 2D-сканер: код за кодом, статус в Честном знаке сразу, повторы и проблемные — цветом и звуком"),
     ("pending", "pending_tab", "Зависшие документы", "hourglass",
      "Документы в Честном знаке без приёмки (вашей или клиента), с ошибками и застрявшие в обработке"),
     ("expiry", "expiry_tab", "Сроки годности", "calendar",
@@ -28724,13 +28312,23 @@ PAGES = [
     ("bot", "bot_tab", "Telegram-бот", "send",
      "Код или фото в Telegram — бот на этом компьютере отвечает статусом из Честного знака"),
 ]
-NAV_GROUPS = [("Работа с кодами", ["scanner", "scan", "check", "reconcile", "journal"]),
+NAV_GROUPS = [("Работа с кодами", ["scanner", "check", "reconcile", "journal"]),
               ("Честный знак", ["gis", "errors", "pending", "expiry", "withdraw", "lk"]),
               ("Печать и упаковка", ["print", "qr", "xml"]),
               ("Автоматически", ["watch", "bot"])]
 NAV_ORDER = [key for _, keys in NAV_GROUPS for key in keys]
-# Порядок страниц блокнота. Номер пишется в настройки (active_tab) и не сдвигается:
-# «Приёмка УПД» и «Сроки годности» когда-то добавлялись в конец, «УПД» остаётся на своём месте.
+# Номер 13 зарезервирован для удалённой страницы. Формат настроек общий с 4.9.42.
+def _tab_index(saved: int) -> int:
+    if saved == 13 or not 0 <= saved <= len(NOTEBOOK_ORDER):
+        return 0
+    return saved - 1 if saved > 13 else saved
+
+
+def _saved_tab(index: int) -> int:
+    return index + 1 if index >= 13 else index
+
+
+
 NOTEBOOK_ORDER = [
     ("scanner", "scanner_tab", "Сканер"),
     ("gis", "gis_tab", "Статусы ЧЗ"),
@@ -28745,7 +28343,6 @@ NOTEBOOK_ORDER = [
     ("qr", "qr_tab", "QR PDF (SSCC)"),
     ("xml", "xml_tab", "Агрегация"),
     ("accept", "accept_tab", "Приёмка УПД"),
-    ("scan", "scan_tab", "Сканирование"),
     ("pending", "pending_tab", "Зависшие документы"),
     ("bot", "bot_tab", "Telegram-бот"),
     ("expiry", "expiry_tab", "Сроки годности"),
@@ -29181,8 +28778,6 @@ class MainApp:
             return
         self.header.show(page[2], page[4])
         self.sidebar.set_active(key)
-        if key == "scan" and "scan" in self._built:
-            self.root.after_idle(self._built["scan"].focus_entry)
         if key == "withdraw" and "withdraw" in self._built:
             self.root.after_idle(self._built["withdraw"].sync_number)
 
@@ -29404,7 +28999,7 @@ class MainApp:
         return {"scanner": ScannerTab, "gis": GisTab, "errors": ErrorTab, "upd": UpdTab, "check": CheckTab,
                 "reconcile": ReconcileTab, "print": PrintTab, "lk": LkTab, "journal": JournalTab,
                 "watch": WatchTab, "qr": QRPdfFrame, "xml": XmlPackFrame, "accept": AcceptTab,
-                "scan": ScanSessionTab, "pending": PendingDocsTab, "bot": BotTab, "expiry": ExpiryTab,
+                "pending": PendingDocsTab, "bot": BotTab, "expiry": ExpiryTab,
                 "withdraw": WithdrawTab}
 
     def tab_if_ready(self, key: str):
@@ -29550,7 +29145,7 @@ class MainApp:
             self.chz.inn_var.set(inn)
             self.chz.auto_inn = inn   # сертификат организации может его заменить
         try:
-            self.notebook.select(int(self.settings.get("active_tab", 0)))
+            self.notebook.select(_tab_index(int(self.settings.get("active_tab", 0))))
         except Exception:
             pass
         key = self.page_key(self.current_tab())
@@ -29758,7 +29353,7 @@ class MainApp:
 
     def on_close(self):
         try:
-            for key in ("scanner", "gis", "upd", "print", "watch", "accept", "scan", "pending", "expiry",
+            for key in ("scanner", "gis", "upd", "print", "watch", "accept", "pending", "expiry",
                         "withdraw"):
                 tab = self._built.get(key)
                 flag = getattr(tab, "stop_flag", None)
@@ -29769,7 +29364,7 @@ class MainApp:
                 bot.shutdown()
             data = dict(self.settings)
             data.update({key: tab.collect_settings() for key, tab in self._tabs().items()})
-            data["active_tab"] = self.notebook.index(self.notebook.select())
+            data["active_tab"] = _saved_tab(self.notebook.index(self.notebook.select()))
             ui = data.get("ui") if isinstance(data.get("ui"), dict) else {}
             ui["theme"] = THEME.mode
             ui["compact"] = bool(self.sidebar.compact)
@@ -30930,6 +30525,16 @@ def run_selftest(args: List[str]) -> int:
             con.commit()
         finally:
             con.close()
+        class PartialChz(SyncChz):
+            def info_chunk(self, chunk, **kwargs):
+                return super().info_chunk(chunk[1:], **kwargs)
+
+        cancel.clear()
+        cut = expiry_sync_statuses(PartialChz(), bulk, lambda *_: cancel.set(), cancel, workers=1, rps=1000)
+        final = expiry_sync_statuses(SyncChz(), bulk, workers=1, rps=1000)
+        if (not cut["stopped"] or final.get("not_found") != 1 or final.get("status_sync")
+                or final["confirmed"] != len(expected) - 1 or "всех кодов" in ExpiryTab._sync_tail(None, final)):
+            raise RuntimeError(f"неполная проверка после продолжения: {final}")
         serial = expiry_sync_statuses(BulkChz(), bulk, workers=1, rps=1000)
         if (serial["processed"] != len(expected) or list(map(len, calls)) != [500] * 13 + [1]
                 or [code for chunk in calls for code in chunk] != expected):
@@ -31202,6 +30807,35 @@ def run_selftest(args: List[str]) -> int:
     step("УПД: цена, НДС, итоги", upd_arith)
     step("зависшие документы и ответ Telegram-бота", pending_and_bot)
     step("сроки годности: коды на балансе (имитация ЧЗ)", expiry_check)
+    def stop_send_check():
+        from unittest.mock import MagicMock, patch
+        stop = threading.Event()
+        client, check = MagicMock(), MagicMock(pg="beer", inn="test")
+        check.by_pg.return_value = {"beer": [MagicMock(ok=True, cis="test", units=1)]}
+        client.document_list.side_effect = lambda *a: stop.set() or []
+        with patch.dict(globals(), send_signed_document=MagicMock()) as env:
+            result = withdrawal_send(client, check, WdParams(), stop=stop)
+            if not stop.is_set() or env["send_signed_document"].called or not result[0].error:
+                raise RuntimeError("Стоп при пустом списке документов не сработал")
+        stop.clear()
+        with patch.dict(globals(), sign_detached=lambda *a: stop.set() or "test"):
+            try:
+                send_signed_document(client, b"test", WD_DOC_TYPE, "beer", stop=stop)
+            except ChzError:
+                pass
+            if not stop.is_set() or client.create_document.called:
+                raise RuntimeError("документ ушёл после остановки во время подписи")
+        stop.clear()
+        journal = MagicMock()
+        with patch.dict(globals(), wd_sync_from_chz=lambda *a: None, wd_counter_last=lambda *a: 100,
+                        wd_positions=lambda *a: [], _wd_journal_add=journal,
+                        send_signed_document=lambda *a, **kw: stop.set() or ("test-id", None)):
+            sent = withdrawal_send(client, check, WdParams(), stop=stop)[0]
+            if sent.doc_id != "test-id" or not journal.called or client.document_info.called:
+                raise RuntimeError(f"Стоп после отправки: {sent}")
+        return "до отправки, при подписи и после получения номера"
+
+    step("остановка вывода из оборота", stop_send_check)
     step("вывод из оборота: проверка, нумерация, документ (имитация ЧЗ)", withdraw_check)
 
     def gis_contents_over_limit():
@@ -31258,10 +30892,11 @@ def run_selftest(args: List[str]) -> int:
 
     def lazy_pages():
         keys = [key for key, _attr, _title in NOTEBOOK_ORDER]
-        if len(keys) != 18 or keys[0] != "scanner" or keys[3] != "upd" or keys[12] != "accept":
+        if len(keys) != 17 or keys[0] != "scanner" or keys[3] != "upd" or keys[12] != "accept":
             raise RuntimeError(f"порядок страниц сдвинулся: {keys}")
-        if keys[16] != "expiry" or keys[17] != "withdraw":
-            raise RuntimeError("сохранённая страница «Сроки годности» откроется не туда")
+        if (keys[13:] != ["pending", "bot", "expiry", "withdraw"] or _tab_index(13) != 0
+                or _tab_index(16) != 15 or any(_tab_index(_saved_tab(i)) != i for i in range(len(keys)))):
+            raise RuntimeError("ошибка восстановления страницы из настроек")
         if journal_keep_from_settings({}) != 365 or journal_keep_from_settings({"journal": {"keep_days": 90}}) != 90:
             raise RuntimeError("срок хранения журнала")
         if not journal_enabled_from_settings({}, True) or journal_enabled_from_settings(
