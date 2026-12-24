@@ -26,10 +26,9 @@
                       Excel со сводкой по товару и сроку, число в боковом меню;
                       выведенные из оборота, списанные и расформированные в таблице кодов не показываются
                       (их число — над таблицей; выведенные — «Показать» → «выведены из оборота»);
-                      при открытии видны остатки и цвета по сохранённому списку, таблица кодов —
-                      после поиска по названию, коду, GTIN или сроку;
+                      при открытии видна первая страница кодов, поиск по всему списку;
                       полный список и проверка каждого кода — кнопка «Обновить из Честного знака»,
-                      сама при входе не запускается; на 8 ГБ проверка идёт по одному запросу,
+                      сама при входе не запускается; на 8 ГБ до двух запросов одновременно,
                       на более сильном компьютере — быстрее, но не занимает все ядра;
                       вкладка «Остатки» — штуки и упаковки по товару на балансе ЧЗ;
                       кнопка «Вывести из оборота…» передаёт коды на страницу вывода;
@@ -559,10 +558,11 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.39"
+APP_VERSION = "4.9.41"
 WHATS_NEW = (
-    "Сроки годности: порции по 2 000–5 000 строк на 8 ГБ и до 20 000 на мощных ПК.",
-    "В один запрос уходит до 1 000 кодов. При нехватке памяти нагрузка снижается.",
+    "Сроки годности: коды видны сразу, по 4 000 на странице. Поиск работает по всему списку.",
+    "В Excel сохраняются все страницы текущего отбора. Большие списки разбиваются на листы.",
+    "Скорость, прогноз времени и автоматическая регулировка числа потоков при проверке статусов.",
 )
 
 if IS_FROZEN:
@@ -9008,6 +9008,8 @@ class ChzClient:
             try:
                 status, payload = self._request("POST", CHZ_CISES_INFO, chunk, token=token)
             except ChzError as exc:
+                if isinstance(limiter, _ExpiryLimiter):
+                    limiter.slowdown()
                 if attempt <= net_retries and str(exc).startswith("Нет связи"):
                     (stop.wait if stop is not None else time.sleep)(2.0 * attempt)
                     continue
@@ -9024,6 +9026,8 @@ class ChzClient:
                 else:
                     time.sleep(delay)
                 continue
+            if status >= 500 and isinstance(limiter, _ExpiryLimiter):
+                limiter.slowdown()
             if status >= 500 and attempt <= 3:
                 (stop.wait if stop is not None else time.sleep)(2.0 * attempt)
                 continue
@@ -23643,25 +23647,127 @@ def available_ram_mb() -> int:
 
 
 def _expiry_plan(free: int, total: int, cores: int) -> Tuple[int, int, int]:
-    """Строк из SQLite, кодов на запрос, одновременных запросов. Память в МБ."""
+    """Строк из SQLite, кодов на запрос, верхняя граница параллельности."""
     if free < 2000:
         return 2000, CHZ_BATCH if free < 1500 else EXPIRY_API_BATCH, 1
     if total >= 28000 and free >= 8000 and cores >= 8:
-        return 20000, EXPIRY_API_BATCH, 3
+        return 40000, EXPIRY_API_BATCH, 6
     if total >= 12000 and free >= 4000 and cores >= 4:
-        return 10000, EXPIRY_API_BATCH, 2
-    return 5000, EXPIRY_API_BATCH, 1
+        return 20000, EXPIRY_API_BATCH, min(4, cores // 2)
+    return 5000, EXPIRY_API_BATCH, 2 if total and free >= 2500 and cores >= 4 else 1
 
 
 def expiry_sync_pace() -> Tuple[int, float, float]:
-    """Параллельность, общий темп и пауза между группами запросов."""
+    """Параллельность не повышает прежний предел частоты запросов."""
     _, _, workers = _expiry_plan(*ram_mb(), os.cpu_count() or 2)
-    return workers, EXPIRY_SYNC_RPS * workers, 0.05 if workers > 1 else EXPIRY_SYNC_PAUSE
+    return workers, float(max(2, workers)), 0.05 if workers > 1 else EXPIRY_SYNC_PAUSE
+
+
+def _expiry_cpu_times():
+    """Время простоя и полное время всех процессоров Windows."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
+    if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+        return idle.value, kernel.value + user.value
+    return None
+
+
+class _ExpiryLimiter(RateLimiter):
+    """Отдельный регулятор для одной операции со сроками годности."""
+    def __init__(self, rps):
+        super().__init__(rps)
+        self.capacity = 2
+        self.good = 0
+        self.busy = False
+        self.cpu = _expiry_cpu_times()
+        self.cpu_at = time.monotonic()
+
+    def wait(self, stop=None):
+        # После 429 уже ожидающие потоки тоже должны учесть общую паузу.
+        while stop is None or not stop.is_set():
+            with self.lock:
+                now = time.monotonic()
+                delay = self.next_at - now
+                if delay <= 0:
+                    self.next_at = now + self.interval
+                    return
+            if stop is None:
+                time.sleep(delay)
+            else:
+                stop.wait(delay)
+
+    def slowdown(self):
+        with self.lock:
+            self.busy = True
+            self.interval = max(self.interval, 1.0)
+
+    def penalize(self, seconds):
+        self.slowdown()
+        super().penalize(seconds)
+
+    def choose(self, limit, rps):
+        # Между группами все потоки предыдущей группы уже завершились.
+        now = time.monotonic()
+        if now - self.cpu_at >= 0.5:
+            sample = _expiry_cpu_times()
+            if sample and self.cpu and sample[1] > self.cpu[1]:
+                idle = (sample[0] - self.cpu[0]) / (sample[1] - self.cpu[1])
+                if idle < 0.15:
+                    self.busy = True
+            self.cpu, self.cpu_at = sample, now
+        if self.busy:
+            self.capacity = max(1, self.capacity // 2)
+            self.good = 0
+            self.busy = False
+        elif self.good >= 3:
+            self.capacity += 1
+            self.good = 0
+        self.capacity = max(1, min(self.capacity, limit))
+        pace = min(rps, self.capacity) if rps > 0 else self.capacity
+        self.interval = 1.0 / pace
+        return self.capacity
+
+    def observe(self, seconds):
+        if seconds > 4:
+            self.slowdown()
+        elif not self.busy:
+            self.good += 1
+
+
+class _ExpiryProgress:
+    """Скорость за последние десять групп с учётом времени записи в SQLite."""
+    def __init__(self, label, initial=0):
+        self.label = label
+        self.started = time.monotonic()
+        self.samples = [(self.started, initial)]
+
+    @staticmethod
+    def clock(seconds):
+        minutes, sec = divmod(round(seconds), 60)
+        return f"{minutes // 60}:{minutes % 60:02d}:{sec:02d}"
+
+    def report(self, say, done, total, window, batch, workers):
+        now = time.monotonic()
+        self.samples.append((now, done))
+        self.samples = self.samples[-11:]
+        start, first = self.samples[0]
+        rate = (done - first) / max(0.001, now - start)
+        frac = min(1.0, done / max(1, total))
+        speed = "Расчёт скорости…"
+        if rate > 0 and (now - self.started >= 2 or done == total):
+            eta = self.clock(max(0, total - done) / rate)
+            speed = f"{rate:,.0f} код/с · осталось ≈ {eta}".replace(",", " ")
+        count = f"{done:,} из {total:,}".replace(",", " ")
+        pct = f"{min(frac, 0.999) if done < total else frac:.1%}".replace(".", ",")
+        say(frac, f"{self.label}: {count} ({pct}) · {speed}\n"
+                  f"Прошло {self.clock(now - self.started)} · потоков {workers} · порция {window}, запрос до {batch}")
 
 
 def expiry_codes_requested(needle: str = "", show: str = "all", exp_kind: str = "",
                            unit: str = "", date_from: str = "", date_to: str = "") -> bool:
-    """Таблица кодов заполняется только когда человек сузил список. Пустой поиск — не повод рисовать весь склад."""
+    """Указан ли отбор для массового действия без выделения строк."""
     if str(needle or "").strip():
         return True
     if exp_kind and exp_kind != "bad":
@@ -24103,6 +24209,7 @@ class ExpiryStore:
             log_event("expiry_cache_open_error", error=str(exc))
         self._index_lock = threading.Lock()
         self._indexes_ready = False
+        self._page_counts = None
         self._overview_cache: Optional[Tuple[Any, Dict[str, Any]]] = None
         self._balance_cache: Optional[Tuple[Any, List[Dict[str, Any]]]] = None
 
@@ -24313,28 +24420,40 @@ class ExpiryStore:
             extra.append("kind = :uk")
         return " AND ".join(cond) or "1", extra
 
-    def _window_rows(self, con, where: str, params: Dict[str, Any], limit: int):
-        """Первые строки окна по индексу срока, без сортировки всей таблицы в памяти.
-        Сначала коды со сроком (ранние сверху), потом без срока. На миллионах строк полная сортировка
-        забивала память слабого компьютера."""
-        cols = ", ".join(self.COLS)
-        lim = max(0, int(limit))
-        dated = f"{where} AND expiration != ''"
-        rows = list(con.execute(
-            f"SELECT {cols} FROM codes WHERE {dated} ORDER BY expiration LIMIT :lim",
-            dict(params, lim=lim)))
-        if len(rows) < lim:
-            empty = f"{where} AND (expiration IS NULL OR expiration = '')"
-            rows.extend(con.execute(
-                f"SELECT {cols} FROM codes WHERE {empty} LIMIT :lim",
-                dict(params, lim=lim - len(rows))))
-        return rows
+    def _window_rows(self, con, where, params, limit, offset, dated, blank, anchor=None):
+        """Срок, затем rowid для одинаковых дат. Пустые сроки и NULL идут в конце.
+        При переходе вперёд продолжаем за последней строкой, при прыжке используем смещение."""
+        result = []
+        segments = ("expiration > ''", "expiration = ''", "expiration IS NULL")
+        for group, clause in enumerate(segments):
+            if len(result) >= limit:
+                break
+            values = dict(params)
+            if anchor is not None:
+                prev, exp, rid = anchor
+                if group < prev:
+                    continue
+                if group == prev:
+                    clause += (" AND (expiration, rowid) > (:exp, :rid)" if group == 0 else " AND rowid > :rid")
+                    values.update(exp=exp, rid=rid)
+            elif group < 2:
+                count = (dated, blank)[group]
+                if offset >= count:
+                    offset -= count
+                    continue
+            values.update(lim=limit - len(result), skip=offset)
+            sql = (f"SELECT rowid, {', '.join(self.COLS)} FROM codes WHERE {where} AND {clause} "
+                   "ORDER BY expiration, rowid LIMIT :lim OFFSET :skip")
+            for row in con.execute(sql, values):
+                result.append((group, row))
+            offset = 0
+        return result
 
     def query(self, bounds: Tuple[str, str, str], show: str = "all", date_from: str = "", date_to: str = "",
               needle: str = "", limit: int = EXPIRY_SHOW_LIMIT, hide_ship: bool = False,
               exp_filter: Tuple[str, str, str] = ("", "", ""), unit: str = "",
-              allow_stale: bool = False) -> Dict[str, Any]:
-        """Итоги, число в меню и первые limit строк по отбору (ранние сроки сверху)."""
+              allow_stale: bool = False, page: int = 0, cursor=None) -> Dict[str, Any]:
+        """Нумерация с нуля. Курсор пригоден только для того же списка и отбора."""
         period, extra = self._where(show, date_from, date_to, needle, hide_ship, exp_filter, unit)
         params = {"t": bounds[0], "r": bounds[1], "y": bounds[2], "df": date_from, "dt": date_to,
                   "n": needle.lower(), "ea": exp_filter[1], "eb": exp_filter[2], "uk": unit}
@@ -24343,12 +24462,29 @@ class ExpiryStore:
         try:
             overview = self._overview(con, bounds, show, date_from, date_to, hide_ship, params, period,
                                       allow_stale)
-            matched, inside_matched = con.execute(f"SELECT COUNT(*), IFNULL(SUM(units_inside), 0) FROM codes "
-                                                  f"WHERE {where}", params).fetchone()
-            rows = [ExpiryRow(*[v or "" for v in t]) for t in self._window_rows(con, where, params, limit)]
+            key = (self._db_stamp(), where, tuple(params.items()))
+            cached = self._page_counts
+            con.execute("BEGIN")
+            if cached and cached[0] == key:
+                counts = cached[1]
+            else:
+                counts = con.execute(f"SELECT COUNT(*), IFNULL(SUM(units_inside), 0), "
+                                     f"COUNT(NULLIF(expiration,'')), COUNT(expiration) FROM codes "
+                                     f"WHERE {where}", params).fetchone()
+                self._page_counts = (key, counts)
+            matched, inside_matched, dated, nonnull = counts
+            page = min(max(0, page), max(0, (matched - 1) // limit)) if limit > 0 else 0
+            offset = page * limit
+            anchor = cursor[2] if cursor and cursor[:2] == (key, offset) else None
+            raw = self._window_rows(con, where, params, limit, 0 if anchor else offset,
+                                    dated, nonnull - dated, anchor)
+            rows = [ExpiryRow(*(v or "" for v in row[1:])) for _, row in raw]
+            next_cursor = None
+            if raw:
+                next_cursor = (key, offset + len(rows), (raw[-1][0], rows[-1].expiration, raw[-1][1][0]))
         finally:
             con.close()
-        return {"badge": overview["badge"], "levels": Counter(overview["levels"]),
+        return {"page": page, "next_cursor": next_cursor, "badge": overview["badge"], "levels": Counter(overview["levels"]),
                 "units": Counter(overview["units"]), "groups": Counter(overview["groups"]),
                 "pallets": Counter(overview["pallets"]), "matched": int(matched),
                 "rows": rows, "shipping": overview["shipping"], "inside": Counter(overview["inside"]),
@@ -24421,9 +24557,17 @@ class ExpiryStore:
                   "eb": exp_filter[2], "uk": unit}
         con = self.connect()
         try:
-            for t in con.execute(f"SELECT {', '.join(self.COLS)} FROM codes WHERE {' AND '.join([period] + extra)} "
-                                 "ORDER BY expiration = '', expiration, product, gtin, kind, cis LIMIT :lim", params):
-                yield ExpiryRow(*[v or "" for v in t])
+            con.execute("BEGIN")
+            remaining = params["lim"]
+            for clause in ("expiration > ''", "expiration = ''", "expiration IS NULL"):
+                if not remaining:
+                    break
+                sql = (f"SELECT {', '.join(self.COLS)} FROM codes WHERE {' AND '.join([period] + extra)} "
+                       f"AND {clause} ORDER BY expiration, rowid LIMIT :lim")
+                for t in con.execute(sql, dict(params, lim=remaining)):
+                    yield ExpiryRow(*(v or "" for v in t))
+                    if remaining > 0:
+                        remaining -= 1
         finally:
             con.close()
 
@@ -24741,10 +24885,15 @@ def _expiry_fetch(client, codes, stop, workers, batch, limiter):
     """В памяти только одна группа ответов, даже если окно SQLite намного больше."""
     if stop is not None and stop.is_set():
         return {}, True
+    started = time.monotonic()
     if len(codes) <= batch:
         got = client.info_chunk(codes, limiter=limiter, stop=stop, net_retries=3)
-        return got, got is None or (stop is not None and stop.is_set())
-    return _info_parallel(client, codes, stop, workers=workers, batch=batch, ease=True, limiter=limiter)
+        halted = got is None or (stop is not None and stop.is_set())
+    else:
+        got, halted = _info_parallel(client, codes, stop, workers=workers, batch=batch, ease=True, limiter=limiter)
+    if not halted:
+        limiter.observe(time.monotonic() - started)
+    return got, halted
 
 
 def _stage_groups(con, need, workers, limiter, rps, stop):
@@ -24757,9 +24906,7 @@ def _stage_groups(con, need, workers, limiter, rps, stop):
             raise ChzError(f"Свободно {free} МБ. Загрузка остановлена, прежний список сохранён. "
                            "Закройте лишние программы и загрузите файл снова.")
         size, batch, limit = _expiry_plan(free, total, os.cpu_count() or 2)
-        active = max(1, min(workers, limit))
-        pace = min(rps, EXPIRY_SYNC_RPS * active)
-        limiter.interval = 1.0 / pace if pace > 0 else 0.0
+        active = limiter.choose(min(workers, limit), rps)
         if offset >= len(window):
             window = con.execute("SELECT rowid, cis, pg FROM stage WHERE need=? AND rowid>? "
                                  "ORDER BY rowid LIMIT ?", (need, last, size)).fetchall()
@@ -24780,7 +24927,8 @@ def _stage_info(client: "ChzClient", con, counts: Counter, say: Callable[[float,
     inn = client.inn
     total = int(con.execute("SELECT COUNT(*) FROM stage WHERE need = 1").fetchone()[0])
     done = 0
-    limiter = RateLimiter(rps)
+    limiter = _ExpiryLimiter(rps)
+    meter = _ExpiryProgress("Сроки годности")
     for rows, active, batch, window_size in _stage_groups(con, 1, workers, limiter, rps, stop):
         codes = [r[1] for r in rows]
         got, stopped = _expiry_fetch(client, codes, stop, active, batch, limiter)
@@ -24835,7 +24983,7 @@ def _stage_info(client: "ChzClient", con, counts: Counter, say: Callable[[float,
         con.executemany("DELETE FROM stage WHERE cis=?", deletes)
         con.commit()
         done += len(rows)
-        say(done / max(1, total), f"Сроки годности: {done} из {total} · порция {window_size}, запрос до {batch}…")
+        meter.report(say, done, total, window_size, batch, (len(codes) + batch - 1) // batch)
         if kids and ExpiryStore.stage_count(con) > EXPIRY_MAX_CODES:
             raise ChzError(f"Кодов больше {EXPIRY_MAX_CODES} — остановлено, чтобы не перегрузить компьютер.")
     return stop is not None and stop.is_set()
@@ -24924,7 +25072,7 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
     Чужой код (владелец уже другой) из списка убирается. Коды, по которым ЧЗ ничего не ответил, не трогаются.
     Спрашиваем только то, что ещё может быть на балансе: выведенные и расформированные второй раз не качаем.
     Таблицу по ходу не перерисовываем: окно обновляется один раз в конце, чтобы не рисовать миллионы строк.
-    adapt=True — темп заново перед каждой порцией: на 8 ГБ один запрос, на более сильном компьютере несколько,
+    adapt=True — темп заново перед каждой порцией: на 8 ГБ до двух запросов, на более сильном компьютере до шести,
     но не все ядра. Если памяти осталось мало — останавливаемся.
     resume=True — после «Стоп» следующий запуск продолжается с последнего сохранённого кода."""
     say = progress or (lambda frac, text: None)
@@ -24950,7 +25098,8 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
         initial_done = done
         window = []
         offset = 0
-        limiter = RateLimiter(rps)
+        limiter = _ExpiryLimiter(rps)
+        meter = _ExpiryProgress("Статусы", done)
         while True:
             if stop is not None and stop.is_set():
                 stopped = True
@@ -24961,9 +25110,8 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
                 break
             size, batch, limit = _expiry_plan(free, memory, os.cpu_count() or 2)
             if adapt:
-                workers = limit
+                workers = limiter.choose(limit, max(2, limit))
                 pause = 0.05 if workers > 1 else EXPIRY_SYNC_PAUSE
-                limiter.interval = 1.0 / (EXPIRY_SYNC_RPS * workers)
             else:
                 # Явный режим используется автономной проверкой с заданным числом потоков.
                 batch = CHZ_BATCH
@@ -24976,7 +25124,7 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
                 if not window:
                     break
             # Сохраняем только целую группу в порядке cis, даже если ответы пришли вразнобой.
-            width = batch * max(1, min(3, workers))
+            width = batch * max(1, min(6, workers))
             codes = window[offset:offset + width]
             got, halted = _expiry_fetch(client, codes, stop, workers, batch, limiter)
             if halted:
@@ -25009,10 +25157,7 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
             del got
             done += len(codes)
             offset += len(codes)
-            elapsed = time.monotonic() - started
-            rate = (done - initial_done) / max(elapsed, 0.001)
-            speed = f" · {rate:.0f} код/с" if elapsed >= 5 else ""
-            say(done / max(1, total), f"Проверяю статусы: {done} из {total}{speed} · порция {len(window)}, запрос до {batch}…")
+            meter.report(say, done, total, len(window), batch, (len(codes) + batch - 1) // batch)
             if pause > 0 and (offset < len(window) or len(window) == size):
                 if stop is None:
                     time.sleep(pause)
@@ -25043,7 +25188,8 @@ def _stage_refresh_status(client: "ChzClient", con, counts: Counter, say: Callab
     остаётся в списке уже с актуальным статусом. → True — остановлено."""
     total = int(con.execute("SELECT COUNT(*) FROM stage WHERE need=0").fetchone()[0])
     done = 0
-    limiter = RateLimiter(rps)
+    limiter = _ExpiryLimiter(rps)
+    meter = _ExpiryProgress("Статусы")
     for rows, active, batch, window_size in _stage_groups(con, 0, workers, limiter, rps, stop):
         codes = [r[1] for r in rows]
         got, stopped = _expiry_fetch(client, codes, stop, active, batch, limiter)
@@ -25061,7 +25207,7 @@ def _stage_refresh_status(client: "ChzClient", con, counts: Counter, say: Callab
         con.commit()
         del got
         done += len(rows)
-        say(done / max(1, total), f"Статусы: {done} из {total} · порция {window_size}, запрос до {batch}…")
+        meter.report(say, done, total, window_size, batch, (len(codes) + batch - 1) // batch)
     return stop is not None and stop.is_set()
 
 
@@ -25191,10 +25337,11 @@ def write_expiry_xlsx(path: str, rows, today, red: int, yellow: int, refreshed: 
     header = ["Срок годности", "Осталось", "Уровень", "Вид", "Штук внутри", "Код маркировки", "GTIN", "Товар",
               "Вложен в упаковку", "Ввод в оборот", "Дата производства", "Доп. статус", "Товарная группа",
               "Срок — откуда"]
-    ws = sheet("Коды", header, (14, 20, 18, 11, 12, 44, 16, 44, 44, 14, 16, 22, 30, 14))
+    widths = (14, 20, 18, 11, 12, 44, 16, 44, 44, 14, 16, 22, 30, 14)
+    ws = sheet("Коды", header, widths)
     groups: Dict[Tuple[str, str], List[Any]] = {}
     n = 0
-    cut = 0
+    sheet_count = 1
     for r in rows:
         level = expiry_level_fast(r.expiration, bounds)
         g = groups.setdefault((r.gtin, r.expiration), [r.product, level, 0, 0, 0, 0])
@@ -25205,9 +25352,11 @@ def write_expiry_xlsx(path: str, rows, today, red: int, yellow: int, refreshed: 
         else:
             g[4] += 1
             g[5] += r.units_inside
-        if n >= XLSX_MAX_DATA_ROWS:             # предел листа Excel; сводка считается по всем строкам
-            cut += 1
-            continue
+        if n and n % XLSX_MAX_DATA_ROWS == 0:
+            ws.auto_filter.ref = f"A1:{get_column_letter(len(header))}{XLSX_MAX_DATA_ROWS + 1}"
+            ws.close()
+            sheet_count += 1
+            ws = sheet(f"Коды {sheet_count}", header, widths)
         days = _days_left(r.expiration, today) if r.expiration else None
         values = [_ru_date(r.expiration), expiry_left_text(level, days), level_ru.get(level, ""),
                   EXPIRY_KIND_RU.get(r.kind, r.kind), r.units_inside or None, r.cis, r.gtin, r.product, r.parent, _ru_date(r.introduced),
@@ -25227,21 +25376,24 @@ def write_expiry_xlsx(path: str, rows, today, red: int, yellow: int, refreshed: 
         if report is not None and n % 20000 == 0:
             report(n)
     if n:
-        ws.auto_filter.ref = f"A1:{get_column_letter(len(header))}{n + 1}"
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(header))}{(n - 1) % XLSX_MAX_DATA_ROWS + 2}"
 
-    summary = sheet("Сводка", ["GTIN", "Товар", "Срок годности", "Уровень", "Штук (кодами)", "из них в упаковках",
-                               "Групповых упаковок", "Штук в упаковках (по составу)"], (16, 50, 14, 18, 14, 18, 18, 26))
-    for (gtin, exp), (product, level, units, packed, packs, inside) in sorted(
-            groups.items(), key=lambda kv: (kv[0][1] or "9999", kv[1][0], kv[0][0])):
+    summary_header = ["GTIN", "Товар", "Срок годности", "Уровень", "Штук (кодами)", "из них в упаковках",
+                      "Групповых упаковок", "Штук в упаковках (по составу)"]
+    summary_widths = (16, 50, 14, 18, 14, 18, 18, 26)
+    summary = sheet("Сводка", summary_header, summary_widths)
+    ordered = sorted(groups.items(), key=lambda kv: (kv[0][1] or "9999", kv[1][0], kv[0][0]))
+    for i, ((gtin, exp), (product, level, units, packed, packs, inside)) in enumerate(ordered):
+        if i and i % XLSX_MAX_DATA_ROWS == 0:
+            summary.close()
+            summary = sheet(f"Сводка {i // XLSX_MAX_DATA_ROWS + 1}", summary_header, summary_widths)
         summary.append([clean(gtin), clean(product), _ru_date(exp) or "не указан", level_ru.get(level, ""),
                         units or None, packed or None, packs or None, inside or None])
     info = sheet("Сведения", ["Параметр", "Значение"], (30, 60))
     lines = [["Получено из Честного знака", refreshed], ["ИНН организации", inn],
              ["Красным", f"срок меньше {red} мес."], ["Жёлтым", f"срок меньше {yellow} мес."],
-             ["Кодов на листе «Коды»", str(n)], ["Отчёт сформирован", datetime.now().strftime("%d.%m.%Y %H:%M")]]
-    if cut:
-        lines.append(["Не поместилось на лист", f"{cut} строк (предел Excel — {XLSX_MAX_DATA_ROWS}); "
-                                                f"в «Сводке» учтены все"])
+             ["Всего кодов", str(n)], ["Листов с кодами", str(sheet_count)],
+             ["Отчёт сформирован", datetime.now().strftime("%d.%m.%Y %H:%M")]]
     for line in lines:
         info.append(line)
     wb.save(path)
@@ -25366,8 +25518,11 @@ class ExpiryTab(ttk.Frame):
         self.last_dir = ""
         self._day = ""
         self._fill_token = None
-        self._codes_open = False
-        self._landed = False
+        self._has_filter = False
+        self._page = 0
+        self._page_filters = None
+        self._next_cursor = None
+        self._loading_page = False
         self._build()
         self.after(1200, self._load_cache)
         self.after(self.TICK_MS, self._tick)
@@ -25387,11 +25542,11 @@ class ExpiryTab(ttk.Frame):
         self.btn_run.pack(side="left", padx=(14, 0))
         Tooltip(self.btn_run, lambda: "Заказывает выгрузку выбранных групп и затем проверяет статус каждого кода "
                                       "в этом списке. Само при входе не запускается. На компьютере с 8 ГБ проверка "
-                                      "идёт по одному запросу, на более сильном — быстрее, но не занимает все ядра.")
+                                      "идёт в один или два потока, на более мощном ПК — до шести.")
         self.btn_status = ttk.Button(top, text="Проверить статусы", command=self.check_statuses)
         self.btn_status.pack(side="left", padx=(6, 0))
         Tooltip(self.btn_status, lambda: "Спрашивает у Честного знака статус кодов, которые уже лежат в этом списке. "
-                                         "Новый список склада не качает. На 8 ГБ — один запрос за раз, окно не "
+                                         "Новый список склада не качает. На 8 ГБ — до двух запросов сразу, окно не "
                                          "перерисовывается на каждом шаге. «Стоп» сохраняет уже проверенное, "
                                          "следующий запуск продолжит с этого места. На миллионах кодов это десятки минут.")
         self.btn_file = ttk.Button(top, text="Загрузить вручную…", command=self.import_file)
@@ -25487,9 +25642,7 @@ class ExpiryTab(ttk.Frame):
                                     padding=(10, 0, 10, 2))
         self.lbl_groups.pack(fill="x")
         self.status = ttk.Label(self, anchor="w", padding=(10, 2, 10, 8),
-                                text="Остатки и цвета — сразу из сохранённого списка. Коды в таблице — после поиска: "
-                                     "название, код, GTIN или срок. Статусы этого списка — «Проверить статусы». "
-                                     "Новый список склада — «Обновить из Честного знака».")
+                                text="Коды показаны по 4 000 строк. Поиск и экспорт в Excel работают по всему отбору.")
         self.status.pack(side="bottom", fill="x")
         bf = ttk.Frame(self, padding=(10, 4, 10, 0))
         bf.pack(side="bottom", fill="x")
@@ -25503,6 +25656,23 @@ class ExpiryTab(ttk.Frame):
         self.codes_nb = nb
         f_codes = ttk.Frame(nb)
         nb.add(f_codes, text="Коды")
+        pager = ttk.Frame(f_codes, padding=(4, 3))
+        pager.pack(fill="x")
+        self.page_back = ttk.Button(pager, text="← Назад", command=lambda: self._go_page(self._page - 1))
+        self.page_back.pack(side="left")
+        self.page_var = tk.StringVar(value="1")
+        self.page_entry = ttk.Entry(pager, textvariable=self.page_var, width=6, justify="center")
+        self.page_entry.pack(side="left", padx=(8, 4))
+        self.page_entry.bind("<Return>", self._jump_page)
+        self.page_count = ttk.Label(pager, text="из 1")
+        self.page_count.pack(side="left")
+        self.page_go = ttk.Button(pager, text="Перейти", command=self._jump_page)
+        self.page_go.pack(side="left", padx=8)
+        self.page_next = ttk.Button(pager, text="Далее →", command=lambda: self._go_page(self._page + 1))
+        self.page_next.pack(side="left")
+        self.page_info = ttk.Label(pager, text="")
+        self.page_info.pack(side="left", padx=10)
+        self._page_controls()
         tf, self.tree = _make_tree(f_codes, self.app, self.COLUMNS, stretch_key="product")
         tf.pack(fill="both", expand=True)
         f_stock = ttk.Frame(nb)
@@ -25672,9 +25842,7 @@ class ExpiryTab(ttk.Frame):
                 self.refill()
                 when = self._when(meta.get("refreshed", ""))
                 self.status.configure(
-                    text=f"Список от {when}. Остатки и цвета — сразу. Коды в таблице появятся, "
-                         "когда укажете товар, код, GTIN или срок. Статусы этого списка — «Проверить статусы». "
-                         "Новый список склада — «Обновить из Честного знака».")
+                    text=f"Список от {when}. Ранние сроки сверху. Поиск и Excel охватывают все страницы.")
             elif meta is None and self.meta is None:
                 self.app.set_badge(self, 0)
 
@@ -25692,6 +25860,7 @@ class ExpiryTab(ttk.Frame):
 
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
+        self._page_controls()
         self.btn_run.configure(state="disabled" if busy else "normal")
         self.btn_status.configure(state="disabled" if busy else "normal")
         self.btn_file.configure(state="disabled" if busy else "normal")
@@ -25813,6 +25982,7 @@ class ExpiryTab(ttk.Frame):
             return
         self.meta = self.store.meta()
         if self.meta and self.meta.get("source_file"):
+            self.codes_nb.select(0)
             self.show_var.set("все коды")          # рабочий список: в обороте, без выведенных
         self.refill()
         c = res.counts
@@ -25880,7 +26050,36 @@ class ExpiryTab(ttk.Frame):
                 "exp_filter": parse_expiry_filter(self.exp_var.get()),
                 "unit": self._key(self.unit_var, EXPIRY_KINDS)}
 
-    def refill(self):
+    def _page_controls(self):
+        pages = max(1, (self.matched + EXPIRY_SHOW_LIMIT - 1) // EXPIRY_SHOW_LIMIT)
+        ready = not self.busy and not self._loading_page
+        self.page_back.configure(state="normal" if ready and self._page else "disabled")
+        self.page_next.configure(state="normal" if ready and self._page + 1 < pages else "disabled")
+        for widget in (self.page_entry, self.page_go):
+            widget.configure(state="normal" if ready and pages > 1 else "disabled")
+        self.page_var.set(str(self._page + 1))
+        self.page_count.configure(text=f"из {pages}")
+        start = self._page * EXPIRY_SHOW_LIMIT + 1
+        caption = (f"Коды {start:,}–{start + len(self.shown) - 1:,} из {self.matched:,}".replace(",", " ")
+                   if self.shown else "Нет кодов по отбору" if self.meta else "Список не загружен")
+        self.page_info.configure(text="Загрузка…" if self._loading_page else caption)
+
+    def _jump_page(self, event=None):
+        try:
+            page = int(self.page_var.get()) - 1
+        except ValueError:
+            page = -1
+        if not 0 <= page * EXPIRY_SHOW_LIMIT < self.matched:
+            self._page_controls()
+            self.status.configure(text="Введите номер существующей страницы.")
+            return
+        self._go_page(page)
+
+    def _go_page(self, page):
+        if not self.busy and not self._loading_page:
+            self.refill(page if self._filters() == self._page_filters else 0)
+
+    def refill(self, page=0):
         """Отбор, подсветка, итог и число в меню — запросом к базе в фоне (в ЧЗ не ходит)."""
         if self.meta is None:
             return
@@ -25894,14 +26093,14 @@ class ExpiryTab(ttk.Frame):
         gen = self._gen
         pgs = self._listed_pgs()
 
-        want = expiry_codes_requested(f["needle"], f["show"], f["exp_filter"][0], f["unit"],
-                                      f["date_from"], f["date_to"])
-        limit = EXPIRY_SHOW_LIMIT if want else 0
+        cursor = self._next_cursor if page == self._page + 1 and f == self._page_filters else None
+        self._loading_page = True
+        self._page_controls()
 
         def work(progress):
             return (self.store.query(f["bounds"], f["show"], f["date_from"], f["date_to"], f["needle"],
-                                     limit, f["hide_ship"], f["exp_filter"], f["unit"],
-                                     allow_stale=self.busy),
+                                     EXPIRY_SHOW_LIMIT, f["hide_ship"], f["exp_filter"], f["unit"],
+                                     allow_stale=self.busy, page=page, cursor=cursor),
                     self.store.balances(pgs, f["needle"], allow_stale=self.busy), wd_written_off())
 
         def done(res):
@@ -25912,6 +26111,10 @@ class ExpiryTab(ttk.Frame):
             self._show_stock(stock, written, pgs, f["needle"])
 
         def failed(exc):
+            if gen != self._gen:
+                return
+            self._loading_page = False
+            self._page_controls()
             log_event("expiry_query_error", error=str(exc))
             self.status.configure(text=f"Не удалось прочитать список: {_short(str(exc), 300)}")
 
@@ -25929,6 +26132,10 @@ class ExpiryTab(ttk.Frame):
         today_dt, red, yellow, bounds = f["today"], f["red"], f["yellow"], f["bounds"]
         self.shown = q["rows"]
         self.matched = q["matched"]
+        self._page, self._next_cursor = q["page"], q["next_cursor"]
+        self._page_filters = f
+        self._loading_page = False
+        self._page_controls()
         tree = self.tree
         self._fill_token = token = object()
         kids = tree.get_children()
@@ -25956,6 +26163,7 @@ class ExpiryTab(ttk.Frame):
                 self.after(1, lambda i=end: pump(i))
 
         pump()
+        tree.yview_moveto(0)
         levels, units = q["levels"], q["units"]
         total = sum(levels.values())
         n_units, n_groups = sum(units.values()), sum(q["groups"].values())
@@ -25985,18 +26193,10 @@ class ExpiryTab(ttk.Frame):
         if q.get("shipping"):
             text += (f"  В отгрузке (ждут приёмки покупателем): {q['shipping']} — "
                      + ("не считаются." if f["hide_ship"] else "считаются вместе со всеми."))
-        self._codes_open = expiry_codes_requested(f["needle"], f["show"], f["exp_filter"][0], f["unit"],
+        self._has_filter = expiry_codes_requested(f["needle"], f["show"], f["exp_filter"][0], f["unit"],
                                                   f["date_from"], f["date_to"])
-        if not self._codes_open:
-            text += ("  Коды в таблице появятся после поиска: название, код, GTIN или срок. "
-                     "Весь склад сюда не выводится. Сводка по товару — вкладка «Остатки».")
-            if not self._landed:
-                try:
-                    self.codes_nb.select(1)
-                except tk.TclError:
-                    pass
-        elif self.matched > len(self.shown):
-            text += f"  В таблице первые {len(self.shown)} из {self.matched} (ранние сроки — сверху); все — в Excel."
+        if self.matched > EXPIRY_SHOW_LIMIT:
+            text += "  Ранние сроки сверху. В Excel попадут все страницы отбора."
         elif (f["show"] != "all" or f["needle"] or f["date_from"] or f["date_to"] or f["exp_filter"][0]
               or f["unit"] in ("U", "G", "P")):
             text += f"  По отбору: {self.matched}" + (f" (штук внутри {q['inside_matched']})"
@@ -26012,7 +26212,6 @@ class ExpiryTab(ttk.Frame):
         meta = self.meta or {}
         src = f"файл {meta['source_file']}, загружен" if meta.get("source_file") else "данные ЧЗ от"
         text += f"  Источник: {src} {self._when(meta.get('refreshed', ''))}."
-        self._landed = True
         self.lbl_summary.configure(text=text)
         self.lbl_groups.configure(text=self._groups_caption())
         self.app.set_badge(self, q["badge"])        # по всему балансу, без отбора окна
@@ -26157,10 +26356,9 @@ class ExpiryTab(ttk.Frame):
 
     def _ask_search_first(self) -> bool:
         """Действие по всем кодам склада без поиска не запускаем: на слабом компьютере это снова вешает окно."""
-        if self._codes_open:
+        if self._has_filter and not self._loading_page and self._filters() == self._page_filters:
             return False
-        self.status.configure(text="Сначала найдите коды: название, код, GTIN или срок. "
-                                   "Весь склад в эту таблицу не выводится. Сводка по товару — вкладка «Остатки».")
+        self.status.configure(text="Выделите нужные коды или задайте отбор и нажмите «Найти».")
         return True
 
     def copy_codes(self):
@@ -26234,7 +26432,11 @@ class ExpiryTab(ttk.Frame):
         self.app.chz.run(self, work, done, failed, lambda f, t: self.status.configure(text=t))
 
     def save_xlsx(self):
-        if self._ask_search_first():
+        if self._loading_page or self.busy:
+            self.status.configure(text="Дождитесь окончания обновления списка.")
+            return
+        if self.meta and self._filters() != self._page_filters:
+            self.status.configure(text="Нажмите «Найти», чтобы применить отбор перед экспортом.")
             return
         if self.meta is None or not self.matched:
             self.status.configure(text="Таблица пуста.")
@@ -26257,8 +26459,7 @@ class ExpiryTab(ttk.Frame):
                                      report=lambda n: progress(n / max(1, total), f"Сохраняю в Excel: {n} из {total}…"))
 
         def done(n):
-            self.status.configure(text=f"Сохранено {n} → {path}"
-                                       + (f" (не поместилось на лист: {total - n}, см. «Сведения»)" if total > n else ""))
+            self.status.configure(text=f"Сохранено кодов со всех страниц: {n} → {path}")
 
         def failed(exc):
             show_error(APP_TITLE, f"Не удалось сохранить:\n{exc}", parent=self.root)
@@ -30644,10 +30845,23 @@ def run_selftest(args: List[str]) -> int:
         finally:
             con.close()
         for hardware, plan in [((1100, 5970, 8), (2000, 500, 1)), ((1700, 5970, 8), (2000, 1000, 1)),
-                               ((3000, 5970, 8), (5000, 1000, 1)), ((5000, 16000, 4), (10000, 1000, 2)),
-                               ((9000, 32000, 8), (20000, 1000, 3)), ((1200, 32000, 8), (2000, 500, 1))]:
+                               ((3000, 5970, 8), (5000, 1000, 2)), ((5000, 16000, 8), (20000, 1000, 4)),
+                               ((9000, 32000, 8), (40000, 1000, 6)), ((1200, 32000, 8), (2000, 500, 1))]:
             if _expiry_plan(*hardware) != plan:
                 raise RuntimeError(f"неверная нагрузка проверки для {hardware}")
+        control = _ExpiryLimiter(4)
+        control.cpu_at = float("inf")
+        for _ in range(6):
+            control.choose(4, 4)
+            control.observe(1.0)
+        if control.choose(4, 4) != 4:
+            raise RuntimeError("проверка не набирает скорость")
+        control.penalize(2)
+        if control.choose(4, 4) != 2:
+            raise RuntimeError("после 429 нагрузка не снижена")
+        control.observe(5)
+        if control.choose(4, 4) != 1:
+            raise RuntimeError("нет замедления при долгом ответе")
         bulk = ExpiryStore(Path(tmp) / "expiry_bulk.sqlite3")
         expected = [f"C{i:05d}" for i in range(6501)]
         con = bulk.connect()
@@ -30657,6 +30871,20 @@ def run_selftest(args: List[str]) -> int:
             con.commit()
         finally:
             con.close()
+        # Больше одной страницы, одинаковые сроки и граница пустых сроков.
+        con = bulk.connect()
+        try:
+            con.execute("UPDATE codes SET expiration='2027-01-01' WHERE cis < 'C04200'")
+            con.commit()
+        finally:
+            con.close()
+        first = bulk.query(bounds)
+        second = bulk.query(bounds, page=1, cursor=first["next_cursor"])
+        if (len(first["rows"]) != EXPIRY_SHOW_LIMIT
+                or [r.cis for r in first["rows"] + second["rows"]] != expected
+                or [r.cis for r in bulk.query(bounds, page=1)["rows"]] != expected[EXPIRY_SHOW_LIMIT:]
+                or bulk.query(bounds, needle=expected[-1])["matched"] != 1):
+            raise RuntimeError("проверка страниц кодов и поиска по всему списку не пройдена")
         calls = []
         cancel = threading.Event()
 
@@ -30691,20 +30919,19 @@ def run_selftest(args: List[str]) -> int:
             raise RuntimeError("коды без срока должны быть в конце окна, без полной сортировки таблицы")
         hidden_rows = sync_store.query(bounds, limit=0)
         if hidden_rows["rows"] or hidden_rows["matched"] < 1:
-            raise RuntimeError("без поиска таблица кодов не должна забирать строки, итог остаётся")
+            raise RuntimeError("запрос только итогов не должен забирать строки")
         free, total = ram_mb()
         pace_w, pace_r, pace_p = expiry_sync_pace()
-        if (free <= 0 or not (1 <= pace_w <= 3) or pace_r < 1 or pace_p < 0
-                or (total and total < 12000 and (pace_w != 1 or pace_r != EXPIRY_SYNC_RPS
-                                                 or pace_p != EXPIRY_SYNC_PAUSE))):
+        if (free <= 0 or not (1 <= pace_w <= 6) or not (1 <= pace_r <= 6) or pace_p < 0
+                or (total and total < 12000 and (pace_w > 2 or pace_r > 2))):
             raise RuntimeError(f"темп проверки не по компьютеру: {free} из {total}, {pace_w}, {pace_r}, {pace_p}")
         if (expiry_codes_requested() or not expiry_codes_requested(needle="пиво")
                 or not expiry_codes_requested(show="red") or not expiry_codes_requested(exp_kind="month")
                 or not expiry_codes_requested(unit="U") or not expiry_codes_requested(date_from="2026-01-01")):
-            raise RuntimeError("пустой поиск не должен открывать таблицу кодов")
+            raise RuntimeError("без отбора нельзя выполнять массовое действие")
         return ("выгрузка, постраничный путь и файл из ЛК: чужие и в отгрузке отсеяны, выведенные из оборота "
                 "и расформированные в общем списке не показаны, дата по Москве, штук в упаковке по составу, "
-                "отбор по сроку, коды в таблице только после поиска, проверка каждого кода — по кнопке")
+                "отбор по сроку, постраничный просмотр без поиска, проверка каждого кода — по кнопке")
 
     def withdraw_check():
         """Вывод из оборота: проверка кодов (чужой, выбывший, в отгрузке, вложенный в короб из списка), штуки
