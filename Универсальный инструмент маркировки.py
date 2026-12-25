@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.60"
+APP_VERSION = "4.9.61"
 WHATS_NEW = (
+    "Сроки годности: новая просрочка по сохранённым группам, отметка просмотра и отбор всей просрочки.",
     "Выписки в PDF, количество кодов и штук для документов с другого компьютера по данным ЧЗ.",
     "Журнал вывода читает причины из карточек ЧЗ, в том числе у документов с другого компьютера.",
     "«Сроки годности» сохраняют группы отдельно. «Группы и сводка» открывает сохранённый список.",
@@ -22992,7 +22993,7 @@ EXPIRY_KIND_RU = {"U": "штука", "G": "упаковка", "P": "палета
 EXPIRY_LEVELS = [  # уровень, подпись, тег строки
     ("expired", "Срок истёк", "expired"), ("red", "Красный", "red"), ("yellow", "Жёлтый", "yellow"),
     ("ok", "В норме", ""), ("none", "Срок не указан в ЧЗ", "none")]
-EXPIRY_SHOW = [("all", "все коды"), ("attention", "красные и жёлтые"), ("red", "только красные"),
+EXPIRY_SHOW = [("all", "все коды"), ("fresh", "новая просрочка"), ("expired", "вся просрочка"), ("attention", "красные и жёлтые"), ("red", "только красные"),
                ("none", "без срока годности"), ("ok", "в норме"), ("retired", "выведены из оборота")]
 EXPIRY_KINDS = [("all", "всё вместе"), ("U", "только штуки"), ("G", "только упаковки"),
                 ("P", "только палеты")]
@@ -24011,6 +24012,11 @@ class ExpiryStore:
             try:
                 con.executescript("""
                     CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS expiry_reviewed(
+                        inn TEXT, pg TEXT, cis TEXT, expiration TEXT,
+                        PRIMARY KEY(inn,pg,cis,expiration)) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS expiry_tracking(
+                        inn TEXT, pg TEXT, PRIMARY KEY(inn,pg)) WITHOUT ROWID;
                     CREATE TABLE IF NOT EXISTS expiry_slots(pg TEXT PRIMARY KEY, snapshot INTEGER NOT NULL);
                     CREATE TABLE IF NOT EXISTS codes(
                         cis TEXT PRIMARY KEY, pg TEXT, kind TEXT, gtin TEXT, product TEXT, status_ex TEXT,
@@ -24116,6 +24122,58 @@ class ExpiryStore:
         slot = self._slots(con).get(self.scope)
         table = f"saved_{slot}" if slot else "codes"
         return table, f"expiry_meta_{self.scope}"
+
+    EXPIRED_SQL = "expiration > '' AND expiration < :t AND length(expiration)=10"
+    UNSEEN_SQL = ("NOT EXISTS (SELECT 1 FROM expiry_reviewed AS seen WHERE seen.inn={owner} "
+                  "AND seen.pg=codes.pg AND seen.cis=codes.cis AND seen.expiration=codes.expiration)")
+
+    def fresh_counts(self, today, hide_ship=True):
+        """Первый запуск по группе запоминает прежнюю просрочку. Вчерашний срок уже истёк."""
+        result = {}
+        with closing(self.connect()) as con:
+            con.execute("BEGIN IMMEDIATE")
+            sources = self._slots(con)
+            active = dict(con.execute("SELECT key,value FROM main.meta"))
+            sources.update({pg: 0 for pg in self._groups(active)})
+            for pg, n in sources.items():
+                table = f"saved_{n}" if n else "codes"
+                meta = dict(con.execute(f"SELECT key,value FROM expiry_meta_{pg}")) if n else active
+                inn = meta.get("inn") or ""
+                condition = "pg=:pg AND kind='U' AND " + self.ACTIVE_SQL + " AND " + self.EXPIRED_SQL
+                params = dict(inn=inn,pg=pg,t=(today-timedelta(days=1)).isoformat())
+                if con.execute("INSERT OR IGNORE INTO expiry_tracking VALUES (?,?)",(inn,pg)).rowcount:
+                    con.execute("INSERT OR IGNORE INTO expiry_reviewed "
+                                f"SELECT :inn,pg,cis,expiration FROM main.{table} AS codes WHERE "+condition,params)
+                params["t"] = today.isoformat()
+                if hide_ship:
+                    condition += " AND " + self.SHIP_SQL
+                condition += " AND " + self.UNSEEN_SQL.format(owner=":inn")
+                result[pg] = con.execute(f"SELECT COUNT(*) FROM main.{table} AS codes WHERE "+condition,
+                                         params).fetchone()[0]
+            con.commit()
+        return result
+
+    def _owner_sql(self):
+        table = f"expiry_meta_{self.scope}" if self.scope else "meta"
+        return f"COALESCE((SELECT value FROM {table} WHERE key='inn'),'')"
+
+    def review_fresh(self, f, expected):
+        """Отмечаем тот же отбор, который показывают таблица и Excel, включая все страницы."""
+        if f["show"] != "fresh" or not expected:
+            raise ValueError("Откройте новую просрочку.")
+        period, extra = self._where("fresh", f["date_from"], f["date_to"], f["needle"],
+                                    f["hide_ship"], f["exp_filter"], f["unit"])
+        params = dict(t=f["bounds"][0],df=f["date_from"],dt=f["date_to"],n=f["needle"].lower(),
+                      ea=f["exp_filter"][1],eb=f["exp_filter"][2],uk=f["unit"])
+        with self.writer() as con:
+            con.execute("BEGIN IMMEDIATE")
+            inserted = con.execute("INSERT OR IGNORE INTO expiry_reviewed "
+                         f"SELECT {self._owner_sql()},pg,cis,expiration FROM codes WHERE "
+                         + " AND ".join([period]+extra), params).rowcount
+            if inserted != expected:
+                raise ValueError("Список изменился. Обновите отбор и повторите.")
+            con.commit()
+        self._page_counts = None
 
     def group_summary(self, bounds, hide_ship, progress, stop=None):
         result = {}
@@ -24403,7 +24461,11 @@ class ExpiryStore:
             cond.append("introduced >= :df")
         if date_to:
             cond.append("introduced != '' AND introduced <= :dt")
-        if show == "attention":
+        if show in ("fresh","expired"):
+            extra.append(self.EXPIRED_SQL)
+            if show=="fresh":
+                extra.extend(["kind='U'", self.UNSEEN_SQL.format(owner=self._owner_sql())])
+        elif show == "attention":
             extra.append("expiration != '' AND expiration < :y")
         elif show == "red":
             extra.append("expiration != '' AND expiration < :r")
@@ -25756,6 +25818,7 @@ class ExpiryTab(ttk.Frame):
         self._next_cursor = None
         self._loading_page = False
         self._build()
+        self.update_fresh()
         self.after(1200, self._load_cache)
         self.after(1500, self._draft_hint)
         self.after(self.TICK_MS, self._tick)
@@ -25823,7 +25886,7 @@ class ExpiryTab(ttk.Frame):
         ttk.Button(ship, text="×", width=3, command=lambda: (self.exp_var.set(""), self.refill())).pack(
             side="left", padx=(2, 0))
         ttk.Checkbutton(ship, text="не считать коды в отгрузке (отгружены / в движении по УПД, покупатель ещё не принял)",
-                        variable=self.ship_var, command=self.refill).pack(side="left", padx=(18, 0))
+                        variable=self.ship_var, command=self.ship_changed).pack(side="left", padx=(18, 0))
 
         flt = ttk.Frame(self, padding=(10, 2, 10, 0))
         flt.pack(fill="x")
@@ -25875,6 +25938,13 @@ class ExpiryTab(ttk.Frame):
         group_bar.pack(fill="x")
         self.btn_groups = ttk.Button(group_bar, text="Группы и сводка…", command=self.show_groups)
         self.btn_groups.pack(side="left", padx=10)
+        self.btn_fresh = ttk.Button(group_bar, text="Новая просрочка…", command=lambda:self.show_groups(True))
+        self.btn_fresh.pack(side="left", padx=(0,6))
+        self.btn_seen = ttk.Button(group_bar, text="Отметить просмотренными", command=self.mark_seen)
+        self.btn_seen.pack(side="left")
+        self.btn_seen.configure(state="disabled")
+        Tooltip(self.btn_fresh, lambda: "Непросмотренные просроченные штуки по всем сохранённым группам. "
+                "При первой проверке группы учитывается только вчерашний срок. Данные локальные.")
         self.lbl_groups = ttk.Label(group_bar, text="Товарная группа не выбрана.", style="Muted.TLabel",
                                     padding=(10, 0, 10, 2))
         self.lbl_groups.pack(side="left", fill="x", expand=True)
@@ -25980,11 +26050,36 @@ class ExpiryTab(ttk.Frame):
         self.lbl_summary.configure(text="Загружаю выбранный список…")
         self.refill()
 
-    def show_groups(self):
+    def update_fresh(self):
+        count = sum(self.app.fresh_totals.values())
+        self.btn_fresh.configure(text=f"Новая просрочка · {count:,}".replace(",", " "),
+                                 style="Danger.TButton" if count else "TButton")
+        self.btn_seen.configure(state="normal" if not self.busy and not self._loading_page
+                 and self.matched and self._page_filters and self._page_filters["show"]=="fresh" else "disabled")
+
+    def mark_seen(self):
+        f = self._filters()
+        if self.busy or self._loading_page or not self.matched or f!=self._page_filters or f["show"]!="fresh":
+            self.status.configure(text="Примените отбор новой просрочки.")
+            return
+        store, count = self.store, self.matched
+        if not messagebox.askyesno("Новая просрочка",
+                f"Отметить просмотренными {count} шт. на всех страницах текущего отбора?\n"
+                "Они останутся в «Вся просрочка». Отметка только на этом компьютере. Списания не будет.",
+                parent=self.root):
+            return
+        def finish(error=None):
+            self._set_busy(False)
+            self.refill()
+            self.status.configure(text=str(error) if error else f"Просмотрено {count} шт. Статусы ЧЗ не менялись.")
+        self._set_busy(True)
+        BackgroundTask(self, lambda _:store.review_fresh(f,count), finish, finish)
+
+    def show_groups(self, fresh=False):
         if self.busy:
             return
         win = tk.Toplevel(self.root)
-        win.title("Сохранённые остатки на этом компьютере")
+        win.title("Новая просрочка · по сохранённым данным" if fresh else "Сохранённые остатки на этом компьютере")
         win.transient(self.root)
         frame = ttk.Frame(win, padding=12)
         frame.pack(fill="both", expand=True)
@@ -25994,7 +26089,7 @@ class ExpiryTab(ttk.Frame):
                   f"(< {filters['red']} и < {filters['yellow']} мес.).").pack(anchor="w", pady=6)
         tf, tree = _make_tree(frame, self.app, [
             ("pg","Группа",245,"w"), ("date","Загружено",125,"w"), ("units","Штук",88,"e"),
-            ("expired","Истёк",76,"e"), ("red","Красные",80,"e"), ("yellow","Жёлтые",80,"e"),
+            ("fresh","Новых",72,"e"), ("expired","Истёк",76,"e"), ("red","Красные",80,"e"), ("yellow","Жёлтые",80,"e"),
             ("ok","В норме",80,"e"), ("none","Без срока",84,"e")], stretch_key="pg", height=5)
         tf.pack(fill="both", expand=True)
         names = dict(CHZ_PRODUCT_GROUPS)
@@ -26002,7 +26097,7 @@ class ExpiryTab(ttk.Frame):
         note.pack(anchor="w", pady=8)
         bar = ttk.Frame(frame)
         bar.pack(fill="x")
-        def select(event=None):
+        def select(event=None, only_new=fresh):
             selected = tree.selection()
             if not selected or selected[0] not in EXPIRY_PGS or self.busy:
                 return
@@ -26010,8 +26105,9 @@ class ExpiryTab(ttk.Frame):
                 target = self._base.group_store(selected[0])
                 self.find_var.set("")
                 self.exp_var.set("")
-                self.show_var.set(EXPIRY_SHOW[0][1])
-                self.unit_var.set(EXPIRY_KINDS[0][1])
+                self.show_var.set(dict(EXPIRY_SHOW)["fresh" if only_new else "all"])
+                self.unit_var.set(dict(EXPIRY_KINDS)["U" if only_new else "all"])
+                self.codes_nb.select(0)
                 self.period_var.set(dict(EXPIRY_PERIODS)["all"])
                 self._period_changed(False)
                 self._select_store(target)
@@ -26023,7 +26119,9 @@ class ExpiryTab(ttk.Frame):
         tree.configure(selectmode="browse")
         tree.bind("<Double-1>", select)
         tree.bind("<Return>", select)
-        ttk.Button(bar, text="Открыть группу", command=select, style="Accent.TButton").pack(side="left")
+        ttk.Button(bar, text="Показать новую просрочку", command=lambda:select(only_new=True),
+                   style="Accent.TButton").pack(side="left")
+        ttk.Button(bar, text="Открыть всю группу", command=lambda:select(only_new=False)).pack(side="left", padx=6)
         ttk.Button(bar, text="Закрыть", command=win.destroy).pack(side="right")
         win.bind("<Escape>", lambda e: win.destroy())
         stop = threading.Event()
@@ -26043,7 +26141,8 @@ class ExpiryTab(ttk.Frame):
             total = Counter()
             owners = set()
             def put(key, name, stamp, counts):
-                nums = [sum(counts.values())] + [counts[k] for k in ("expired","red","yellow","ok","none")]
+                new = self.app.fresh_totals
+                nums = [sum(counts.values()), sum(new.values()) if key=="total" else new.get(key,0)] + [counts[k] for k in ("expired","red","yellow","ok","none")]
                 values = [name, stamp] + [f"{n:,}".replace(",", " ") for n in nums]
                 if tree.exists(key):
                     tree.item(key, values=values)
@@ -26066,10 +26165,16 @@ class ExpiryTab(ttk.Frame):
                 return
             if isinstance(text, tuple):
                 for key in text:
-                    tree.insert("", "end", iid=key, values=(names[key], "Подсчёт…"))
+                    tree.insert("", "end", iid=key, values=(names[key], "Подсчёт…", "", self.app.fresh_totals.get(key,"…")))
+                    if fresh and self.app.fresh_totals.get(key) and not tree.selection():
+                        tree.selection_set(key)
             else:
                 note.configure(text=text)
         BackgroundTask(self, work, done, lambda exc: message(0, _short(str(exc), 160)), message)
+
+    def ship_changed(self):
+        self.app.scan_expiry()
+        self.refill()
 
     def _groups_caption(self) -> str:
         """Короткая подпись над таблицей: какие товарные группы сейчас в списке."""
@@ -26205,6 +26310,10 @@ class ExpiryTab(ttk.Frame):
         self.busy = busy
         self._cancel_stage_clock()
         self.btn_groups.configure(state="disabled" if busy else "normal")
+        self.btn_fresh.configure(state="disabled" if busy else "normal")
+        if not busy:
+            self.app.scan_expiry()
+        self.update_fresh()
         self._page_controls()
         self.btn_run.configure(state="disabled" if busy else "normal")
         self.btn_status.configure(state="disabled" if busy else "normal")
@@ -26539,6 +26648,7 @@ class ExpiryTab(ttk.Frame):
 
         cursor = self._next_cursor if page == self._page + 1 and f == self._page_filters else None
         self._loading_page = True
+        self.update_fresh()
         self._page_controls()
 
         store = self.store
@@ -26660,7 +26770,7 @@ class ExpiryTab(ttk.Frame):
         text += f"  Источник: {src} {self._when(meta.get('refreshed', ''))}."
         self.lbl_summary.configure(text=text)
         self.lbl_groups.configure(text=self._groups_caption())
-        self.app.set_badge(self, q["badge"])        # по всему балансу, без отбора окна
+        self.update_fresh()
 
     def _show_stock(self, rows: List[Dict[str, Any]], written: Dict[Tuple[str, str], Dict[str, Any]],
                     pgs: Sequence[str], needle: str) -> None:
@@ -27134,6 +27244,8 @@ class WdCriteria:
         """Пусто — код подходит под отбор; иначе — чем не подходит."""
         level = expiry_level_fast(expiration, self.bounds)
         when = _ru_date(expiration) or "не указан"
+        if self.show in ("expired","fresh") and level != "expired":
+            return f"срок в ЧЗ {when} — просрочка не подтверждена"
         if self.show == "attention" and level not in ("expired", "red", "yellow"):
             return f"срок в ЧЗ {when} — не красный и не жёлтый"
         if self.show == "red" and level not in ("expired", "red"):
@@ -30563,6 +30675,10 @@ class MainApp:
     def __init__(self, root, dnd=None, initial_files: Optional[List[str]] = None):
         self.root = root
         self.dnd = dnd
+        self.fresh_totals = {}
+        self.fresh_day = None
+        self.fresh_running = self.fresh_again = False
+        self.root.after(1800, self.scan_expiry)
         self.settings = load_settings()
         ui = self.settings.get("ui") if isinstance(self.settings.get("ui"), dict) else {}
         self.ui_scale_mode, self.ui_scale_pct = ui_scale_choice(ui)
@@ -30804,11 +30920,48 @@ class MainApp:
         except Exception:
             pass
 
+    def scan_expiry(self):
+        if self.fresh_running:
+            self.fresh_again = True
+            return
+        today = datetime.now().date()
+        tab = self.tab_if_ready("expiry")
+        if tab and tab.busy:
+            return
+        self.fresh_running = True
+        hide = tab.ship_var.get() if tab else _settings_section(self.settings,"expiry").get("hide_ship",True)
+        def work(progress):
+            if not EXPIRY_CACHE_FILE.exists():
+                return {}
+            return ExpiryStore(EXPIRY_CACHE_FILE).fresh_counts(today, hide)
+        def finish(result):
+            self.fresh_running = False
+            if self.fresh_again:
+                self.fresh_again = False
+                self.scan_expiry()
+                return
+            if isinstance(result,Exception):
+                log_event("expiry_alert_error",error=str(result))
+                return
+            self.fresh_day = today
+            self.fresh_totals = result
+            if "expiry" in self.sidebar.items:
+                self.sidebar.items["expiry"].update_item(badge=sum(result.values()))
+            current = self.tab_if_ready("expiry")
+            if current:
+                current.update_fresh()
+                if not current.busy and (current._day != today.isoformat() or
+                                         current._key(current.show_var,EXPIRY_SHOW)=="fresh"):
+                    current.refill()
+        BackgroundTask(self.root,work,finish,finish)
+
     def _tick(self):
         """Раз в минуту: истёк ли вход в Честный знак."""
         try:
             self.header.update_chz()
             self.root.after(60_000, self._tick)
+            if self.fresh_day != datetime.now().date() and not self.fresh_running:
+                self.scan_expiry()
         except Exception:
             pass
 
@@ -33057,6 +33210,51 @@ def run_selftest(args: List[str]) -> int:
     step("сроки годности: защита загрузки", expiry_writer_check)
     step("сроки годности: параллельные запросы", expiry_stream_check)
     step("сроки годности: коды на балансе (имитация ЧЗ)", expiry_check)
+
+    def new_expiry_check():
+        path = Path(tmp)/"alerts.sqlite3"
+        base = ExpiryStore(path)
+        today = datetime(2026,12,25).date()
+        def load(pg, codes, inn="test"):
+            with base.writer(draft=True) as db:
+                rows = [(c,pg,"G" if c=="box" else "U","001","Товар",
+                         "WAIT_SHIPMENT" if c=="ship" else "","","2026-12-"+str(d) if d else "",
+                         "","2025-01-01","",0,0,"RETIRED" if c=="out" else
+                         "DISAGGREGATION" if c=="split" else "INTRODUCED") for c,d in codes.items()]
+                base.stage_add(db,rows)
+                base.finalize(db, {"pgs":json.dumps([pg]),"inn":inn,"refreshed":"2026-12-25 01:00"})
+        data = {"old":22,"a":24,"b":24,"ship":24,"out":24,"box":24,"split":24,"today":25,"later":26,"empty":0}
+        load("beer",data)
+        load("water",{"a":24})
+        assert base.fresh_counts(today)=={"beer":2,"water":1}
+        assert base.fresh_counts(today,False)["beer"]==3
+        beer = base.group_store("beer")
+        bounds = expiry_bounds(today)
+        assert beer.query(bounds,show="fresh",hide_ship=True,limit=1)["matched"]==2
+        assert beer.query(bounds,show="expired",unit="U",hide_ship=True)["matched"]==3
+        assert {r.cis for r in beer.iter_rows(bounds,show="fresh",hide_ship=True)}=={"a","b"}
+        filters = dict(show="fresh",date_from="",date_to="",needle="a",hide_ship=True,
+                       exp_filter=("","",""),unit="U",bounds=bounds)
+        try:
+            beer.review_fresh(filters,2)
+            raise AssertionError("отмечен изменившийся список")
+        except ValueError:
+            pass
+        beer.review_fresh(filters,1)
+        assert base.fresh_counts(today)=={"beer":1,"water":1}
+        base = ExpiryStore(path)
+        assert base.fresh_counts(today+timedelta(days=3))=={"beer":3,"water":1}
+        load("beer",dict(data,late=21))
+        assert base.fresh_counts(today)["beer"]==2
+        load("beer",dict(data,a=23))
+        assert base.fresh_counts(today)["beer"]==2
+        load("beer",data,"other")
+        assert base.fresh_counts(today)["beer"]==2
+        assert WdCriteria("",bounds,"fresh").mismatch("2026-12-25","")
+        assert not WdCriteria("",bounds,"fresh").mismatch("2026-12-24","")
+        return "первый день, пропущенные дни, повторная загрузка, ИНН, отгрузка и выборочная отметка"
+
+    step("сроки годности: новая просрочка",new_expiry_check)
 
     def saved_groups_check():
         from unittest.mock import MagicMock
