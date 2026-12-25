@@ -559,8 +559,11 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.60"
+APP_VERSION = "4.9.64"
 WHATS_NEW = (
+    "Вся просрочка выбранной группы готовится на вывод по 200 000 штук без копирования страниц.",
+    "PDF вывода получает имя по причине, дате и товарам. Коды документа в приложении.",
+    "Сроки годности: новая просрочка по сохранённым группам, отметка просмотра и отбор всей просрочки.",
     "Выписки в PDF, количество кодов и штук для документов с другого компьютера по данным ЧЗ.",
     "Журнал вывода читает причины из карточек ЧЗ, в том числе у документов с другого компьютера.",
     "«Сроки годности» сохраняют группы отдельно. «Группы и сводка» открывает сохранённый список.",
@@ -22992,7 +22995,7 @@ EXPIRY_KIND_RU = {"U": "штука", "G": "упаковка", "P": "палета
 EXPIRY_LEVELS = [  # уровень, подпись, тег строки
     ("expired", "Срок истёк", "expired"), ("red", "Красный", "red"), ("yellow", "Жёлтый", "yellow"),
     ("ok", "В норме", ""), ("none", "Срок не указан в ЧЗ", "none")]
-EXPIRY_SHOW = [("all", "все коды"), ("attention", "красные и жёлтые"), ("red", "только красные"),
+EXPIRY_SHOW = [("all", "все коды"), ("fresh", "новая просрочка"), ("expired", "вся просрочка"), ("attention", "красные и жёлтые"), ("red", "только красные"),
                ("none", "без срока годности"), ("ok", "в норме"), ("retired", "выведены из оборота")]
 EXPIRY_KINDS = [("all", "всё вместе"), ("U", "только штуки"), ("G", "только упаковки"),
                 ("P", "только палеты")]
@@ -23986,6 +23989,9 @@ def _iter_csv_file(path: str):
                 owner.close()
 
 
+WD_EXPIRED_BATCH = 200_000
+
+
 class ExpiryStore:
     """Список кодов на балансе — в SQLite (не в памяти): сотни тысяч и миллионы строк не съедают память, окно
     берёт из базы только то, что показывает. Обновление пишется в таблицу expiry_draft и подменяет codes целиком
@@ -24011,6 +24017,14 @@ class ExpiryStore:
             try:
                 con.executescript("""
                     CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS expiry_reviewed(
+                        inn TEXT, pg TEXT, cis TEXT, expiration TEXT,
+                        PRIMARY KEY(inn,pg,cis,expiration)) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS expiry_tracking(
+                        inn TEXT, pg TEXT, PRIMARY KEY(inn,pg)) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS expiry_withdraw_queue(
+                        pg TEXT, part INTEGER, ref TEXT, inn TEXT, created TEXT, cutoff TEXT,
+                        amount INTEGER, payload TEXT, PRIMARY KEY(pg,part)) WITHOUT ROWID;
                     CREATE TABLE IF NOT EXISTS expiry_slots(pg TEXT PRIMARY KEY, snapshot INTEGER NOT NULL);
                     CREATE TABLE IF NOT EXISTS codes(
                         cis TEXT PRIMARY KEY, pg TEXT, kind TEXT, gtin TEXT, product TEXT, status_ex TEXT,
@@ -24116,6 +24130,108 @@ class ExpiryStore:
         slot = self._slots(con).get(self.scope)
         table = f"saved_{slot}" if slot else "codes"
         return table, f"expiry_meta_{self.scope}"
+
+    EXPIRED_SQL = "expiration > '' AND expiration < :t AND length(expiration)=10"
+    UNSEEN_SQL = ("NOT EXISTS (SELECT 1 FROM expiry_reviewed AS seen WHERE seen.inn={owner} "
+                  "AND seen.pg=codes.pg AND seen.cis=codes.cis AND seen.expiration=codes.expiration)")
+
+    def prepare_expired(self, pg, today, progress, stop):
+        """Снимок по всей группе. Замена очереди и запись всех частей в одной транзакции."""
+        if pg not in EXPIRY_PGS:
+            raise ValueError("Выберите одну группу.")
+        with self.writer() as con:
+            con.execute("BEGIN IMMEDIATE")
+            _, state = self._source(con)
+            meta = dict(con.execute(f"SELECT key,value FROM {state}"))
+            if self._groups(meta) != [pg]:
+                raise ValueError("Список изменился. Откройте нужную группу заново.")
+            rid = os.urandom(16).hex()
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+            rows = con.execute("SELECT cis FROM codes WHERE pg=:pg AND kind='U' AND "
+                               + self.EXPIRED_SQL + " AND " + self.ACTIVE_SQL + " AND " + self.SHIP_SQL
+                               + " ORDER BY expiration,rowid", dict(pg=pg,t=today.isoformat()))
+            total = part = 0
+            while not stop.is_set():
+                chunk = rows.fetchmany(WD_EXPIRED_BATCH)
+                if not chunk:
+                    break
+                codes = [row[0] for row in chunk]
+                if not part:
+                    con.execute("DELETE FROM expiry_withdraw_queue WHERE pg=?", (pg,))
+                part += 1
+                con.execute("INSERT INTO expiry_withdraw_queue VALUES (?,?,?,?,?,?,?,?)",
+                            (pg,part,f"{rid}-{part}",meta.get("inn") or "",stamp,today.isoformat(),
+                             len(codes),json.dumps(codes,ensure_ascii=False)))
+                total += len(codes)
+                progress(-1,f"Подготовлено к проверке {total:,} шт. · частей {part}".replace(",", " "))
+            if stop.is_set():
+                raise ChzError("Подготовка остановлена. Прежняя очередь сохранена.")
+            con.commit()
+            return total
+
+    def expired_parts(self, pg):
+        with closing(self.connect()) as con:
+            return con.execute("SELECT part,ref,inn,created,cutoff,amount FROM expiry_withdraw_queue "
+                               "WHERE pg=? ORDER BY part", (pg,)).fetchall()
+
+    def expired_codes(self, pg, part, ref):
+        with closing(self.connect()) as con:
+            row = con.execute("SELECT payload FROM expiry_withdraw_queue WHERE pg=? AND part=? AND ref=?",
+                              (pg,part,ref)).fetchone()
+        if not row:
+            raise ValueError("Очередь изменилась. Откройте её заново.")
+        codes = json.loads(row[0])
+        if not codes or len(codes)>WD_EXPIRED_BATCH or wd_parse_codes("\n".join(codes)) != codes:
+            raise ValueError("В части есть повреждённые коды. Проверьте выгрузку.")
+        return codes
+
+    def fresh_counts(self, today, hide_ship=True):
+        """Первый запуск по группе запоминает прежнюю просрочку. Вчерашний срок уже истёк."""
+        result = {}
+        with closing(self.connect()) as con:
+            con.execute("BEGIN IMMEDIATE")
+            sources = self._slots(con)
+            active = dict(con.execute("SELECT key,value FROM main.meta"))
+            sources.update({pg: 0 for pg in self._groups(active)})
+            for pg, n in sources.items():
+                table = f"saved_{n}" if n else "codes"
+                meta = dict(con.execute(f"SELECT key,value FROM expiry_meta_{pg}")) if n else active
+                inn = meta.get("inn") or ""
+                condition = "pg=:pg AND kind='U' AND " + self.ACTIVE_SQL + " AND " + self.EXPIRED_SQL
+                params = dict(inn=inn,pg=pg,t=(today-timedelta(days=1)).isoformat())
+                if con.execute("INSERT OR IGNORE INTO expiry_tracking VALUES (?,?)",(inn,pg)).rowcount:
+                    con.execute("INSERT OR IGNORE INTO expiry_reviewed "
+                                f"SELECT :inn,pg,cis,expiration FROM main.{table} AS codes WHERE "+condition,params)
+                params["t"] = today.isoformat()
+                if hide_ship:
+                    condition += " AND " + self.SHIP_SQL
+                condition += " AND " + self.UNSEEN_SQL.format(owner=":inn")
+                result[pg] = con.execute(f"SELECT COUNT(*) FROM main.{table} AS codes WHERE "+condition,
+                                         params).fetchone()[0]
+            con.commit()
+        return result
+
+    def _owner_sql(self):
+        table = f"expiry_meta_{self.scope}" if self.scope else "meta"
+        return f"COALESCE((SELECT value FROM {table} WHERE key='inn'),'')"
+
+    def review_fresh(self, f, expected):
+        """Отмечаем тот же отбор, который показывают таблица и Excel, включая все страницы."""
+        if f["show"] != "fresh" or not expected:
+            raise ValueError("Откройте новую просрочку.")
+        period, extra = self._where("fresh", f["date_from"], f["date_to"], f["needle"],
+                                    f["hide_ship"], f["exp_filter"], f["unit"])
+        params = dict(t=f["bounds"][0],df=f["date_from"],dt=f["date_to"],n=f["needle"].lower(),
+                      ea=f["exp_filter"][1],eb=f["exp_filter"][2],uk=f["unit"])
+        with self.writer() as con:
+            con.execute("BEGIN IMMEDIATE")
+            inserted = con.execute("INSERT OR IGNORE INTO expiry_reviewed "
+                         f"SELECT {self._owner_sql()},pg,cis,expiration FROM codes WHERE "
+                         + " AND ".join([period]+extra), params).rowcount
+            if inserted != expected:
+                raise ValueError("Список изменился. Обновите отбор и повторите.")
+            con.commit()
+        self._page_counts = None
 
     def group_summary(self, bounds, hide_ship, progress, stop=None):
         result = {}
@@ -24403,7 +24519,11 @@ class ExpiryStore:
             cond.append("introduced >= :df")
         if date_to:
             cond.append("introduced != '' AND introduced <= :dt")
-        if show == "attention":
+        if show in ("fresh","expired"):
+            extra.append(self.EXPIRED_SQL)
+            if show=="fresh":
+                extra.extend(["kind='U'", self.UNSEEN_SQL.format(owner=self._owner_sql())])
+        elif show == "attention":
             extra.append("expiration != '' AND expiration < :y")
         elif show == "red":
             extra.append("expiration != '' AND expiration < :r")
@@ -25756,6 +25876,7 @@ class ExpiryTab(ttk.Frame):
         self._next_cursor = None
         self._loading_page = False
         self._build()
+        self.update_fresh()
         self.after(1200, self._load_cache)
         self.after(1500, self._draft_hint)
         self.after(self.TICK_MS, self._tick)
@@ -25808,6 +25929,10 @@ class ExpiryTab(ttk.Frame):
             spin.bind("<Return>", lambda e: self.refill())
             spin.bind("<FocusOut>", lambda e: self.refill())
         ttk.Label(opts, text="мес.").pack(side="left", padx=(4, 0))
+        self.btn_expired = ttk.Button(opts,text="Всю просрочку на вывод…",command=self.prepare_withdrawal)
+        self.btn_expired.pack(side="left",padx=14)
+        Tooltip(self.btn_expired, lambda:"Все страницы группы, включая просмотренные коды. "
+                "Только просроченные штуки без отгрузки. Отправка отдельно после проверки.")
 
         ship = ttk.Frame(self, padding=(10, 0, 10, 2))
         ship.pack(fill="x")
@@ -25823,7 +25948,7 @@ class ExpiryTab(ttk.Frame):
         ttk.Button(ship, text="×", width=3, command=lambda: (self.exp_var.set(""), self.refill())).pack(
             side="left", padx=(2, 0))
         ttk.Checkbutton(ship, text="не считать коды в отгрузке (отгружены / в движении по УПД, покупатель ещё не принял)",
-                        variable=self.ship_var, command=self.refill).pack(side="left", padx=(18, 0))
+                        variable=self.ship_var, command=self.ship_changed).pack(side="left", padx=(18, 0))
 
         flt = ttk.Frame(self, padding=(10, 2, 10, 0))
         flt.pack(fill="x")
@@ -25875,6 +26000,13 @@ class ExpiryTab(ttk.Frame):
         group_bar.pack(fill="x")
         self.btn_groups = ttk.Button(group_bar, text="Группы и сводка…", command=self.show_groups)
         self.btn_groups.pack(side="left", padx=10)
+        self.btn_fresh = ttk.Button(group_bar, text="Новая просрочка…", command=lambda:self.show_groups(True))
+        self.btn_fresh.pack(side="left", padx=(0,6))
+        self.btn_seen = ttk.Button(group_bar, text="Отметить просмотренными", command=self.mark_seen)
+        self.btn_seen.pack(side="left")
+        self.btn_seen.configure(state="disabled")
+        Tooltip(self.btn_fresh, lambda: "Непросмотренные просроченные штуки по всем сохранённым группам. "
+                "При первой проверке группы учитывается только вчерашний срок. Данные локальные.")
         self.lbl_groups = ttk.Label(group_bar, text="Товарная группа не выбрана.", style="Muted.TLabel",
                                     padding=(10, 0, 10, 2))
         self.lbl_groups.pack(side="left", fill="x", expand=True)
@@ -25980,11 +26112,36 @@ class ExpiryTab(ttk.Frame):
         self.lbl_summary.configure(text="Загружаю выбранный список…")
         self.refill()
 
-    def show_groups(self):
+    def update_fresh(self):
+        count = sum(self.app.fresh_totals.values())
+        self.btn_fresh.configure(text=f"Новая просрочка · {count:,}".replace(",", " "),
+                                 style="Danger.TButton" if count else "TButton")
+        self.btn_seen.configure(state="normal" if not self.busy and not self._loading_page
+                 and self.matched and self._page_filters and self._page_filters["show"]=="fresh" else "disabled")
+
+    def mark_seen(self):
+        f = self._filters()
+        if self.busy or self._loading_page or not self.matched or f!=self._page_filters or f["show"]!="fresh":
+            self.status.configure(text="Примените отбор новой просрочки.")
+            return
+        store, count = self.store, self.matched
+        if not messagebox.askyesno("Новая просрочка",
+                f"Отметить просмотренными {count} шт. на всех страницах текущего отбора?\n"
+                "Они останутся в «Вся просрочка». Отметка только на этом компьютере. Списания не будет.",
+                parent=self.root):
+            return
+        def finish(error=None):
+            self._set_busy(False)
+            self.refill()
+            self.status.configure(text=str(error) if error else f"Просмотрено {count} шт. Статусы ЧЗ не менялись.")
+        self._set_busy(True)
+        BackgroundTask(self, lambda _:store.review_fresh(f,count), finish, finish)
+
+    def show_groups(self, fresh=False):
         if self.busy:
             return
         win = tk.Toplevel(self.root)
-        win.title("Сохранённые остатки на этом компьютере")
+        win.title("Новая просрочка · по сохранённым данным" if fresh else "Сохранённые остатки на этом компьютере")
         win.transient(self.root)
         frame = ttk.Frame(win, padding=12)
         frame.pack(fill="both", expand=True)
@@ -25994,7 +26151,7 @@ class ExpiryTab(ttk.Frame):
                   f"(< {filters['red']} и < {filters['yellow']} мес.).").pack(anchor="w", pady=6)
         tf, tree = _make_tree(frame, self.app, [
             ("pg","Группа",245,"w"), ("date","Загружено",125,"w"), ("units","Штук",88,"e"),
-            ("expired","Истёк",76,"e"), ("red","Красные",80,"e"), ("yellow","Жёлтые",80,"e"),
+            ("fresh","Новых",72,"e"), ("expired","Истёк",76,"e"), ("red","Красные",80,"e"), ("yellow","Жёлтые",80,"e"),
             ("ok","В норме",80,"e"), ("none","Без срока",84,"e")], stretch_key="pg", height=5)
         tf.pack(fill="both", expand=True)
         names = dict(CHZ_PRODUCT_GROUPS)
@@ -26002,7 +26159,7 @@ class ExpiryTab(ttk.Frame):
         note.pack(anchor="w", pady=8)
         bar = ttk.Frame(frame)
         bar.pack(fill="x")
-        def select(event=None):
+        def select(event=None, only_new=fresh):
             selected = tree.selection()
             if not selected or selected[0] not in EXPIRY_PGS or self.busy:
                 return
@@ -26010,8 +26167,9 @@ class ExpiryTab(ttk.Frame):
                 target = self._base.group_store(selected[0])
                 self.find_var.set("")
                 self.exp_var.set("")
-                self.show_var.set(EXPIRY_SHOW[0][1])
-                self.unit_var.set(EXPIRY_KINDS[0][1])
+                self.show_var.set(dict(EXPIRY_SHOW)["fresh" if only_new else "all"])
+                self.unit_var.set(dict(EXPIRY_KINDS)["U" if only_new else "all"])
+                self.codes_nb.select(0)
                 self.period_var.set(dict(EXPIRY_PERIODS)["all"])
                 self._period_changed(False)
                 self._select_store(target)
@@ -26023,7 +26181,9 @@ class ExpiryTab(ttk.Frame):
         tree.configure(selectmode="browse")
         tree.bind("<Double-1>", select)
         tree.bind("<Return>", select)
-        ttk.Button(bar, text="Открыть группу", command=select, style="Accent.TButton").pack(side="left")
+        ttk.Button(bar, text="Показать новую просрочку", command=lambda:select(only_new=True),
+                   style="Accent.TButton").pack(side="left")
+        ttk.Button(bar, text="Открыть всю группу", command=lambda:select(only_new=False)).pack(side="left", padx=6)
         ttk.Button(bar, text="Закрыть", command=win.destroy).pack(side="right")
         win.bind("<Escape>", lambda e: win.destroy())
         stop = threading.Event()
@@ -26043,7 +26203,8 @@ class ExpiryTab(ttk.Frame):
             total = Counter()
             owners = set()
             def put(key, name, stamp, counts):
-                nums = [sum(counts.values())] + [counts[k] for k in ("expired","red","yellow","ok","none")]
+                new = self.app.fresh_totals
+                nums = [sum(counts.values()), sum(new.values()) if key=="total" else new.get(key,0)] + [counts[k] for k in ("expired","red","yellow","ok","none")]
                 values = [name, stamp] + [f"{n:,}".replace(",", " ") for n in nums]
                 if tree.exists(key):
                     tree.item(key, values=values)
@@ -26066,10 +26227,16 @@ class ExpiryTab(ttk.Frame):
                 return
             if isinstance(text, tuple):
                 for key in text:
-                    tree.insert("", "end", iid=key, values=(names[key], "Подсчёт…"))
+                    tree.insert("", "end", iid=key, values=(names[key], "Подсчёт…", "", self.app.fresh_totals.get(key,"…")))
+                    if fresh and self.app.fresh_totals.get(key) and not tree.selection():
+                        tree.selection_set(key)
             else:
                 note.configure(text=text)
         BackgroundTask(self, work, done, lambda exc: message(0, _short(str(exc), 160)), message)
+
+    def ship_changed(self):
+        self.app.scan_expiry()
+        self.refill()
 
     def _groups_caption(self) -> str:
         """Короткая подпись над таблицей: какие товарные группы сейчас в списке."""
@@ -26204,7 +26371,12 @@ class ExpiryTab(ttk.Frame):
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
         self._cancel_stage_clock()
+        self.btn_expired.configure(state="disabled" if busy else "normal")
         self.btn_groups.configure(state="disabled" if busy else "normal")
+        self.btn_fresh.configure(state="disabled" if busy else "normal")
+        if not busy:
+            self.app.scan_expiry()
+        self.update_fresh()
         self._page_controls()
         self.btn_run.configure(state="disabled" if busy else "normal")
         self.btn_status.configure(state="disabled" if busy else "normal")
@@ -26539,6 +26711,7 @@ class ExpiryTab(ttk.Frame):
 
         cursor = self._next_cursor if page == self._page + 1 and f == self._page_filters else None
         self._loading_page = True
+        self.update_fresh()
         self._page_controls()
 
         store = self.store
@@ -26660,7 +26833,7 @@ class ExpiryTab(ttk.Frame):
         text += f"  Источник: {src} {self._when(meta.get('refreshed', ''))}."
         self.lbl_summary.configure(text=text)
         self.lbl_groups.configure(text=self._groups_caption())
-        self.app.set_badge(self, q["badge"])        # по всему балансу, без отбора окна
+        self.update_fresh()
 
     def _show_stock(self, rows: List[Dict[str, Any]], written: Dict[Tuple[str, str], Dict[str, Any]],
                     pgs: Sequence[str], needle: str) -> None:
@@ -26943,6 +27116,44 @@ class ExpiryTab(ttk.Frame):
             if len(known) > 1 else ""
         return main, mixed
 
+    def prepare_withdrawal(self):
+        if self.busy:
+            return
+        groups = self._listed_pgs()
+        if len(groups)!=1 or groups[0] not in EXPIRY_PGS:
+            self.status.configure(text="Откройте одну группу через «Группы и сводка…».")
+            self.show_groups()
+            return
+        pg, store = groups[0], self.store
+        wd = self.app.ensure_tab("withdraw")
+        if wd.busy:
+            self.status.configure(text="Дождитесь завершения операции вывода.")
+            return
+        today = datetime.now().date()
+        if not messagebox.askyesno("Подготовить просрочку",
+                f"«{dict(CHZ_PRODUCT_GROUPS)[pg]}» · список от {self._when(self.meta.get('refreshed',''))}.\n"
+                f"Подготовить все штуки со сроком раньше {today:%d.%m.%Y} без отгрузки?\n\n"
+                "Берутся все страницы группы, независимо от поиска, выделения и фильтров. "
+                "Короба и упаковки целиком не добавляются. Вложенные штуки берутся по своим срокам.\n\n"
+                "Новая очередь по 200 000 штук заменит предыдущую для этой группы. Продолжить старую можно через "
+                "«Вывод из оборота» → «Очередь просрочки…». Ничего не отправится.",parent=self.root):
+            return
+        self.stop_flag.clear()
+        self._set_busy(True)
+        def done(total):
+            self._set_busy(False)
+            if not total:
+                self.status.configure(text="Подходящих просроченных штук нет. Очередь не изменена.")
+                return
+            self.status.configure(text=f"Подготовлено {total} шт. Очередь сохранена на этом компьютере.")
+            if not wd.busy:
+                wd.open_expired(pg,first=True)
+        def failed(exc):
+            self._set_busy(False)
+            self.status.configure(text=f"Очередь не изменена. {_short(str(exc),250)}")
+        BackgroundTask(self,lambda progress:store.prepare_expired(pg,today,progress,self.stop_flag),
+                       done,failed,self._on_progress)
+
     def to_withdraw(self):
         """Выделенные коды (или все по отбору) → страница «Вывод из оборота» вместе с отбором."""
         if self.busy or self._loading_page:
@@ -27129,11 +27340,17 @@ class WdCriteria:
     show: str = "all"
     exp_filter: Tuple[str, str, str] = ("", "", "")
     hide_ship: bool = False
+    batch_ref: str = ""
+    batch_pg: str = ""
+    batch_inn: str = ""
+    batch_codes: tuple = field(default_factory=tuple,repr=False)
 
     def mismatch(self, expiration: str, status_ex: str) -> str:
         """Пусто — код подходит под отбор; иначе — чем не подходит."""
         level = expiry_level_fast(expiration, self.bounds)
         when = _ru_date(expiration) or "не указан"
+        if self.show in ("expired","fresh") and level != "expired":
+            return f"срок в ЧЗ {when} — просрочка не подтверждена"
         if self.show == "attention" and level not in ("expired", "red", "yellow"):
             return f"срок в ЧЗ {when} — не красный и не жёлтый"
         if self.show == "red" and level not in ("expired", "red"):
@@ -27225,10 +27442,21 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
     до конца срока не больше 3 месяцев; для упаковок, коробов и паллет — сколько штук выбудет и не входит
     ли в них другой код из списка."""
     say = progress or (lambda frac, text: None)
+    if criteria and criteria.batch_ref:
+        if criteria.batch_pg != pg or tuple(raw_codes) != criteria.batch_codes:
+            raise ChzError("Изменены группа или коды. Откройте часть из очереди заново.")
+        if not client.inn or (criteria.batch_inn and criteria.batch_inn != client.inn):
+            raise ChzError("Проверьте ИНН. Очередь относится к другой организации.")
+        _wd_guard_batch(pg,criteria.batch_ref)
     res = WdCheck(inn=client.inn, criteria=criteria, pg=pg)
     seen: Dict[str, int] = {}
     inputs: List[str] = []
-    for raw in raw_codes:
+    for index, raw in enumerate(raw_codes):
+        if index % WD_CHECK_CHUNK == 0:
+            if stop is not None and stop.is_set():
+                res.stopped = True
+                return res
+            say(0.0, f"Разбираю список · {index} из {len(raw_codes)}…")
         chk = check_code(raw, fix_layout=False, prefer_ki=True)
         cands = chz_candidates(chk)
         if not cands and not re.fullmatch(r"[\x20-\x7e]{8,}", raw.strip()):
@@ -27240,8 +27468,11 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
             continue
         seen[key] = len(inputs)
         inputs.append(raw.strip())
+    del seen
     total = len(inputs)
     infos: Dict[str, ChzInfo] = {}
+    groups_ok = {pg} if pg else set(EXPIRY_PGS)
+    pg_name = dict(CHZ_PRODUCT_GROUPS).get(pg, pg)
     for start in range(0, total, WD_CHECK_CHUNK):
         if stop is not None and stop.is_set():
             res.stopped = True
@@ -27249,57 +27480,65 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
         chunk = inputs[start:start + WD_CHECK_CHUNK]
         say(start / max(1, total), f"Проверяю коды в Честном знаке: {start} из {total}…")
         got = chz_lookup_raw(client, chunk, None, stop, prefer_ki=True)
-        for code, info in got.items():
+        if stop is not None and stop.is_set():
+            res.stopped = True
+            return res
+        for info in got.values():
             info.raw = {"pg": _record_pg(info.raw), "type": _package_type(info.raw),
                         "exp": _expiry_date((info.raw.get("cisInfo") or info.raw).get("expirationDate")
                                             if isinstance(info.raw, dict) else "")}
-            infos[code] = info
+        for raw in chunk:
+            info = got.get(raw)
+            item = WdItem(source=raw)
+            res.items.append(item)
+            if info is None or not info.found:
+                extra = info.error if info is not None and info.error and "Честн" not in info.error else ""
+                item.verdict = "нет в Честном знаке" + (f" ({extra})" if extra else "")
+                if info is not None and _ambiguous_93(info.requested):
+                    item.verdict += ". " + _KI_93_HINT
+                continue
+            if _ambiguous_93(info.requested) and info.cis and info.cis != info.requested:
+                item.verdict = "В ответе ЧЗ другой КИ — проверьте исходный код"
+                continue
+            meta = info.raw
+            item.cis, item.pg, item.kind = info.cis or info.requested, meta.get("pg", ""), meta.get("type", "")
+            if criteria and criteria.batch_ref and item.kind=="LEVEL0":
+                item.kind = "UNIT"
+            item.status, item.status_ex, item.owner = info.status, info.status_ex, info.owner_inn
+            item.gtin, item.product, item.expiration = info.gtin, info.product, meta.get("exp", "") or info.expiration
+            if item.kind == "UNIT":
+                item.units = 1
+            elif item.kind in ("GROUP", "LEVEL1"):
+                item.units = len(info.child_codes) or int(info.children or 0)
+            if client.inn and info.owner_inn and info.owner_inn != client.inn:
+                item.verdict = f"владелец другой (ИНН {info.owner_inn})"
+            elif info.status != "INTRODUCED":
+                item.verdict = f"статус «{info.status_ru}» — не в обороте"
+            elif info.status_ex in EXPIRY_SHIP_STATES:
+                item.verdict = f"в отгрузке ({info.status_ex_ru}) — сначала дождитесь приёмки или отмены УПД"
+            elif info.status_ex and info.status_ex != "EMPTY":
+                item.verdict = (f"доп. статус «{info.status_ex_ru or info.status_ex}» — в документ не идёт")
+            elif item.pg and item.pg not in groups_ok:
+                item.verdict = (f"товарная группа «{dict(CHZ_PRODUCT_GROUPS).get(item.pg, item.pg)}» — "
+                                + (f"в операции выбрана «{pg_name}»" if pg else "не наша"))
+            elif not item.pg:
+                item.verdict = "Честный знак не назвал товарную группу"
+            elif criteria and criteria.batch_ref and (item.kind not in ("UNIT","LEVEL0") or info.child_codes
+                    or item.cis != raw or info.owner_inn != client.inn):
+                item.verdict = "ЧЗ не подтвердил точный код, владельца или вид «штука»"
+            elif criteria is not None and criteria.mismatch(item.expiration, info.status_ex):
+                item.verdict = "не подходит под отбор: " + criteria.mismatch(item.expiration, info.status_ex)
+            elif (shelf := wd_shelf_too_long(item.expiration)):
+                item.verdict = shelf
+            else:
+                item.ok = True
+                item.verdict = "пойдёт в документ"
+            if item.ok and item.kind not in ("UNIT", "GROUP", "LEVEL1"):
+                item.units = -1                    # короб/паллета: посчитаем по вложениям ниже
+            if item.ok and item.kind != "UNIT":
+                infos[raw] = info
+        del got
     say(1.0, "Сверяю результаты…")
-    groups_ok = {pg} if pg else set(EXPIRY_PGS)
-    pg_name = dict(CHZ_PRODUCT_GROUPS).get(pg, pg)
-    for raw in inputs:
-        info = infos.get(raw)
-        item = WdItem(source=raw)
-        res.items.append(item)
-        if info is None or not info.found:
-            extra = info.error if info is not None and info.error and "Честн" not in info.error else ""
-            item.verdict = "нет в Честном знаке" + (f" ({extra})" if extra else "")
-            if info is not None and _ambiguous_93(info.requested):
-                item.verdict += ". " + _KI_93_HINT
-            continue
-        if _ambiguous_93(info.requested) and info.cis and info.cis != info.requested:
-            item.verdict = "В ответе ЧЗ другой КИ — проверьте исходный код"
-            continue
-        meta = info.raw
-        item.cis, item.pg, item.kind = info.cis or info.requested, meta.get("pg", ""), meta.get("type", "")
-        item.status, item.status_ex, item.owner = info.status, info.status_ex, info.owner_inn
-        item.gtin, item.product, item.expiration = info.gtin, info.product, meta.get("exp", "") or info.expiration
-        if item.kind == "UNIT":
-            item.units = 1
-        elif item.kind in ("GROUP", "LEVEL1"):
-            item.units = len(info.child_codes) or int(info.children or 0)
-        if client.inn and info.owner_inn and info.owner_inn != client.inn:
-            item.verdict = f"владелец другой (ИНН {info.owner_inn})"
-        elif info.status != "INTRODUCED":
-            item.verdict = f"статус «{info.status_ru}» — не в обороте"
-        elif info.status_ex in EXPIRY_SHIP_STATES:
-            item.verdict = f"в отгрузке ({info.status_ex_ru}) — сначала дождитесь приёмки или отмены УПД"
-        elif info.status_ex and info.status_ex != "EMPTY":
-            item.verdict = (f"доп. статус «{info.status_ex_ru or info.status_ex}» — в документ не идёт")
-        elif item.pg and item.pg not in groups_ok:
-            item.verdict = (f"товарная группа «{dict(CHZ_PRODUCT_GROUPS).get(item.pg, item.pg)}» — "
-                            + (f"в операции выбрана «{pg_name}»" if pg else "не наша"))
-        elif not item.pg:
-            item.verdict = "Честный знак не назвал товарную группу"
-        elif criteria is not None and criteria.mismatch(item.expiration, info.status_ex):
-            item.verdict = "не подходит под отбор: " + criteria.mismatch(item.expiration, info.status_ex)
-        elif (shelf := wd_shelf_too_long(item.expiration)):
-            item.verdict = shelf
-        else:
-            item.ok = True
-            item.verdict = "пойдёт в документ"
-        if item.ok and item.kind not in ("UNIT", "GROUP", "LEVEL1"):
-            item.units = -1                    # короб/паллета: посчитаем по вложениям ниже
     # коробы и паллеты: вложения (сколько штук выбудет; какие коды списка уже внутри)
     inside_of: Dict[str, str] = {}           # псевдоним кода → код из списка, внутри которого он лежит
     for item in res.items:
@@ -27557,6 +27796,17 @@ def wd_journal(limit: int = 300, pg: str = "") -> List[Dict[str, Any]]:
     if pg:
         rows = [r for r in rows if str(r.get("pg") or "") == pg]
     return rows[:limit]
+
+
+def _wd_batch_history(pg):
+    return {r["batch_ref"]:r for r in reversed(wd_journal(sys.maxsize,pg))
+            if r.get("batch_ref") and r.get("doc_id")}
+
+
+def _wd_guard_batch(pg, ref):
+    row = _wd_batch_history(pg).get(ref)
+    if row and row.get("status") not in ("CHECKED_NOT_OK","PROCESSING_ERROR","PARSE_ERROR"):
+        raise ChzError(f"Часть уже отправлена в документе №{row.get('number')}. Проверьте журнал ЧЗ.")
 
 
 def wd_file_slug(pg: str) -> str:
@@ -28278,6 +28528,10 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
                     _check_send_stop(stop)
                     log_event("withdrawal_positions_unavailable",error=type(exc).__name__)
                     summary = dict(codes=len(packet["items"]),units="—",partial=True)
+                try:
+                    _wd_store_pdf_codes(dict(doc_id=doc_id,inn=inn),packet["items"])
+                except OSError as exc:
+                    log_event("withdrawal_pdf_codes_error",error=type(exc).__name__)
                 history["statements"][doc_id] = summary
                 return True
         if need_reason:
@@ -28456,6 +28710,10 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
         codes = [it.cis for it in items if it.ok and it.cis]   # вычеркнутые в документ не попадают
         try:
             _check_send_stop(stop)
+            if check.criteria and check.criteria.batch_ref:
+                _wd_guard_batch(pg,check.criteria.batch_ref)
+                if client.inn != check.inn or any(not it.expiration or it.expiration >= p.action_date for it in items):
+                    raise ChzError("Проверьте организацию и дату вывода. На эту дату срок каждой штуки должен истечь.")
             say(-1.0, f"«{name}»: сверяю номер с Честным знаком…")
             try:
                 reserved = set()
@@ -28497,6 +28755,13 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
                    "reason": p.reason, "doc_name": p.doc_name, "action_date": p.action_date,
                    "sent_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "status": "SENT",
                    "positions": wd_positions(items)}
+            if check.criteria and check.criteria.batch_ref:
+                rec["batch_ref"] = check.criteria.batch_ref
+                rec["batch_size"] = len(check.criteria.batch_codes)
+            try:
+                _wd_store_pdf_codes(rec, codes)
+            except Exception as exc:
+                log_event("withdrawal_pdf_codes_error", error=type(exc).__name__)
             boxes = _wd_boxes(items)
             if boxes:
                 try:
@@ -28626,15 +28891,89 @@ def wd_statement_view(rec: Dict[str, Any]) -> Dict[str, Any]:
     return {"rows": rows, "packs": packs, "units": units, "codes": codes_n, "has_lines": bool(rows)}
 
 
+def _wd_store_pdf_codes(rec, codes):
+    # Отдельно от журнала, чтобы не читать миллионы строк при открытии вкладки.
+    path = _wd_snapshot_path(rec["doc_id"]).with_suffix(".codes.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix("." + os.urandom(8).hex() + ".tmp")
+    try:
+        tmp.write_text(json.dumps([rec["inn"],codes],ensure_ascii=False),encoding="utf-8")
+        os.replace(tmp,path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _wd_pdf_codes(rec):
+    if not rec.get("doc_id") or not rec.get("inn"):
+        return []
+    try:
+        inn, codes = json.loads(_wd_snapshot_path(rec["doc_id"]).with_suffix(".codes.json").read_text(encoding="utf-8"))
+        if (inn == rec["inn"] and isinstance(codes,list) and len(codes)==int(rec["codes"])
+                and all(isinstance(code,str) and code for code in codes) and len(set(codes))==len(codes)):
+            return codes
+    except (OSError,ValueError,TypeError,KeyError):
+        pass
+    return []
+
+
+def _wd_pdf_name(reason, date, rows, count, number):
+    def clean(value):
+        return " ".join(re.sub(r'[<>:"/\\|?*\x00-\x1f]'," ",str(value)).split()).strip(". ")
+    names = [clean(r["product"]) or r["gtin"] or "—" for r in rows if not r.get("shared")]
+    prefix = f"{clean(reason)[:42]}, {clean(_ru_date(date[:10]))}, "
+    suffix = f", {count} кодов, №{clean(number)[:16]}.pdf"
+    def fits(name):
+        return len(name.encode("utf-16-le"))<=360 and (os.name=="nt" or len(name.encode("utf-8"))<=245)
+    full = prefix + ", ".join(names) + suffix
+    if names and fits(full):
+        return full
+    short = [re.sub(r"^(?:пивной напиток|пиво|напиток)\s+(?:(?:светлое|темное|тёмное|фильтрованное|пастеризованное)\s+)*",
+                    "",name,flags=re.I) or name for name in names]
+    for width in range(32,5,-1):
+        label = ", ".join(n[:width].rstrip() for n in short)
+        if label and fits(prefix+label+suffix):
+            return prefix+label+suffix
+    label = f"{len(names)} поз." if names else "Вывод из оборота"
+    for n in short:
+        candidate = label + ", " + n[:20].rstrip()
+        if not fits(prefix+candidate+"…"+suffix):
+            break
+        label = candidate
+    return prefix+label+("…" if short else "")+suffix
+
+
+def _wd_pdf_appendix(c, codes, font, bold, left, right, top, bottom, heading):
+    # На одной строке до трёх кодов. Спецсимволы серийных номеров сохраняются.
+    width = (right-left)/3
+    per_page = 3 * (int((top-22-bottom-10)//10)+1)
+    y = bottom
+    col = 0
+    for i,code in enumerate(codes):
+        if not col and y < bottom+10:
+            c.showPage()
+            c.setFont(bold,10)
+            c.drawString(left,top,heading[:65])
+            c.setFont(font,9)
+            c.drawRightString(right,top,f"Коды {i+1}–{min(i+per_page,len(codes))} из {len(codes)}")
+            y = top-22
+        size = min(7.5,(width-6)/max(1,c.stringWidth(code,font,1)))
+        c.setFont(font,size)
+        c.drawString(left+col*width,y,code)
+        col = (col+1)%3
+        if not col:
+            y -= 10
+
+
 def _write_positions_pdf(path: str, title: str, intro: str, rows: List[Dict[str, Any]],
-                         packs: int, units: int, codes_n: int, note: str = "") -> None:
+                         packs: int, units: int, codes_n: int, note: str = "", code_list=(), heading="") -> None:
     """Лист A4: шапка и таблица товар / GTIN / упаковки / штуки / коды."""
     from reportlab.lib.pagesizes import A4
     from reportlab.pdfgen import canvas
     font, bold = label_fonts()
     page_w, page_h = A4
     c = canvas.Canvas(path, pagesize=A4)
-    c.setTitle(title)
+    products = ", ".join(r["product"] for r in rows if not r.get("shared"))
+    c.setTitle(", ".join(filter(None,[heading or title,products,f"{codes_n} кодов"])))
     c.setCreator(f"{APP_TITLE} {APP_VERSION}")
     left, right, bottom = 36, page_w - 36, 42
     gtin_w, num_w = 96, 58
@@ -28714,6 +29053,8 @@ def _write_positions_pdf(path: str, title: str, intro: str, rows: List[Dict[str,
     y -= 6
     c.setFont(bold, 11)
     c.drawString(left, y, f"Итого: упаковок {packs}, КИТУ {boxes}, штук {units}.")
+    if code_list:
+        _wd_pdf_appendix(c,code_list,font,bold,left,right,page_h-46,bottom,heading)
     c.save()
 
 
@@ -28726,7 +29067,9 @@ def write_withdrawal_positions_pdf(path: str, check: WdCheck, p: WdParams) -> No
         path, "Позиции к выводу из оборота",
         f"{head}Причина: {_wd_reason_text(p)}. Дата вывода: {_ru_date(p.action_date)}. "
         f"Документ «{p.doc_name}» №{p.number} от {_ru_date(p.doc_date)}.",
-        rows, sum(r["packs"] for r in rows), sum(r["units"] for r in rows), sum(r["codes"] for r in rows))
+        rows, sum(r["packs"] for r in rows), sum(r["units"] for r in rows), sum(r["codes"] for r in rows),
+        code_list=[it.cis for it in check.items if it.ok and it.cis],
+        heading=f"{_wd_reason_text(p)}, {_ru_date(p.action_date)}, №{p.number}")
 
 
 def write_withdrawal_statement_pdf(path: str, rec: Dict[str, Any]) -> None:
@@ -28750,8 +29093,12 @@ def write_withdrawal_statement_pdf(path: str, rec: Dict[str, Any]) -> None:
     elif not view["has_lines"]:
         note = ("Список товаров в этом документе не сохранился: его отправляли версией, которая ещё "
                 "не записывала позиции. Ниже — только общий итог по кодам и штукам.")
+    codes = _wd_pdf_codes(rec)
+    if not codes:
+        note += " Перечень кодов недоступен. В приложении нет данных по отдельным кодам."
     _write_positions_pdf(path, "Выписка по выводу из оборота", f"{intro} {extra}",
-                         view["rows"], view["packs"], view["units"], view["codes"], note)
+                         view["rows"], view["packs"], view["units"], view["codes"], note, codes,
+                         f"{reason}, {when or (rec.get('sent_at') or '')[:10]}, №{number}")
 
 
 class WithdrawTab(ttk.Frame):
@@ -28889,6 +29236,7 @@ class WithdrawTab(ttk.Frame):
         self.btn_stop.pack(side="left")
         ttk.Button(bar, text="Сверку — в Excel…", command=self.save_check).pack(side="left", padx=6)
         ttk.Button(bar, text="Состав упаковок…", command=self.show_boxes).pack(side="left")
+        ttk.Button(bar, text="Очередь просрочки…", command=self.open_expired).pack(side="left",padx=6)
         self.progress = ttk.Progressbar(bar, mode="determinate", length=px(160), maximum=1000)
         self.progress.pack(side="right")
 
@@ -29209,6 +29557,73 @@ class WithdrawTab(ttk.Frame):
 
         BackgroundTask(self, work, done, failed, lambda f, t: self.status.configure(text=t))
 
+    def open_expired(self,pg=None,first=False):
+        if self.busy:
+            return
+        pg = pg or self._pg()
+        store = ExpiryStore(EXPIRY_CACHE_FILE)
+        parts = store.expired_parts(pg)
+        if not parts:
+            self.status.configure(text="Для группы нет очереди. Нажмите «Всю просрочку на вывод…» в сроках годности.")
+            return
+        history = _wd_batch_history(pg)
+        total = sum(row[5] for row in parts)
+        def take(index):
+            part,ref,inn,stamp,cutoff,n = parts[index]
+            try:
+                _wd_guard_batch(pg,ref)
+                codes = store.expired_codes(pg,part,ref)
+            except (ValueError,ChzError) as exc:
+                show_error(APP_TITLE,str(exc),parent=self.root)
+                return
+            if self._codes() and not messagebox.askyesno("Очередь просрочки",
+                    "Заменить текущий список на вывод выбранной частью?",parent=self.root):
+                return
+            title = f"просрочка · часть {part} из {len(parts)} · {n} из {total} шт. · очередь от {stamp}"
+            criteria = WdCriteria(title,(cutoff,cutoff,cutoff),"expired",hide_ship=True,
+                                  batch_ref=ref,batch_pg=pg,batch_inn=inn,batch_codes=tuple(codes))
+            self.receive(codes,criteria,pg)
+            self.ptree.delete(*self.ptree.get_children())
+            self.lbl_positions.configure(text="")
+            self.nb.select(0)
+            self.refresh_journal()
+            self.app.show_page("withdraw")
+            self.status.configure(text=title+". Проверьте причину, склад и дату. Каждая часть отправляется отдельно.")
+        if first:
+            take(0)
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Очередь просрочки")
+        win.transient(self.root)
+        frame = ttk.Frame(win,padding=12)
+        frame.pack(fill="both",expand=True)
+        ttk.Label(frame,text=f"{dict(CHZ_PRODUCT_GROUPS)[pg]} · {parts[0][3]} · всего {total} шт.").pack(anchor="w")
+        tf,tree = _make_tree(frame,self.app,[("part","Часть",70,"e"),("n","В очереди",95,"e"),
+                   ("sent","В документе",105,"e"),("doc","Документ",100,"e"),("state","Статус",270,"w")],stretch_key="state")
+        tf.pack(fill="both",expand=True,pady=8)
+        tree.configure(selectmode="browse")
+        selected = None
+        for i,(part,ref,_,_,_,n) in enumerate(parts):
+            r = history.get(ref,{})
+            state = r.get("status","")
+            label = CHZ_DOC_STATUS_RU.get(state,state or "Нет записи об отправке")
+            if not r and selected is None:
+                selected = str(i)
+            tree.insert("","end",iid=str(i),values=(part,n,r.get("codes","—"),r.get("number","—"),label))
+        if selected is not None:
+            tree.selection_set(selected)
+            tree.see(selected)
+        def choose(event=None):
+            sel = tree.selection()
+            if sel:
+                win.destroy()
+                take(int(sel[0]))
+        ttk.Label(frame,text="Журнал этого компьютера. Отклонённые при проверке коды в документ не входят.").pack(anchor="w")
+        ttk.Button(frame,text="Подготовить выбранную часть",command=choose).pack(side="left",pady=6)
+        ttk.Button(frame,text="Закрыть",command=win.destroy).pack(side="right")
+        tree.bind("<Double-1>",choose)
+        win.grab_set()
+
     def receive(self, codes: Sequence[str], criteria: Optional[WdCriteria] = None, pg: str = "",
                 mixed: str = "") -> None:
         """Коды со страницы «Сроки годности» (с отбором — он перепроверяется по ЧЗ) и их товарная группа."""
@@ -29220,7 +29635,8 @@ class WithdrawTab(ttk.Frame):
         if mixed:
             self.status.configure(text=f"В переданном списке коды нескольких групп ({mixed}): выбрана «"
                                        f"{self.pg_var.get()}», коды остальных групп при проверке отсеются.")
-        self.reason_var.set(dict(WD_REASONS)["UTILIZATION"])
+        if not (criteria and criteria.batch_ref):
+            self.reason_var.set(dict(WD_REASONS)["UTILIZATION"])
         self._reason_changed()
         self.lbl_criteria.configure(text=(f"Коды со страницы «Сроки годности», отбор: {criteria.text}. При проверке "
                                           "каждый код ещё раз сверяется с этим отбором по данным Честного знака."
@@ -29421,8 +29837,13 @@ class WithdrawTab(ttk.Frame):
     def _show_check(self, check: WdCheck) -> None:
         tree = self.tree
         tree.delete(*tree.get_children())
-        order = sorted(range(len(check.items)), key=lambda i: (check.items[i].ok, i))   # проблемные — сверху
-        for n, i in enumerate(order):
+        # Для большой очереди оставляем полную сверку в Excel, в окне сначала отклонённые.
+        size = len(check.items) + len(check.not_codes)
+        preview = check.criteria and check.criteria.batch_ref and size > 4000
+        limit = 4000 if preview else size
+        import itertools
+        order = (i for ok in (False, True) for i,it in enumerate(check.items) if it.ok == ok)
+        for i in itertools.islice(order, max(0,limit-len(check.not_codes))):
             it = check.items[i]
             tag = "ok" if it.ok else ("covered" if it.covered_by else "bad")
             tree.insert("", "end", iid=str(i), tags=(tag,),
@@ -29431,9 +29852,11 @@ class WithdrawTab(ttk.Frame):
                                 CHZ_STATUS_EX_RU.get(it.status_ex, it.status_ex) or "—",
                                 dict(CHZ_PRODUCT_GROUPS).get(it.pg, it.pg) or "—", _ru_date(it.expiration) or "—",
                                 it.product))
-        for raw in check.not_codes:
+        for raw in check.not_codes[:limit]:
             tree.insert("", 0, tags=("bad",), values=("не похоже на код маркировки", raw, "", "", "", "", "", "", ""))
-        self.lbl_summary.configure(text=self._check_summary(check))
+        hint = (f"В окне 4 000 из {size} строк, сначала отклонённые. Полный список — «Сверку — в Excel…».\n"
+                if preview else "")
+        self.lbl_summary.configure(text=hint+self._check_summary(check))
         self._show_positions(check)
         self.nb.select(0)
 
@@ -29644,7 +30067,7 @@ class WithdrawTab(ttk.Frame):
                        lambda exc: show_error(APP_TITLE, f"Не удалось сохранить:\n{exc}", parent=self.root))
 
     def save_positions_file(self, kind: str, params: WdParams, parent=None):
-        """Позиции к списанию — в PDF или Excel, без полного списка кодов."""
+        """Позиции к списанию. В PDF включаются коды документа."""
         if self.check is None or not wd_positions(self.check.items):
             self.status.configure(text="Нет позиций, которые пойдут в документ.")
             return
@@ -29657,7 +30080,8 @@ class WithdrawTab(ttk.Frame):
             if kind == "pdf":
                 path = filedialog.asksaveasfilename(
                     parent=owner, defaultextension=".pdf", filetypes=[("PDF", "*.pdf")],
-                    initialfile=f"позиции_вывода_{wd_file_slug(self.check.pg or self._pg())}_{datetime.now():%Y-%m-%d_%H%M}.pdf",
+                    initialfile=_wd_pdf_name(_wd_reason_text(params),params.action_date,wd_positions(self.check.items),
+                                             sum(1 for it in self.check.items if it.ok and it.cis),params.number),
                     initialdir=self.last_dir or None)
             else:
                 path = filedialog.asksaveasfilename(
@@ -29885,10 +30309,11 @@ class WithdrawTab(ttk.Frame):
             return
         view = wd_statement_view(rec)
         number = re.sub(r"[^\w.-]+", "_", str(rec.get("number") or "бн"), flags=re.U).strip("_") or "бн"
-        sent = str(rec.get("sent_at") or "")[:10].replace("-", "") or datetime.now().strftime("%Y%m%d")
+        sent = str(rec.get("sent_at") or "")[:10].replace(".", "-") or "без даты"
         path = filedialog.asksaveasfilename(
             parent=self.root, defaultextension=".pdf", filetypes=[("PDF", "*.pdf")],
-            initialfile=f"выписка_вывода_{wd_file_slug(str(rec.get('pg') or ''))}_{number}_{sent}.pdf",
+            initialfile=_wd_pdf_name(dict(WD_REASONS).get(rec.get("reason"),rec.get("reason") or "Вывод из оборота"),
+                                     rec.get("action_date") or sent,view["rows"],view["codes"],number),
             initialdir=self.last_dir or None)
         if not path:
             return
@@ -29914,13 +30339,23 @@ class WithdrawTab(ttk.Frame):
                         warning = " Позиции восстановлены по сохранённым вложениям."
                 except Exception as exc:
                     log_event("withdrawal_pdf_contents_error", error=type(exc).__name__)
+            if not _wd_pdf_codes(rec) and rec.get("inn") and rec.get("inn")==self.app.chz.client.inn:
+                def collect(card):
+                    codes = _wd_document_lines(card,rec["doc_id"],rec["inn"]).get("items",[])
+                    if codes and str(len(codes))==str(rec.get("codes")):
+                        _wd_store_pdf_codes(rec,codes)
+                        return True
+                    return False
+                _wd_load_reason(self.app.chz.client,rec["pg"],rec["doc_id"],None,None,None,collect)
+            if not _wd_pdf_codes(rec):
+                warning += " Перечень кодов недоступен."
             write_withdrawal_statement_pdf(path, prepared)
             return warning
 
         def done(warning):
             self.status.configure(text=f"Выписка сохранена → {path}.{warning}")
 
-        if _wd_missing_box_row(rec) is not None and self.app.chz.client.logged_in:
+        if self.app.chz.client.logged_in and rec.get("inn")==self.app.chz.client.inn:
             self.app.chz.run(self, work, done, failed, self._on_progress)
         else:
             BackgroundTask(self, lambda progress: write_withdrawal_statement_pdf(path, rec),
@@ -30563,6 +30998,10 @@ class MainApp:
     def __init__(self, root, dnd=None, initial_files: Optional[List[str]] = None):
         self.root = root
         self.dnd = dnd
+        self.fresh_totals = {}
+        self.fresh_day = None
+        self.fresh_running = self.fresh_again = False
+        self.root.after(1800, self.scan_expiry)
         self.settings = load_settings()
         ui = self.settings.get("ui") if isinstance(self.settings.get("ui"), dict) else {}
         self.ui_scale_mode, self.ui_scale_pct = ui_scale_choice(ui)
@@ -30804,11 +31243,48 @@ class MainApp:
         except Exception:
             pass
 
+    def scan_expiry(self):
+        if self.fresh_running:
+            self.fresh_again = True
+            return
+        today = datetime.now().date()
+        tab = self.tab_if_ready("expiry")
+        if tab and tab.busy:
+            return
+        self.fresh_running = True
+        hide = tab.ship_var.get() if tab else _settings_section(self.settings,"expiry").get("hide_ship",True)
+        def work(progress):
+            if not EXPIRY_CACHE_FILE.exists():
+                return {}
+            return ExpiryStore(EXPIRY_CACHE_FILE).fresh_counts(today, hide)
+        def finish(result):
+            self.fresh_running = False
+            if self.fresh_again:
+                self.fresh_again = False
+                self.scan_expiry()
+                return
+            if isinstance(result,Exception):
+                log_event("expiry_alert_error",error=str(result))
+                return
+            self.fresh_day = today
+            self.fresh_totals = result
+            if "expiry" in self.sidebar.items:
+                self.sidebar.items["expiry"].update_item(badge=sum(result.values()))
+            current = self.tab_if_ready("expiry")
+            if current:
+                current.update_fresh()
+                if not current.busy and (current._day != today.isoformat() or
+                                         current._key(current.show_var,EXPIRY_SHOW)=="fresh"):
+                    current.refill()
+        BackgroundTask(self.root,work,finish,finish)
+
     def _tick(self):
         """Раз в минуту: истёк ли вход в Честный знак."""
         try:
             self.header.update_chz()
             self.root.after(60_000, self._tick)
+            if self.fresh_day != datetime.now().date() and not self.fresh_running:
+                self.scan_expiry()
         except Exception:
             pass
 
@@ -33058,6 +33534,99 @@ def run_selftest(args: List[str]) -> int:
     step("сроки годности: параллельные запросы", expiry_stream_check)
     step("сроки годности: коды на балансе (имитация ЧЗ)", expiry_check)
 
+    def wd_expired_queue_check():
+        from unittest.mock import patch, MagicMock
+        base = ExpiryStore(Path(tmp)/"queue.sqlite3")
+        today = datetime(2026,12,25).date()
+        keys = [f"010462310869680521u{i:05d}" for i in range(10)]
+        def load(groups):
+            with base.writer(draft=True) as db:
+                rows = [(code,pg,"G" if i==4 else "U","","","MOVING_BY_UD" if i==5 else "",
+                         "parent" if i==0 else "",("2026-12-25" if i==6 else "" if i==7 else "2026-12-24"),
+                         "","","",0,0,"RETIRED" if i==8 else "DISAGGREGATION" if i==9 else "INTRODUCED")
+                         for pg,entries in groups.items() for i,code in enumerate(entries)]
+                base.stage_add(db,rows)
+                base.finalize(db, {"pgs":json.dumps(list(groups)), "inn":"demo","refreshed":"2026-12-25 01:00"})
+        load({"beer":keys,"water":["water"]})
+        load({"softdrinks":["juice"]})
+        beer = base.group_store("beer")
+        stop = threading.Event()
+        with patch.dict(globals(),WD_EXPIRED_BATCH=3,WD_JOURNAL_FILE=Path(tmp)/"batch.jsonl",
+                        send_signed_document=MagicMock()) as env:
+            assert beer.prepare_expired("beer",today,lambda *a:None,stop)==4
+            reopened = ExpiryStore(base.path)
+            parts = reopened.expired_parts("beer")
+            assert [r[5] for r in parts]==[3,1]
+            assert [c for part,ref,*_ in parts for c in reopened.expired_codes("beer",part,ref)]==keys[:4]
+            try:
+                beer.prepare_expired("beer",today,lambda *a:stop.set(),stop)
+                raise AssertionError("Нет остановки")
+            except ChzError:
+                assert reopened.expired_parts("beer")==parts
+            criteria = WdCriteria("тест",expiry_bounds(today),"expired",hide_ship=True,
+                                  batch_ref=parts[0][1],batch_pg="beer",batch_inn="demo",batch_codes=tuple(keys[:3]))
+            client = MagicMock(inn="demo")
+            client.cises_info.return_value = {c:dict(cis=c,status="INTRODUCED",ownerInn="demo",
+                         generalPackageType="BOX" if i==1 else "UNIT",productGroup="beer",
+                         expirationDate="2026-12-25" if i==2 else "2026-12-24") for i,c in enumerate(keys[:3])}
+            result = withdrawal_check(client,keys[:3],criteria,pg="beer")
+            assert [it.cis for it in result.to_send]==keys[:1]
+            _wd_journal_add(dict(doc_id="abc",pg="beer",status="SENT",batch_ref=parts[0][1]))
+            try:
+                withdrawal_check(client,keys[:3],criteria,pg="beer")
+                raise AssertionError("Разрешена отправленная часть")
+            except ChzError:
+                pass
+            env["send_signed_document"].assert_not_called()
+        return "вложения, отсев, повторная проверка, перезапуск, отмена и блокировка повтора"
+
+    step("вывод из оборота: очередь просрочки",wd_expired_queue_check)
+
+    def new_expiry_check():
+        path = Path(tmp)/"alerts.sqlite3"
+        base = ExpiryStore(path)
+        today = datetime(2026,12,25).date()
+        def load(pg, codes, inn="test"):
+            with base.writer(draft=True) as db:
+                rows = [(c,pg,"G" if c=="box" else "U","001","Товар",
+                         "WAIT_SHIPMENT" if c=="ship" else "","","2026-12-"+str(d) if d else "",
+                         "","2025-01-01","",0,0,"RETIRED" if c=="out" else
+                         "DISAGGREGATION" if c=="split" else "INTRODUCED") for c,d in codes.items()]
+                base.stage_add(db,rows)
+                base.finalize(db, {"pgs":json.dumps([pg]),"inn":inn,"refreshed":"2026-12-25 01:00"})
+        data = {"old":22,"a":24,"b":24,"ship":24,"out":24,"box":24,"split":24,"today":25,"later":26,"empty":0}
+        load("beer",data)
+        load("water",{"a":24})
+        assert base.fresh_counts(today)=={"beer":2,"water":1}
+        assert base.fresh_counts(today,False)["beer"]==3
+        beer = base.group_store("beer")
+        bounds = expiry_bounds(today)
+        assert beer.query(bounds,show="fresh",hide_ship=True,limit=1)["matched"]==2
+        assert beer.query(bounds,show="expired",unit="U",hide_ship=True)["matched"]==3
+        assert {r.cis for r in beer.iter_rows(bounds,show="fresh",hide_ship=True)}=={"a","b"}
+        filters = dict(show="fresh",date_from="",date_to="",needle="a",hide_ship=True,
+                       exp_filter=("","",""),unit="U",bounds=bounds)
+        try:
+            beer.review_fresh(filters,2)
+            raise AssertionError("отмечен изменившийся список")
+        except ValueError:
+            pass
+        beer.review_fresh(filters,1)
+        assert base.fresh_counts(today)=={"beer":1,"water":1}
+        base = ExpiryStore(path)
+        assert base.fresh_counts(today+timedelta(days=3))=={"beer":3,"water":1}
+        load("beer",dict(data,late=21))
+        assert base.fresh_counts(today)["beer"]==2
+        load("beer",dict(data,a=23))
+        assert base.fresh_counts(today)["beer"]==2
+        load("beer",data,"other")
+        assert base.fresh_counts(today)["beer"]==2
+        assert WdCriteria("",bounds,"fresh").mismatch("2026-12-25","")
+        assert not WdCriteria("",bounds,"fresh").mismatch("2026-12-24","")
+        return "первый день, пропущенные дни, повторная загрузка, ИНН, отгрузка и выборочная отметка"
+
+    step("сроки годности: новая просрочка",new_expiry_check)
+
     def saved_groups_check():
         from unittest.mock import MagicMock
         base = ExpiryStore(Path(tmp)/"saved-groups.sqlite3")
@@ -33104,6 +33673,16 @@ def run_selftest(args: List[str]) -> int:
 
     step("сроки годности: отдельные остатки", saved_groups_check)
 
+    def wd_pdf_name_check():
+        rows = [dict(product='Пиво "А"/Б',gtin="1"),dict(product="Сок",gtin="2")]
+        name = _wd_pdf_name("Истечение срока годности","2026-12-25",rows,50000,18)
+        assert name == "Истечение срока годности, 25.12.2026, Пиво А Б, Сок, 50000 кодов, №18.pdf"
+        long_name = _wd_pdf_name("Истечение срока годности","2026-12-25",rows*50,50000,18)
+        assert len(long_name.encode("utf-16-le"))<=360 and long_name.endswith("50000 кодов, №18.pdf")
+        return "дата, причина, позиции, спецсимволы и длинное имя"
+
+    step("вывод из оборота: название PDF", wd_pdf_name_check)
+
     def wd_remote_pdf_check():
         import base64
         from unittest.mock import patch, MagicMock
@@ -33120,13 +33699,14 @@ def run_selftest(args: List[str]) -> int:
                              productName="Вложенный товар" if "x" in c else "Штучный товар")) for c in batch}
         client.cises_info.side_effect = lookup
         docs = [dict(docId="test", status="CHECKED_OK", docDate="2026-12-25")]
-        with patch.dict(globals(), wd_chz_withdrawals=lambda *a:docs, wd_journal=lambda *a:[],
+        with patch.dict(globals(), WD_JOURNAL_FILE=Path(tmp)/"test.jsonl", wd_chz_withdrawals=lambda *a:docs, wd_journal=lambda *a:[],
                         _wd_chz_cache=lambda:{"dated-v1:beer:demo":{"test":14}},
                         _wd_chz_cache_save=MagicMock(), _wd_counters=lambda:{}, wd_counter_set=MagicMock(),
                         wd_counter_last=lambda *a:None, send_signed_document=MagicMock()) as env:
             history = {"statements":{}}
             assert wd_sync_from_chz(client,"beer",history=history)==14
             rec = _wd_history_rows(**history)[0]
+            assert _wd_pdf_codes(rec)==codes and not _wd_pdf_codes(dict(rec,inn="other"))
             assert (rec["codes"],rec["units"],rec["reason"])==(2959,3025,"UTILIZATION")
             assert any(r["boxes"]==6 and r["units"]==72 for r in rec["positions"])
             assert wd_statement_view(rec)["units"]==3025
@@ -33470,7 +34050,7 @@ def run_selftest(args: List[str]) -> int:
     def stop_send_check():
         from unittest.mock import MagicMock, patch
         stop = threading.Event()
-        client, check = MagicMock(), MagicMock(pg="beer", inn="test")
+        client, check = MagicMock(), MagicMock(pg="beer", inn="test", criteria=None)
         check.by_pg.return_value = {"beer": [MagicMock(ok=True, cis="test", units=1)]}
         client.document_list.side_effect = lambda *a: stop.set() or []
         with patch.dict(globals(), send_signed_document=MagicMock()) as env:
