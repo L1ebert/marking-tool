@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.59"
+APP_VERSION = "4.9.60"
 WHATS_NEW = (
+    "Выписки в PDF, количество кодов и штук для документов с другого компьютера по данным ЧЗ.",
     "Журнал вывода читает причины из карточек ЧЗ, в том числе у документов с другого компьютера.",
     "«Сроки годности» сохраняют группы отдельно. «Группы и сводка» открывает сохранённый список.",
     "В «Отправленных документах» видны документы из ЧЗ, в том числе с другого компьютера.",
@@ -28034,8 +28035,145 @@ def _wd_doc_reason(info, doc_id):
     return next(iter(found)) if len(found)==1 else ""
 
 
-def _wd_load_reason(client, pg, doc_id, info, detail, stop):
+def _wd_document_lines(card, doc_id, inn):
+    """Только строки самого документа. Не включать коды из ошибок, связей или вложений."""
+    import base64
+    import xml.etree.ElementTree as ET
+    wrappers = ("body", "document", "content", "data", "results", "receipt", "withdrawal",
+                "productDocument", "product_document")
+    fields = ("cis", "ki", "uit_code", "uitCode", "uitu_code", "uituCode", "code")
+    result = {}
+    def visit(obj, depth=0):
+        if depth > 7:
+            return
+        if isinstance(obj, str):
+            text = obj.lstrip("\ufeff \t\r\n")
+            if text.startswith(("ey","ew","PD","PH","77u/")):
+                text = base64.b64decode("".join(text.split()), validate=True).decode("utf-8-sig").strip()
+            if text.startswith("<"):
+                if "<!DOCTYPE" in text or "<!ENTITY" in text:
+                    raise ValueError("XML")
+                obj = ET.fromstring(text)
+            elif text.startswith(("{","[")):
+                obj = json.loads(text)
+        if isinstance(obj, ET.Element):
+            data, products = {}, []
+            for node in obj:
+                key = node.tag.rsplit("}",1)[-1]
+                if key in wrappers:
+                    visit(node, depth+1)
+                elif key in ("product","products"):
+                    for item in (list(node) if key=="products" and any(
+                            c.tag.rsplit("}",1)[-1]=="product" for c in node) else [node]):
+                        products.append({c.tag.rsplit("}",1)[-1]:c.text for c in item})
+                else:
+                    data[key] = node.text
+            if products:
+                data["products"] = products
+            obj = data
+        if isinstance(obj, list):
+            if len(obj) != 1:
+                raise ValueError("Несколько документов")
+            return visit(obj[0], depth+1)
+        if not isinstance(obj, dict):
+            return
+        ref = _pick(obj,"docId","documentId","doc_id")
+        owner = _pick(obj,"inn","participantInn","participant_inn","senderInn","sender_inn")
+        if (ref and ref != doc_id) or (owner and inn and owner != inn):
+            raise ValueError("Другой документ или ИНН")
+        for field, names in (("doc_name",("primary_document_custom_name","primaryDocumentCustomName")),
+                             ("action_date",("action_date","actionDate"))):
+            value = _pick(obj,*names)
+            if value:
+                result[field] = value[:10] if field=="action_date" else value
+        for key in ("products","cises","codes"):
+            lines = obj.get(key)
+            if not isinstance(lines, list) or not lines:
+                continue
+            codes = []
+            for line in lines:
+                value = _pick(line,*fields) if isinstance(line, dict) else line
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError("Неполный список")
+                codes.append(value.strip())
+            if len(set(codes)) != len(codes) or ("items" in result and set(result["items"]) != set(codes)):
+                raise ValueError("Неоднозначный состав")
+            result["items"] = codes
+        for key in wrappers:
+            if obj.get(key):
+                visit(obj[key], depth+1)
+    try:
+        visit(card)
+    except (ValueError, RecursionError, ET.ParseError, LookupError):
+        return {}
+    return result
+
+
+def _wd_remote_positions(client, packet, say, stop=None):
+    """Состав из ЧЗ на момент запроса. Для уже выведенных кодов не применяем проверку допуска к списанию."""
+    result = dict(packet)
+    codes = result.pop("items")
+    result.update(codes=len(codes), units="—", positions=[], partial=True)
+    pending = [(code, code) for code in codes]
+    seen = set(codes)
+    items, meta = {}, {}
+    failed = set()
+    for depth in range(8):
+        if not pending:
+            break
+        following = []
+        for start in range(0,len(pending),CHZ_BATCH):
+            _check_send_stop(stop)
+            batch = pending[start:start+CHZ_BATCH]
+            say(-1, f"Выписка ЧЗ · {'вложения' if depth else 'коды'} · {start+len(batch)} из {len(pending)}…")
+            records = client.cises_info([c for c,_ in batch], None, stop)
+            _check_send_stop(stop)
+            for code, root in batch:
+                record = records.get(code)
+                info = ChzInfo.from_record(code,record)
+                kind = _package_type(record)
+                level = _kind_of(kind)
+                if not info.found or info.cis != code or not level:
+                    failed.add(root)
+                    continue
+                if not depth:
+                    kind = "UNIT" if level=="U" else "GROUP" if level=="G" else "BOX"
+                    items[root] = WdItem(code,cis=code,kind=kind,gtin=info.gtin,product=info.product,ok=True)
+                item = items[root]
+                if level=="U":
+                    item.units += 1
+                    if depth:
+                        item.contents.append(code)
+                        meta[code] = info.gtin,info.product
+                    continue
+                if not info.child_codes or len(info.child_codes)!=info.children:
+                    failed.add(root)
+                    continue
+                for child in info.child_codes:
+                    if child in seen:
+                        failed.add(root)
+                        if child in items:
+                            failed.add(child)
+                        continue
+                    seen.add(child)
+                    following.append((child,root))
+        pending = following
+    failed.update(root for _,root in pending)
+    valid = [item for root,item in items.items() if root not in failed and item.units]
+    _wd_resolve_products(client,[it for it in valid if it.kind=="BOX"],meta,say,stop)
+    result["positions"] = wd_positions(valid)
+    missing = len(codes)-len(valid)
+    if missing:
+        result["positions"].append(dict(product="Состав не подтверждён ЧЗ",gtin="",codes=missing,
+                                        units=0,packs=0,boxes=0,unknown=True))
+    else:
+        result.update(units=sum(it.units for it in valid),partial=False)
+    return result
+
+
+def _wd_load_reason(client, pg, doc_id, info, detail, stop, collect=None):
     """Дочитывание для журнала не участвует в выборе номера и отправке."""
+    saved_reason = ""
     for card, method in ((info, "document_content"), (detail, "document_info")):
         _check_send_stop(stop)
         if card is None:
@@ -28043,15 +28181,19 @@ def _wd_load_reason(client, pg, doc_id, info, detail, stop):
                 card = getattr(client, method)(doc_id, pg)
             except Exception as exc:
                 log_event("withdrawal_reason_unavailable", {"method": method, "error": type(exc).__name__})
-                return ""
+                return saved_reason
         _check_send_stop(stop)
         reason = _wd_doc_reason(card, doc_id)
+        if collect is not None and collect(card):
+            collect = None
         if reason:
-            return reason
-    return ""
+            saved_reason = reason
+        if saved_reason and collect is None:
+            break
+    return saved_reason
 
 
-def _wd_history_rows(docs, pg, inn, known, reasons=None):
+def _wd_history_rows(docs, pg, inn, known, reasons=None, statements=None):
     rows = []
     for doc in docs:
         brief = _doc_brief(doc)
@@ -28061,7 +28203,8 @@ def _wd_history_rows(docs, pg, inn, known, reasons=None):
         rows.append(dict(doc_id=key, pg=pg, number=str(known.get(key) or "—"),
                          sent_at=brief["when"] or brief["date"], status=brief["status"].upper(),
                          codes=_pick(doc, "cisCount", "codesCount") or "—", units="—",
-                         reason=(reasons or {}).get(key) or _wd_doc_reason(doc, key) or "—", remote=True))
+                         reason=(reasons or {}).get(key) or _wd_doc_reason(doc, key) or "—", remote=True, inn=inn))
+        rows[-1].update((statements or {}).get(key, {}))
     return rows
 
 
@@ -28120,6 +28263,23 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
         say(i / max(1, len(docs)), f"Номер документа вывода {i + 1} из {len(docs)}…")
         need_reason = (history is not None and doc_id and doc_id not in local_ids
                        and not (inn and brief["sender_inn"] and inn != brief["sender_inn"]))
+        collect = None
+        if need_reason and "statements" in history and doc_id not in history["statements"]:
+            def collect(card):
+                packet = _wd_document_lines(card, doc_id, inn)
+                if not packet.get("items"):
+                    return False
+                count = _pick(doc, "cisCount", "codesCount")
+                if count.isdigit() and int(count)>0 and int(count)!=len(packet["items"]):
+                    return False
+                try:
+                    summary = _wd_remote_positions(client,packet,say,stop)
+                except Exception as exc:
+                    _check_send_stop(stop)
+                    log_event("withdrawal_positions_unavailable",error=type(exc).__name__)
+                    summary = dict(codes=len(packet["items"]),units="—",partial=True)
+                history["statements"][doc_id] = summary
+                return True
         if need_reason:
             reason = _wd_doc_reason(doc, doc_id) or reasons.get(doc_id)
             if reason:
@@ -28127,8 +28287,10 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
                 need_reason = False
         if doc_id and doc_id in known:
             number = known[doc_id]
-            if need_reason:
-                reasons[doc_id] = _wd_load_reason(client, pg, doc_id, None, None, stop)
+            if need_reason or collect:
+                loaded = _wd_load_reason(client, pg, doc_id, None, None, stop, collect)
+                if loaded:
+                    reasons[doc_id] = loaded
         else:
             info = client.document_content(doc_id, pg) if doc_id else None
             _check_send_stop(stop)
@@ -28138,8 +28300,10 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
                 detail = client.document_info(doc_id, pg)
                 _check_send_stop(stop)
                 number = wd_doc_primary_number(detail, doc_id)
-            if need_reason:
-                reasons[doc_id] = _wd_load_reason(client, pg, doc_id, info or {}, detail, stop)
+            if need_reason or collect:
+                loaded = _wd_load_reason(client, pg, doc_id, info or {}, detail, stop, collect)
+                if loaded:
+                    reasons[doc_id] = loaded
             status = str(brief.get("status") or "").upper()
             if number is None and doc_id and status == "CHECKED_OK":
                 if journal is None:
@@ -28450,6 +28614,13 @@ def wd_statement_view(rec: Dict[str, Any]) -> Dict[str, Any]:
                      "codes": int(pos.get("codes") or 0)})
     if rows:
         packs, units, codes_n = (sum(r[k] for r in rows) for k in ("packs", "units", "codes"))
+        if rec.get("remote") and rec.get("partial"):
+            units = "—"
+            for row, original in zip(rows,rec["positions"]):
+                if original.get("unknown"):
+                    row.update(units="—",packs="—",shared=True)
+    elif rec.get("remote"):
+        packs, units, codes_n = "—", "—", rec.get("codes") or "—"
     else:
         packs, units, codes_n = 0, int(rec.get("units") or 0), int(rec.get("codes") or 0)
     return {"rows": rows, "packs": packs, "units": units, "codes": codes_n, "has_lines": bool(rows)}
@@ -28513,7 +28684,10 @@ def _write_positions_pdf(path: str, title: str, intro: str, rows: List[Dict[str,
         y -= 4
     c.setFont(bold, 11)
     boxes = sum(r.get("boxes", 0) for r in rows)
-    c.drawString(left, y, f"Позиций: {_wd_product_count(rows)}. Упаковок: {packs}. КИТУ: {boxes}. Штук: {units}. Кодов: {codes_n}.")
+    positions = _wd_product_count(rows)
+    if units == "—":
+        boxes = packs = positions = "—"
+    c.drawString(left, y, f"Позиций: {positions}. Упаковок: {packs}. КИТУ: {boxes}. Штук: {units}. Кодов: {codes_n}.")
     y -= 20
     if rows:
         header_row()
@@ -28569,7 +28743,11 @@ def write_withdrawal_statement_pdf(path: str, rec: Dict[str, Any]) -> None:
     extra = (f"Отправлен: {rec.get('sent_at') or '—'}. Статус в Честном знаке: {status}. "
              f"Номер документа ЧЗ: {rec.get('doc_id') or '—'}.")
     note = ""
-    if not view["has_lines"]:
+    if rec.get("remote"):
+        note = "Восстановлено по данным ЧЗ. Состав упаковок на момент запроса."
+        if view["units"] == "—":
+            note += " Неполные сведения. Прочерк означает, что количество не подтверждено."
+    elif not view["has_lines"]:
         note = ("Список товаров в этом документе не сохранился: его отправляли версией, которая ещё "
                 "не записывала позиции. Ниже — только общий итог по кодам и штукам.")
     _write_positions_pdf(path, "Выписка по выводу из оборота", f"{intro} {extra}",
@@ -28879,6 +29057,9 @@ class WithdrawTab(ttk.Frame):
                            and (not r.get("inn") or r["inn"] == client.inn)]
                 history["changed"] = wd_refresh_pending(client, pending, progress, self.stop_flag, len(pending))
             previous_rows = self._remote_history.get((client.inn, pg), [])
+            keys = ("codes","units","positions","partial","doc_name","action_date")
+            history["statements"] = {r["doc_id"]: {k:r[k] for k in keys if k in r}
+                                     for r in previous_rows if r.get("positions") and not r.get("partial")}
             history["reasons"] = {r["doc_id"]: r["reason"] for r in previous_rows
                                   if r.get("reason") in dict(WD_REASONS)}
             wd_sync_from_chz(client, pg, progress, self.stop_flag, history=history)
@@ -28888,7 +29069,7 @@ class WithdrawTab(ttk.Frame):
             self._number_sync = False
             if "docs" in history:
                 inn = history["inn"]
-                self._remote_history[inn, pg] = _wd_history_rows(history["docs"], pg, inn, history["known"], history["reasons"])
+                self._remote_history[inn, pg] = _wd_history_rows(history["docs"], pg, inn, history["known"], history["reasons"], history["statements"])
             self.refresh_journal()
             self._touch_balances(history.get("changed", 0))
             if pg != self._pg():
@@ -29672,7 +29853,7 @@ class WithdrawTab(ttk.Frame):
                  f"Отправлен: {r.get('sent_at', '')}",
                  f"Статус: {CHZ_DOC_STATUS_RU.get(r.get('status', ''), r.get('status', ''))}"]
         if r.get("remote"):
-            lines.append("Из истории ЧЗ. Прочерк означает, что сведения не получены. Состав и PDF хранятся на компьютере отправки.")
+            lines.append("Из истории ЧЗ. Состав восстановлен по доступным данным. Прочерк означает, что сведения не получены.")
         if r.get("contents_report"):
             lines.append(r["contents_report"])
         positions = r.get("positions") or []
@@ -29682,7 +29863,7 @@ class WithdrawTab(ttk.Frame):
             for pos in positions:
                 if isinstance(pos, dict):
                     lines.append(f"• {pos.get('product') or pos.get('gtin') or '—'}: "
-                                 f"кодов {pos.get('codes', 0)}, штук {pos.get('units', 0)}")
+                                 f"кодов {pos.get('codes', 0)}, штук {'—' if pos.get('unknown') else pos.get('units', 0)}")
         if r.get("errors"):
             lines += ["", "Ошибки:"] + [f"• {e}" for e in r["errors"]]
         _text_dialog(self.app, "Вывод из оборота", "\n".join(lines))
@@ -29699,8 +29880,8 @@ class WithdrawTab(ttk.Frame):
         if rec is None:
             self.status.configure(text="Выделите документ в журнале.")
             return
-        if rec.get("remote"):
-            self.status.configure(text="Выписка с позициями доступна на компьютере, с которого отправлен документ.")
+        if rec.get("remote") and rec.get("inn") != self.app.chz.client.inn:
+            self.status.configure(text="Войдите за организацию документа и обновите журнал.")
             return
         view = wd_statement_view(rec)
         number = re.sub(r"[^\w.-]+", "_", str(rec.get("number") or "бн"), flags=re.U).strip("_") or "бн"
@@ -29713,6 +29894,11 @@ class WithdrawTab(ttk.Frame):
             return
         self.last_dir = os.path.dirname(path)
         note = "" if view["has_lines"] else " Список товаров в журнале не сохранился — в PDF только итог."
+        if rec.get("remote") and view["units"] == "—":
+            note = " ЧЗ не подтвердил полный состав. В выписке есть прочерки."
+            if not messagebox.askyesno(APP_TITLE, "ЧЗ не вернул полный состав. Сохранить неполную выписку с прочерками?",
+                                        parent=self.root):
+                return
 
         def failed(exc):
             show_error(APP_TITLE, f"Не удалось сохранить выписку:\n{exc}", parent=self.root)
@@ -32917,6 +33103,48 @@ def run_selftest(args: List[str]) -> int:
         return "четыре группы, смешанный файл, откат, перезапуск, страницы и статусы"
 
     step("сроки годности: отдельные остатки", saved_groups_check)
+
+    def wd_remote_pdf_check():
+        import base64
+        from unittest.mock import patch, MagicMock
+        client = MagicMock(inn="demo")
+        codes = [f"u{i}" for i in range(2953)] + [f"b{i}" for i in range(6)]
+        payload = wd_document_json("demo", WdParams(action_date="2026-12-25", doc_name="Списание"), "14", codes)
+        card = {"docId":"test", "body":base64.b64encode(payload).decode()}
+        client.document_content.return_value = card
+        def lookup(batch, *args):
+            assert len(batch)<=CHZ_BATCH
+            return {c: (dict(status="RETIRED",packageType="BOX",child=[f"{c}x{i}" for i in range(12)])
+                        if c.startswith("b") and "x" not in c else
+                        dict(status="RETIRED",packageType="UNIT",gtin="00000000000001" if "x" in c else "00000000000002",
+                             productName="Вложенный товар" if "x" in c else "Штучный товар")) for c in batch}
+        client.cises_info.side_effect = lookup
+        docs = [dict(docId="test", status="CHECKED_OK", docDate="2026-12-25")]
+        with patch.dict(globals(), wd_chz_withdrawals=lambda *a:docs, wd_journal=lambda *a:[],
+                        _wd_chz_cache=lambda:{"dated-v1:beer:demo":{"test":14}},
+                        _wd_chz_cache_save=MagicMock(), _wd_counters=lambda:{}, wd_counter_set=MagicMock(),
+                        wd_counter_last=lambda *a:None, send_signed_document=MagicMock()) as env:
+            history = {"statements":{}}
+            assert wd_sync_from_chz(client,"beer",history=history)==14
+            rec = _wd_history_rows(**history)[0]
+            assert (rec["codes"],rec["units"],rec["reason"])==(2959,3025,"UTILIZATION")
+            assert any(r["boxes"]==6 and r["units"]==72 for r in rec["positions"])
+            assert wd_statement_view(rec)["units"]==3025
+            out = Path(tmp)/"remote-statement.pdf"
+            write_withdrawal_statement_pdf(str(out),rec)
+            assert out.read_bytes().startswith(b"%PDF")
+            env["send_signed_document"].assert_not_called()
+        assert not _wd_document_lines(card,"other","demo")
+        assert not _wd_document_lines(card,"test","other")
+        xml = "<receipt><products><product><cis>x</cis></product></products></receipt>"
+        assert _wd_document_lines(xml,"test","demo")["items"]==["x"]
+        client.cises_info.side_effect = lambda *a: {}
+        missing = dict(_wd_remote_positions(client,dict(items=["b"]),lambda *a:None),remote=True)
+        assert wd_statement_view(missing)["units"]=="—" and missing["codes"]==1
+        write_withdrawal_statement_pdf(str(out),missing)
+        return "2953 штуки и 6 КИТУ, 2959 кодов, 3025 штук, PDF и неполные данные"
+
+    step("вывод из оборота: выписка с другого ПК", wd_remote_pdf_check)
 
     def wd_remote_reason_check():
         import base64
