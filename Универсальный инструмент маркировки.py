@@ -559,8 +559,12 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.57"
+APP_VERSION = "4.9.60"
 WHATS_NEW = (
+    "Выписки в PDF, количество кодов и штук для документов с другого компьютера по данным ЧЗ.",
+    "Журнал вывода читает причины из карточек ЧЗ, в том числе у документов с другого компьютера.",
+    "«Сроки годности» сохраняют группы отдельно. «Группы и сводка» открывает сохранённый список.",
+    "В «Отправленных документах» видны документы из ЧЗ, в том числе с другого компьютера.",
     "«Вывод из оборота» → «Склады по группам…» сохраняет ФИАС и КПП отдельно для каждой товарной группы.",
     "Выписка по выводу показывает товары и GTIN по содержимому КИТУ, включая смешанные короба.",
     "«Вывод из оборота» показывает состав упаковок и сверяет статусы вложений после успешной обработки.",
@@ -23999,6 +24003,7 @@ class ExpiryStore:
 
     def __init__(self, path: Path = EXPIRY_CACHE_FILE) -> None:
         self.path = Path(path)
+        self.scope = ""
         self.error = ""
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -24006,6 +24011,7 @@ class ExpiryStore:
             try:
                 con.executescript("""
                     CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS expiry_slots(pg TEXT PRIMARY KEY, snapshot INTEGER NOT NULL);
                     CREATE TABLE IF NOT EXISTS codes(
                         cis TEXT PRIMARY KEY, pg TEXT, kind TEXT, gtin TEXT, product TEXT, status_ex TEXT,
                         parent TEXT, expiration TEXT, exp_src TEXT, introduced TEXT, production TEXT,
@@ -24039,7 +24045,99 @@ class ExpiryStore:
         con.execute("PRAGMA cache_size=-16000")          # ~16 МБ кэша: на 8 ГБ памяти больший кэш ни к чему
         con.execute("PRAGMA temp_store=FILE")            # большая сортировка уходит на диск, а не в память
         con.create_function("pylower", 1, lambda v: (v or "").lower())
+        if self.scope:
+            table, _ = self._source(con)
+            # scope выбирается только из EXPIRY_PGS. rowid нужен при одинаковых сроках.
+            con.execute(f"CREATE TEMP VIEW codes AS SELECT rowid AS rowid,* FROM main.{table} "
+                        f"WHERE pg='{self.scope}'")
         return con
+
+    @staticmethod
+    def _groups(meta):
+        return [pg for pg in EXPIRY_PGS if pg in json.loads(meta.get("pgs") or "[]")]
+
+    @staticmethod
+    def _slots(con):
+        return {pg: int(n) for pg, n in con.execute("SELECT pg,snapshot FROM expiry_slots")
+                if pg in EXPIRY_PGS}
+
+    def _archive(self, con, incoming, stamp):
+        """Старый список остаётся на месте до фиксации всей транзакции.
+        Для смешанного списка несколько групп ссылаются на одну таблицу."""
+        old = dict(con.execute("SELECT key,value FROM meta"))
+        previous = self._slots(con)
+        keep = set(self._groups(old)) - set(self._groups(incoming))
+        for pg in self._groups(incoming):
+            con.execute("DELETE FROM expiry_slots WHERE pg=?", (pg,))
+            con.execute(f"DROP TABLE IF EXISTS expiry_meta_{pg}")
+        if keep:
+            con.execute(f"ALTER TABLE codes RENAME TO saved_{stamp}")
+            for pg in keep:
+                self._group_meta(con, pg, old)
+                con.execute("INSERT OR REPLACE INTO expiry_slots VALUES (?,?)", (pg, int(stamp)))
+        else:
+            con.execute("DROP TABLE codes")
+        for n in set(previous.values()) - set(self._slots(con).values()):
+            con.execute(f"DROP TABLE saved_{n}")
+
+    @staticmethod
+    def _group_meta(con, pg, old):
+        name = f"expiry_meta_{pg}"
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone():
+            return
+        data = dict(old)
+        if len(json.loads(data.get("pgs") or "[]")) > 1:
+            for field in ("sync_counts", "sync_cursor", "counts"):
+                data.pop(field, None)
+        data["pgs"] = json.dumps([pg])
+        con.execute(f"CREATE TABLE {name}(key TEXT PRIMARY KEY,value TEXT) WITHOUT ROWID")
+        con.executemany(f"INSERT INTO {name} VALUES (?,?)", data.items())
+
+    def group_store(self, pg):
+        if pg not in EXPIRY_PGS:
+            raise ValueError("Неизвестная товарная группа")
+        result = ExpiryStore(self.path)
+        with result.writer() as con:
+            old = dict(con.execute("SELECT key,value FROM meta"))
+            if pg in self._groups(old):
+                if json.loads(old["pgs"]) == [pg]:
+                    return result
+                self._group_meta(con, pg, old)
+                con.commit()
+            elif pg not in self._slots(con):
+                raise ValueError("Нет сохранённого списка для этой группы.")
+        result.scope = pg
+        result._indexes_ready = True
+        return result
+
+    def _source(self, con):
+        if not self.scope:
+            return "codes", "meta"
+        slot = self._slots(con).get(self.scope)
+        table = f"saved_{slot}" if slot else "codes"
+        return table, f"expiry_meta_{self.scope}"
+
+    def group_summary(self, bounds, hide_ship, progress, stop=None):
+        result = {}
+        with closing(self.connect()) as con:
+            con.execute("BEGIN")
+            sources = self._slots(con)
+            active = dict(con.execute("SELECT key,value FROM main.meta"))
+            sources.update({pg: 0 for pg in self._groups(active)})
+            if stop is not None:
+                con.set_progress_handler(lambda: int(stop.is_set()), 10000)
+                progress(0, tuple(pg for pg in EXPIRY_PGS if pg in sources))
+            for pg, n in sources.items():
+                table = f"saved_{n}" if n else "codes"
+                meta = dict(con.execute(f"SELECT key,value FROM expiry_meta_{pg}")) if n else active
+                progress(-1, "Считаю остатки · " + _pg_label(pg))
+                ship = " AND " + self.SHIP_SQL if hide_ship else ""
+                counts = dict(con.execute(
+                    f"SELECT {self.LEVEL_SQL} AS lvl, COUNT(*) FROM main.{table} "
+                    f"WHERE pg=:pg AND kind='U' AND {self.ACTIVE_SQL}{ship} GROUP BY lvl",
+                    dict(pg=pg, t=bounds[0], r=bounds[1], y=bounds[2])))
+                result[pg] = (meta, Counter(counts))
+        return result
 
     # ── обновление ──
     @contextmanager
@@ -24157,11 +24255,9 @@ class ExpiryStore:
         step(5, "Строю индекс сроков")
         con.execute(f"CREATE INDEX IF NOT EXISTS i_exp_{stamp} ON expiry_draft(expiration)")
         step(6, "Готовлю поиск по видам и срокам")
-        con.execute("DROP INDEX IF EXISTS ix_codes_kind_exp")
-        con.execute("DROP INDEX IF EXISTS ix_codes_status")
-        con.execute("CREATE INDEX ix_codes_kind_exp ON expiry_draft(kind, expiration)")
+        con.execute(f"CREATE INDEX ix_codes_kind_exp_{stamp} ON expiry_draft(kind, expiration)")
         step(7, "Строю индекс статусов")
-        con.execute("CREATE INDEX ix_codes_status ON expiry_draft(status)")
+        con.execute(f"CREATE INDEX ix_codes_status_{stamp} ON expiry_draft(status)")
         self._indexes_ready = False
         self._overview_cache = None
         self._balance_cache = None
@@ -24174,7 +24270,7 @@ class ExpiryStore:
             "units_inside": int(con.execute("SELECT IFNULL(SUM(units_inside), 0) FROM expiry_draft").fetchone()[0]),
         }
         step(9, "Заменяю предыдущий список")
-        con.execute("DROP TABLE IF EXISTS codes")
+        self._archive(con, meta, time.time_ns() // 1000)
         con.execute("DROP TRIGGER IF EXISTS expiry_file_marker")
         con.execute("DROP TABLE IF EXISTS expiry_resume")
         con.execute("ALTER TABLE expiry_draft RENAME TO codes")
@@ -24190,7 +24286,8 @@ class ExpiryStore:
     def meta(self) -> Optional[Dict[str, Any]]:
         con = self.connect()
         try:
-            meta = dict(con.execute("SELECT key, value FROM meta").fetchall())
+            _, state = self._source(con)
+            meta = dict(con.execute(f"SELECT key, value FROM {state}").fetchall())
         finally:
             con.close()
         if not meta.get("refreshed"):
@@ -24228,11 +24325,11 @@ class ExpiryStore:
             names = {row[0] for row in con.execute(
                 "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='codes'")}
             made = False
-            if "ix_codes_kind_exp" not in names:
-                con.execute("CREATE INDEX IF NOT EXISTS ix_codes_kind_exp ON codes(kind, expiration)")
+            if not any(name.startswith("ix_codes_kind_exp") for name in names):
+                con.execute(f"CREATE INDEX IF NOT EXISTS ix_codes_kind_exp_{time.time_ns()} ON codes(kind, expiration)")
                 made = True
-            if "ix_codes_status" not in names:
-                con.execute("CREATE INDEX IF NOT EXISTS ix_codes_status ON codes(status)")
+            if not any(name.startswith("ix_codes_status") for name in names):
+                con.execute(f"CREATE INDEX IF NOT EXISTS ix_codes_status_{time.time_ns()} ON codes(status)")
                 made = True
             if made:
                 con.commit()
@@ -25167,22 +25264,35 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
     _ease_background_thread()
     stopped = False
     with store.writer() as con:
+        table, state = store._source(con)
+        owner = con.execute(f"SELECT value FROM {state} WHERE key='inn'").fetchone()
+        if owner and owner[0] and inn and owner[0] != inn:
+            raise ChzError("Список относится к другому ИНН. Проверьте организацию перед сверкой.")
+        # Общая и частичная сверки используют разные курсоры. При смене режима
+        # нельзя возобновлять пропущенную часть по старым счётчикам.
+        if table == "codes":
+            if store.scope:
+                con.execute("DELETE FROM main.meta WHERE key IN ('sync_counts','sync_cursor','status_sync')")
+            else:
+                for pg in store._groups(dict(con.execute("SELECT key,value FROM main.meta"))):
+                    con.execute(f"DROP TABLE IF EXISTS expiry_meta_{pg}")
+            con.commit()
         total = int(con.execute("SELECT COUNT(*) FROM codes WHERE " + ExpiryStore.ACTIVE_SQL).fetchone()[0])
         counts["checked"] = total
         last = ""
         if resume:
-            row = con.execute("SELECT value FROM meta WHERE key='sync_cursor'").fetchone()
+            row = con.execute(f"SELECT value FROM {state} WHERE key='sync_cursor'").fetchone()
             last = str(row[0] or "") if row else ""
         # Сохраняем счётчики вместе с курсором. В старых версиях их ещё не было.
         if last:
-            saved = con.execute("SELECT value FROM meta WHERE key='sync_counts'").fetchone()
+            saved = con.execute(f"SELECT value FROM {state} WHERE key='sync_counts'").fetchone()
             if saved:
                 counts.update(json.loads(saved[0]))
             else:
                 counts["legacy_cursor"] = True
-        con.execute("DELETE FROM meta WHERE key='status_sync'")
+        con.execute(f"DELETE FROM {state} WHERE key='status_sync'")
         if not last:
-            con.execute("DELETE FROM meta WHERE key IN ('sync_counts','sync_cursor')")
+            con.execute(f"DELETE FROM {state} WHERE key IN ('sync_counts','sync_cursor')")
         con.commit()
         counts["resumed"] = bool(last)
         if report:
@@ -25220,15 +25330,15 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
                     elif status == "DISAGGREGATION":
                         counts["disaggregated"] += 1
                 if updates:
-                    con.executemany("UPDATE codes SET status=?, status_ex=? WHERE cis=?", updates)
+                    con.executemany(f"UPDATE main.{table} SET status=?, status_ex=? WHERE cis=?", updates)
                 if deletes:
-                    con.executemany("DELETE FROM codes WHERE cis=?", deletes)
+                    con.executemany(f"DELETE FROM main.{table} WHERE cis=?", deletes)
                 counts["attempted"] += len(rows)
                 counts["changed"] += len(updates)
                 snapshot = {k: counts[k] for k in ("attempted", "not_found", "retired", "disaggregated",
                                                    "not_ours", "legacy_cursor")}
-                con.execute("INSERT OR REPLACE INTO meta VALUES ('sync_counts', ?)", (json.dumps(snapshot),))
-                con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('sync_cursor', ?)", (last,))
+                con.execute(f"INSERT OR REPLACE INTO {state} VALUES ('sync_counts', ?)", (json.dumps(snapshot),))
+                con.execute(f"INSERT OR REPLACE INTO {state}(key, value) VALUES ('sync_cursor', ?)", (last,))
                 con.commit()
                 del got
                 done += len(rows)
@@ -25246,9 +25356,9 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
             say(-1.0, "Завершаю сверку и сохраняю результат…")
             if not counts["not_found"] and not counts["legacy_cursor"]:
                 stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
-                con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('status_sync', ?)", (stamp,))
+                con.execute(f"INSERT OR REPLACE INTO {state}(key, value) VALUES ('status_sync', ?)", (stamp,))
                 counts["status_sync"] = stamp
-            con.execute("DELETE FROM meta WHERE key IN ('sync_cursor','sync_counts')")
+            con.execute(f"DELETE FROM {state} WHERE key IN ('sync_cursor','sync_counts')")
             con.commit()
     counts["confirmed"] = counts["attempted"] - counts["not_found"]
     counts["stopped"] = stopped
@@ -25630,7 +25740,7 @@ class ExpiryTab(ttk.Frame):
     def __init__(self, master, app):
         super().__init__(master)
         self.app, self.root = app, app.root
-        self.store = ExpiryStore(EXPIRY_CACHE_FILE)
+        self.store = self._base = ExpiryStore(EXPIRY_CACHE_FILE)
         self.meta: Optional[Dict[str, Any]] = None      # сведения о последнем списке (когда, ИНН, итоги)
         self.shown: List[ExpiryRow] = []                 # строки в таблице окна (не больше EXPIRY_SHOW_LIMIT)
         self.matched = 0                                 # строк по отбору всего (в базе)
@@ -25761,9 +25871,13 @@ class ExpiryTab(ttk.Frame):
         self.lbl_summary = ttk.Label(self, text="", font=self.app.bold, padding=(10, 4, 10, 2), justify="left")
         self.lbl_summary.pack(fill="x")
         autowrap(self.lbl_summary)
-        self.lbl_groups = ttk.Label(self, text="Товарная группа не выбрана.", style="Muted.TLabel",
+        group_bar = ttk.Frame(self)
+        group_bar.pack(fill="x")
+        self.btn_groups = ttk.Button(group_bar, text="Группы и сводка…", command=self.show_groups)
+        self.btn_groups.pack(side="left", padx=10)
+        self.lbl_groups = ttk.Label(group_bar, text="Товарная группа не выбрана.", style="Muted.TLabel",
                                     padding=(10, 0, 10, 2))
-        self.lbl_groups.pack(fill="x")
+        self.lbl_groups.pack(side="left", fill="x", expand=True)
         self.status = ttk.Label(self, anchor="w", padding=(10, 2, 10, 8),
                                 text="Коды показаны по 4 000 строк. Поиск и экспорт в Excel работают по всему отбору.")
         self.status.pack(side="bottom", fill="x")
@@ -25850,6 +25964,113 @@ class ExpiryTab(ttk.Frame):
                 out.append(pg)
         return out
 
+    def _select_store(self, store):
+        meta = store.meta()
+        if not meta:
+            raise ValueError("Список ещё не загружен.")
+        self._gen += 1
+        self._fill_token = self._page_filters = self._next_cursor = None
+        self._page = self.matched = 0
+        self.shown, self._stock_rows = [], []
+        for tree in (self.tree, self.stock_tree):
+            tree.delete(*tree.get_children())
+        self.lbl_stock.configure(text="")
+        self.store, self.meta = store, meta
+        self.lbl_groups.configure(text=self._groups_caption())
+        self.lbl_summary.configure(text="Загружаю выбранный список…")
+        self.refill()
+
+    def show_groups(self):
+        if self.busy:
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Сохранённые остатки на этом компьютере")
+        win.transient(self.root)
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+        filters = self._filters()
+        text = "Без кодов в отгрузке" if filters["hide_ship"] else "Включая коды в отгрузке"
+        ttk.Label(frame, text=f"Штуки в обороте по всему списку. {text}. Красные и жёлтые без просрочки "
+                  f"(< {filters['red']} и < {filters['yellow']} мес.).").pack(anchor="w", pady=6)
+        tf, tree = _make_tree(frame, self.app, [
+            ("pg","Группа",245,"w"), ("date","Загружено",125,"w"), ("units","Штук",88,"e"),
+            ("expired","Истёк",76,"e"), ("red","Красные",80,"e"), ("yellow","Жёлтые",80,"e"),
+            ("ok","В норме",80,"e"), ("none","Без срока",84,"e")], stretch_key="pg", height=5)
+        tf.pack(fill="both", expand=True)
+        names = dict(CHZ_PRODUCT_GROUPS)
+        note = ttk.Label(frame, text="Читаю сохранённые группы…")
+        note.pack(anchor="w", pady=8)
+        bar = ttk.Frame(frame)
+        bar.pack(fill="x")
+        def select(event=None):
+            selected = tree.selection()
+            if not selected or selected[0] not in EXPIRY_PGS or self.busy:
+                return
+            try:
+                target = self._base.group_store(selected[0])
+                self.find_var.set("")
+                self.exp_var.set("")
+                self.show_var.set(EXPIRY_SHOW[0][1])
+                self.unit_var.set(EXPIRY_KINDS[0][1])
+                self.period_var.set(dict(EXPIRY_PERIODS)["all"])
+                self._period_changed(False)
+                self._select_store(target)
+            except Exception as exc:
+                note.configure(text=_short(str(exc), 160))
+                return
+            self.status.configure(text="Открыт сохранённый список. Для актуализации нажмите «Проверить статусы».")
+            win.destroy()
+        tree.configure(selectmode="browse")
+        tree.bind("<Double-1>", select)
+        tree.bind("<Return>", select)
+        ttk.Button(bar, text="Открыть группу", command=select, style="Accent.TButton").pack(side="left")
+        ttk.Button(bar, text="Закрыть", command=win.destroy).pack(side="right")
+        win.bind("<Escape>", lambda e: win.destroy())
+        stop = threading.Event()
+        win.bind("<Destroy>", lambda event: stop.set() if event.widget is win else None)
+        win.grab_set()
+        def work(progress):
+            import sqlite3
+            try:
+                return self._base.group_summary(filters["bounds"], filters["hide_ship"], progress, stop)
+            except sqlite3.OperationalError:
+                if not stop.is_set():
+                    raise
+                return {}
+        def done(rows):
+            if not win.winfo_exists():
+                return
+            total = Counter()
+            owners = set()
+            def put(key, name, stamp, counts):
+                nums = [sum(counts.values())] + [counts[k] for k in ("expired","red","yellow","ok","none")]
+                values = [name, stamp] + [f"{n:,}".replace(",", " ") for n in nums]
+                if tree.exists(key):
+                    tree.item(key, values=values)
+                else:
+                    tree.insert("", "end", iid=key, values=values)
+            for pg in EXPIRY_PGS:
+                if pg not in rows:
+                    continue
+                meta, counts = rows[pg]
+                owners.add(meta.get("inn") or "")
+                total.update(counts)
+                put(pg, names[pg], self._when(meta.get("refreshed")), counts)
+            if len(owners) == 1:
+                put("total", "Всего", "", total)
+            note.configure(text=("Группы пока не загружены." if not rows else
+                           "Разные ИНН. Общий итог скрыт." if len(owners)>1 else
+                           "Группы могут быть загружены в разные дни. Двойной щелчок открывает коды."))
+        def message(frac, text):
+            if not win.winfo_exists():
+                return
+            if isinstance(text, tuple):
+                for key in text:
+                    tree.insert("", "end", iid=key, values=(names[key], "Подсчёт…"))
+            else:
+                note.configure(text=text)
+        BackgroundTask(self, work, done, lambda exc: message(0, _short(str(exc), 160)), message)
+
     def _groups_caption(self) -> str:
         """Короткая подпись над таблицей: какие товарные группы сейчас в списке."""
         names = dict(CHZ_PRODUCT_GROUPS)
@@ -25888,8 +26109,7 @@ class ExpiryTab(ttk.Frame):
         ttk.Label(body, text="Товарные группы", style="Section.TLabel").pack(anchor="w")
         ttk.Label(body, text="Отметьте, по каким группам заказать выгрузку. Можно несколько. "
                              "После выгрузки программа проверит статус каждого кода в этом списке. "
-                             "В таблице останутся только выбранные группы: остальные пропадут, "
-                             "пока их не выгрузите снова. Само при входе это не запускается.",
+                             "Остальные сохранённые группы останутся в разделе «Группы и сводка».",
                   wraplength=s(440), justify="left").pack(anchor="w", pady=(s(4), s(10)))
         chosen: Dict[str, tk.BooleanVar] = {}
         for pg in EXPIRY_PGS:
@@ -25984,6 +26204,7 @@ class ExpiryTab(ttk.Frame):
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
         self._cancel_stage_clock()
+        self.btn_groups.configure(state="disabled" if busy else "normal")
         self._page_controls()
         self.btn_run.configure(state="disabled" if busy else "normal")
         self.btn_status.configure(state="disabled" if busy else "normal")
@@ -26068,14 +26289,16 @@ class ExpiryTab(ttk.Frame):
             return
         self.stop_flag.clear()
 
+        published = threading.Event()
         report = _ExpiryReport("Автообновление" if auto else "Обновление из ЧЗ")
 
         def work(progress):
-            res = expiry_refresh(self.app.chz.client, pgs, self.store, progress, self.stop_flag)
+            res = expiry_refresh(self.app.chz.client, pgs, self._base, progress, self.stop_flag)
             if res.stopped:
                 return res, None
+            published.set()
             progress(-1.0, "Список получен. Проверяю статус каждого кода…")
-            sync = expiry_sync_statuses(self.app.chz.client, self.store, progress, self.stop_flag, adapt=True)
+            sync = expiry_sync_statuses(self.app.chz.client, self._base, progress, self.stop_flag, adapt=True)
             return res, sync
 
         def done(pair):
@@ -26085,11 +26308,12 @@ class ExpiryTab(ttk.Frame):
                 self._report_summary(report)
                 return
             self.status.configure(text=(self.status.cget("text") or "").rstrip() + self._sync_tail(sync))
-            self.refill()
             self._report_summary(report)
 
         def failed(exc):
             self._set_busy(False)
+            if published.is_set():
+                self._select_store(self._base)
             self.status.configure(text=f"Не получилось: {_short(str(exc), 400)}")
             if not auto:
                 show_error(APP_TITLE, str(exc), parent=self.root)
@@ -26147,11 +26371,10 @@ class ExpiryTab(ttk.Frame):
             self.status.configure(text="Остановлено — список не обновлён"
                                        + (f", показан прежний от {when}." if when else "."))
             return
-        self.meta = self.store.meta()
-        if self.meta and self.meta.get("source_file"):
+        if (self._base.meta() or {}).get("source_file"):
             self.codes_nb.select(0)
             self.show_var.set("все коды")          # рабочий список: в обороте, без выведенных
-        self.refill()
+        self._select_store(self._base)
         c = res.counts
         skipped = [f"{label}: {c[k]}" for k, label in (("not_ours", "чужие"), ("not_introduced", "не в обороте"),
                                                        ("other_pack", "транспортные и прочие упаковки"),
@@ -26173,7 +26396,7 @@ class ExpiryTab(ttk.Frame):
         if self.busy:
             return
         try:
-            job = self.store.pending()
+            job = self._base.pending()
         except Exception as exc:
             log_event("expiry_resume_read_error", error=type(exc).__name__)
             return
@@ -26186,7 +26409,7 @@ class ExpiryTab(ttk.Frame):
         if self.busy:
             return
         try:
-            job = self.store.pending()
+            job = self._base.pending()
         except Exception as exc:
             show_error(APP_TITLE, str(exc), parent=self.root)
             return
@@ -26216,7 +26439,7 @@ class ExpiryTab(ttk.Frame):
                     else:
                         self.status.configure(text="Черновик удалён. Можно загрузить новый файл.")
                     self._draft_hint()
-                BackgroundTask(self, lambda _: self.store.discard(job["id"]), finish, finish)
+                BackgroundTask(self, lambda _: self._base.discard(job["id"]), finish, finish)
             return
         path = filedialog.askopenfilename(parent=self.root, title="Загрузить выгрузку вручную",
                                           filetypes=[("Выгрузка ЧЗ", "*.xlsx *.xlsm *.csv *.zip *.xls"),
@@ -26233,7 +26456,7 @@ class ExpiryTab(ttk.Frame):
         report = _ExpiryReport("Загрузка файла")
 
         def work(progress):
-            return expiry_import_file(path, client, self.store, progress, self.stop_flag, resume_id=resume_id)
+            return expiry_import_file(path, client, self._base, progress, self.stop_flag, resume_id=resume_id)
 
         def done(res: ExpiryResult):
             self._refresh_done(res)
@@ -26318,11 +26541,13 @@ class ExpiryTab(ttk.Frame):
         self._loading_page = True
         self._page_controls()
 
+        store = self.store
+
         def work(progress):
-            return (self.store.query(f["bounds"], f["show"], f["date_from"], f["date_to"], f["needle"],
+            return (store.query(f["bounds"], f["show"], f["date_from"], f["date_to"], f["needle"],
                                      EXPIRY_SHOW_LIMIT, f["hide_ship"], f["exp_filter"], f["unit"],
                                      allow_stale=self.busy, page=page, cursor=cursor),
-                    self.store.balances(pgs, f["needle"], allow_stale=self.busy), wd_written_off())
+                    store.balances(pgs, f["needle"], allow_stale=self.busy), wd_written_off())
 
         def done(res):
             if gen != self._gen:            # пока считалось, отбор поменяли — покажет следующий запрос
@@ -26596,8 +26821,10 @@ class ExpiryTab(ttk.Frame):
             return
         f = self._filters_ok()
 
+        store = self.store
+
         def work(progress):
-            return [r.cis for r in self.store.iter_rows(f["bounds"], f["show"], f["date_from"], f["date_to"],
+            return [r.cis for r in store.iter_rows(f["bounds"], f["show"], f["date_from"], f["date_to"],
                                                          f["needle"], limit=EXPIRY_COPY_LIMIT,
                                                          hide_ship=f["hide_ship"], exp_filter=f["exp_filter"],
                                                          unit=f["unit"])]
@@ -26671,9 +26898,11 @@ class ExpiryTab(ttk.Frame):
         self.last_dir = os.path.dirname(path)
         f, meta, total = self._filters_ok(), dict(self.meta), self.matched
 
+        store = self.store
+
         def work(progress):
             progress(-1.0, f"Сохраняю в Excel: 0 из {total}…")
-            rows = self.store.iter_rows(f["bounds"], f["show"], f["date_from"], f["date_to"], f["needle"],
+            rows = store.iter_rows(f["bounds"], f["show"], f["date_from"], f["date_to"], f["needle"],
                                         hide_ship=f["hide_ship"], exp_filter=f["exp_filter"], unit=f["unit"])
             return write_expiry_xlsx(path, rows, f["today"], f["red"], f["yellow"], meta.get("refreshed", ""),
                                      meta.get("inn", ""),
@@ -26716,6 +26945,9 @@ class ExpiryTab(ttk.Frame):
 
     def to_withdraw(self):
         """Выделенные коды (или все по отбору) → страница «Вывод из оборота» вместе с отбором."""
+        if self.busy or self._loading_page:
+            self.status.configure(text="Дождитесь загрузки выбранной группы.")
+            return
         f = self._filters_ok()
         criteria = self._criteria(f)
         rows = self._selected()
@@ -26735,15 +26967,20 @@ class ExpiryTab(ttk.Frame):
                                    parent=self.root):
             return
 
+        store = self.store
+
         def work(progress):
             codes, pgs = [], Counter()
-            for r in self.store.iter_rows(f["bounds"], f["show"], f["date_from"], f["date_to"], f["needle"],
+            for r in store.iter_rows(f["bounds"], f["show"], f["date_from"], f["date_to"], f["needle"],
                                           hide_ship=f["hide_ship"], exp_filter=f["exp_filter"], unit=f["unit"]):
                 codes.append(r.cis)
                 pgs[r.pg] += 1
             return codes, pgs
 
         def done(res):
+            if self.busy or store is not self.store or f != self._filters_ok():
+                self.status.configure(text="Список или отбор изменился. Повторите передачу кодов.")
+                return
             codes, pgs = res
             pg, mixed = self._main_pg(pgs)
             self.app.ensure_tab("withdraw").receive(codes, criteria, pg, mixed)
@@ -27729,9 +27966,271 @@ def _wd_chz_list_span(client: "ChzClient", pg: str, doc_type: str, start: dateti
     return items
 
 
+def _wd_doc_reason(info, doc_id):
+    """Только реквизиты вывода. Тип первичного документа OTHER не является причиной."""
+    import base64
+    import xml.etree.ElementTree as ET
+    fields = ("withdrawalType", "withdrawal_type", "withdrawalReason", "withdrawal_reason",
+              "withdrawType", "withdraw_type", "action")
+    wrappers = ("body", "document", "content", "data", "results", "receipt", "withdrawal", "productDocument",
+                "product_document")
+    labels = dict(WD_REASONS)
+    found = set()
+
+    def add(raw):
+        if isinstance(raw, dict):
+            raw = _pick(raw, "code", "value", "name")
+        if isinstance(raw, str):
+            value = raw.strip()
+            for code, label in labels.items():
+                if value.upper() == code or value.casefold() == label.casefold():
+                    found.add(code)
+                    break
+
+    def visit(value, depth=0):
+        if depth > 7:
+            return
+        if isinstance(value, str):
+            text = value.lstrip("\ufeff \t\r\n")
+            if text.startswith(("ey", "ew", "PD", "PH", "77u/")):
+                text = base64.b64decode("".join(text.split()), validate=True).decode("utf-8-sig").strip()
+            if text.startswith("<"):
+                if "<!DOCTYPE" in text or "<!ENTITY" in text:
+                    return
+                visit(ET.fromstring(text), depth+1)
+                return
+            if not text.startswith(("{", "[")):
+                return
+            value = json.loads(text)
+        if isinstance(value, ET.Element):
+            for child in value:
+                tag = child.tag.rsplit("}", 1)[-1]
+                if tag in fields:
+                    add(child.text)
+                elif tag in wrappers:
+                    visit(child, depth+1)
+        elif isinstance(value, list) and len(value) == 1:
+            visit(value[0], depth+1)
+        elif isinstance(value, dict):
+            ref = _pick(value, "docId", "documentId", "doc_id")
+            if ref and ref != doc_id:
+                raise ValueError("ID")
+            for key in fields:
+                add(value.get(key))
+            for key in wrappers:
+                if value.get(key):
+                    visit(value[key], depth+1)
+            products = value.get("products")
+            if not found and isinstance(products, list):
+                for item in products:
+                    if isinstance(item, dict):
+                        for key in fields:
+                            add(item.get(key))
+                        if len(found)>1:
+                            break
+    try:
+        visit(info)
+    except (ValueError, RecursionError, ET.ParseError, LookupError):
+        return ""
+    return next(iter(found)) if len(found)==1 else ""
+
+
+def _wd_document_lines(card, doc_id, inn):
+    """Только строки самого документа. Не включать коды из ошибок, связей или вложений."""
+    import base64
+    import xml.etree.ElementTree as ET
+    wrappers = ("body", "document", "content", "data", "results", "receipt", "withdrawal",
+                "productDocument", "product_document")
+    fields = ("cis", "ki", "uit_code", "uitCode", "uitu_code", "uituCode", "code")
+    result = {}
+    def visit(obj, depth=0):
+        if depth > 7:
+            return
+        if isinstance(obj, str):
+            text = obj.lstrip("\ufeff \t\r\n")
+            if text.startswith(("ey","ew","PD","PH","77u/")):
+                text = base64.b64decode("".join(text.split()), validate=True).decode("utf-8-sig").strip()
+            if text.startswith("<"):
+                if "<!DOCTYPE" in text or "<!ENTITY" in text:
+                    raise ValueError("XML")
+                obj = ET.fromstring(text)
+            elif text.startswith(("{","[")):
+                obj = json.loads(text)
+        if isinstance(obj, ET.Element):
+            data, products = {}, []
+            for node in obj:
+                key = node.tag.rsplit("}",1)[-1]
+                if key in wrappers:
+                    visit(node, depth+1)
+                elif key in ("product","products"):
+                    for item in (list(node) if key=="products" and any(
+                            c.tag.rsplit("}",1)[-1]=="product" for c in node) else [node]):
+                        products.append({c.tag.rsplit("}",1)[-1]:c.text for c in item})
+                else:
+                    data[key] = node.text
+            if products:
+                data["products"] = products
+            obj = data
+        if isinstance(obj, list):
+            if len(obj) != 1:
+                raise ValueError("Несколько документов")
+            return visit(obj[0], depth+1)
+        if not isinstance(obj, dict):
+            return
+        ref = _pick(obj,"docId","documentId","doc_id")
+        owner = _pick(obj,"inn","participantInn","participant_inn","senderInn","sender_inn")
+        if (ref and ref != doc_id) or (owner and inn and owner != inn):
+            raise ValueError("Другой документ или ИНН")
+        for field, names in (("doc_name",("primary_document_custom_name","primaryDocumentCustomName")),
+                             ("action_date",("action_date","actionDate"))):
+            value = _pick(obj,*names)
+            if value:
+                result[field] = value[:10] if field=="action_date" else value
+        for key in ("products","cises","codes"):
+            lines = obj.get(key)
+            if not isinstance(lines, list) or not lines:
+                continue
+            codes = []
+            for line in lines:
+                value = _pick(line,*fields) if isinstance(line, dict) else line
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError("Неполный список")
+                codes.append(value.strip())
+            if len(set(codes)) != len(codes) or ("items" in result and set(result["items"]) != set(codes)):
+                raise ValueError("Неоднозначный состав")
+            result["items"] = codes
+        for key in wrappers:
+            if obj.get(key):
+                visit(obj[key], depth+1)
+    try:
+        visit(card)
+    except (ValueError, RecursionError, ET.ParseError, LookupError):
+        return {}
+    return result
+
+
+def _wd_remote_positions(client, packet, say, stop=None):
+    """Состав из ЧЗ на момент запроса. Для уже выведенных кодов не применяем проверку допуска к списанию."""
+    result = dict(packet)
+    codes = result.pop("items")
+    result.update(codes=len(codes), units="—", positions=[], partial=True)
+    pending = [(code, code) for code in codes]
+    seen = set(codes)
+    items, meta = {}, {}
+    failed = set()
+    for depth in range(8):
+        if not pending:
+            break
+        following = []
+        for start in range(0,len(pending),CHZ_BATCH):
+            _check_send_stop(stop)
+            batch = pending[start:start+CHZ_BATCH]
+            say(-1, f"Выписка ЧЗ · {'вложения' if depth else 'коды'} · {start+len(batch)} из {len(pending)}…")
+            records = client.cises_info([c for c,_ in batch], None, stop)
+            _check_send_stop(stop)
+            for code, root in batch:
+                record = records.get(code)
+                info = ChzInfo.from_record(code,record)
+                kind = _package_type(record)
+                level = _kind_of(kind)
+                if not info.found or info.cis != code or not level:
+                    failed.add(root)
+                    continue
+                if not depth:
+                    kind = "UNIT" if level=="U" else "GROUP" if level=="G" else "BOX"
+                    items[root] = WdItem(code,cis=code,kind=kind,gtin=info.gtin,product=info.product,ok=True)
+                item = items[root]
+                if level=="U":
+                    item.units += 1
+                    if depth:
+                        item.contents.append(code)
+                        meta[code] = info.gtin,info.product
+                    continue
+                if not info.child_codes or len(info.child_codes)!=info.children:
+                    failed.add(root)
+                    continue
+                for child in info.child_codes:
+                    if child in seen:
+                        failed.add(root)
+                        if child in items:
+                            failed.add(child)
+                        continue
+                    seen.add(child)
+                    following.append((child,root))
+        pending = following
+    failed.update(root for _,root in pending)
+    valid = [item for root,item in items.items() if root not in failed and item.units]
+    _wd_resolve_products(client,[it for it in valid if it.kind=="BOX"],meta,say,stop)
+    result["positions"] = wd_positions(valid)
+    missing = len(codes)-len(valid)
+    if missing:
+        result["positions"].append(dict(product="Состав не подтверждён ЧЗ",gtin="",codes=missing,
+                                        units=0,packs=0,boxes=0,unknown=True))
+    else:
+        result.update(units=sum(it.units for it in valid),partial=False)
+    return result
+
+
+def _wd_load_reason(client, pg, doc_id, info, detail, stop, collect=None):
+    """Дочитывание для журнала не участвует в выборе номера и отправке."""
+    saved_reason = ""
+    for card, method in ((info, "document_content"), (detail, "document_info")):
+        _check_send_stop(stop)
+        if card is None:
+            try:
+                card = getattr(client, method)(doc_id, pg)
+            except Exception as exc:
+                log_event("withdrawal_reason_unavailable", {"method": method, "error": type(exc).__name__})
+                return saved_reason
+        _check_send_stop(stop)
+        reason = _wd_doc_reason(card, doc_id)
+        if collect is not None and collect(card):
+            collect = None
+        if reason:
+            saved_reason = reason
+        if saved_reason and collect is None:
+            break
+    return saved_reason
+
+
+def _wd_history_rows(docs, pg, inn, known, reasons=None, statements=None):
+    rows = []
+    for doc in docs:
+        brief = _doc_brief(doc)
+        key = brief["id"]
+        if not key or (inn and brief["sender_inn"] and inn != brief["sender_inn"]):
+            continue
+        rows.append(dict(doc_id=key, pg=pg, number=str(known.get(key) or "—"),
+                         sent_at=brief["when"] or brief["date"], status=brief["status"].upper(),
+                         codes=_pick(doc, "cisCount", "codesCount") or "—", units="—",
+                         reason=(reasons or {}).get(key) or _wd_doc_reason(doc, key) or "—", remote=True, inn=inn))
+        rows[-1].update((statements or {}).get(key, {}))
+    return rows
+
+
+def _wd_combined(local, remote, pg, inn):
+    """Сетевые записи не пишем в журнал списаний и не используем как подтверждение количества."""
+    rows = [dict(r) for r in local if r.get("pg") == pg and (not inn or not r.get("inn") or r["inn"] == inn)]
+    by_id = {r["doc_id"]: r for r in rows if r.get("doc_id")}
+    for doc in remote:
+        key = doc.get("doc_id")
+        if not key or doc.get("pg") != pg:
+            continue
+        row = by_id.get(key)
+        if row is None:
+            by_id[key] = dict(doc)
+            rows.append(by_id[key])
+        else:
+            if doc.get("status") and row.get("status") not in CHZ_DOC_FINAL:
+                row["status"] = doc["status"]
+            if not row.get("reason") or row["reason"] == "—":
+                row["reason"] = doc.get("reason") or "—"
+    return sorted(rows, key=lambda r: r.get("sent_at") or "", reverse=True)
+
+
 def wd_sync_from_chz(client: "ChzClient", pg: str,
                      progress: Optional[Callable[[float, str], None]] = None,
-                     stop: Optional[threading.Event] = None, reserved=None) -> Optional[int]:
+                     stop: Optional[threading.Event] = None, reserved=None, *, history=None) -> Optional[int]:
     """Для пива отделяем последний успешный документ по дате от множества занятых номеров."""
     say = progress or (lambda frac, text: None)
     say(-1.0, "Сверяю номер вывода с Честным знаком…")
@@ -27741,6 +28240,13 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
     chronological = pg == "beer"
     cache_key = f"dated-v1:{pg}:{getattr(client, 'inn', '')}" if chronological else pg
     known = dict(cache.get(cache_key) or {})
+    if history is not None:
+        inn = getattr(client, "inn", "")
+        history.update(inn=inn, pg=pg, docs=docs, known=known)
+        reasons = history.setdefault("reasons", {})
+        local_ids = {row["doc_id"] for row in wd_journal(5000, pg)
+                     if row.get("doc_id") and row.get("reason") in dict(WD_REASONS)
+                     and (not row.get("inn") or row["inn"] == inn)}
     used = set()
     dated = []
     undated = set()
@@ -27755,16 +28261,49 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
         doc_id = brief["id"]
         status = brief["status"].upper()
         say(i / max(1, len(docs)), f"Номер документа вывода {i + 1} из {len(docs)}…")
+        need_reason = (history is not None and doc_id and doc_id not in local_ids
+                       and not (inn and brief["sender_inn"] and inn != brief["sender_inn"]))
+        collect = None
+        if need_reason and "statements" in history and doc_id not in history["statements"]:
+            def collect(card):
+                packet = _wd_document_lines(card, doc_id, inn)
+                if not packet.get("items"):
+                    return False
+                count = _pick(doc, "cisCount", "codesCount")
+                if count.isdigit() and int(count)>0 and int(count)!=len(packet["items"]):
+                    return False
+                try:
+                    summary = _wd_remote_positions(client,packet,say,stop)
+                except Exception as exc:
+                    _check_send_stop(stop)
+                    log_event("withdrawal_positions_unavailable",error=type(exc).__name__)
+                    summary = dict(codes=len(packet["items"]),units="—",partial=True)
+                history["statements"][doc_id] = summary
+                return True
+        if need_reason:
+            reason = _wd_doc_reason(doc, doc_id) or reasons.get(doc_id)
+            if reason:
+                reasons[doc_id] = reason
+                need_reason = False
         if doc_id and doc_id in known:
             number = known[doc_id]
+            if need_reason or collect:
+                loaded = _wd_load_reason(client, pg, doc_id, None, None, stop, collect)
+                if loaded:
+                    reasons[doc_id] = loaded
         else:
             info = client.document_content(doc_id, pg) if doc_id else None
             _check_send_stop(stop)
             number = wd_doc_primary_number(info, doc_id)
+            detail = None
             if number is None and doc_id and hasattr(client, "document_info"):
                 detail = client.document_info(doc_id, pg)
                 _check_send_stop(stop)
                 number = wd_doc_primary_number(detail, doc_id)
+            if need_reason or collect:
+                loaded = _wd_load_reason(client, pg, doc_id, info or {}, detail, stop, collect)
+                if loaded:
+                    reasons[doc_id] = loaded
             status = str(brief.get("status") or "").upper()
             if number is None and doc_id and status == "CHECKED_OK":
                 if journal is None:
@@ -27954,7 +28493,7 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
             n_used = _wd_int(number)
             if n_used is not None and (wd_counter_last(pg) or 0) < n_used:
                 wd_counter_set(pg, n_used, f"отправлен документ {sent.doc_id}")
-            rec = {"doc_id": sent.doc_id, "number": number, "pg": pg, "codes": len(codes), "units": sent.units,
+            rec = {"doc_id": sent.doc_id, "inn": check.inn, "number": number, "pg": pg, "codes": len(codes), "units": sent.units,
                    "reason": p.reason, "doc_name": p.doc_name, "action_date": p.action_date,
                    "sent_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "status": "SENT",
                    "positions": wd_positions(items)}
@@ -28075,6 +28614,13 @@ def wd_statement_view(rec: Dict[str, Any]) -> Dict[str, Any]:
                      "codes": int(pos.get("codes") or 0)})
     if rows:
         packs, units, codes_n = (sum(r[k] for r in rows) for k in ("packs", "units", "codes"))
+        if rec.get("remote") and rec.get("partial"):
+            units = "—"
+            for row, original in zip(rows,rec["positions"]):
+                if original.get("unknown"):
+                    row.update(units="—",packs="—",shared=True)
+    elif rec.get("remote"):
+        packs, units, codes_n = "—", "—", rec.get("codes") or "—"
     else:
         packs, units, codes_n = 0, int(rec.get("units") or 0), int(rec.get("codes") or 0)
     return {"rows": rows, "packs": packs, "units": units, "codes": codes_n, "has_lines": bool(rows)}
@@ -28138,7 +28684,10 @@ def _write_positions_pdf(path: str, title: str, intro: str, rows: List[Dict[str,
         y -= 4
     c.setFont(bold, 11)
     boxes = sum(r.get("boxes", 0) for r in rows)
-    c.drawString(left, y, f"Позиций: {_wd_product_count(rows)}. Упаковок: {packs}. КИТУ: {boxes}. Штук: {units}. Кодов: {codes_n}.")
+    positions = _wd_product_count(rows)
+    if units == "—":
+        boxes = packs = positions = "—"
+    c.drawString(left, y, f"Позиций: {positions}. Упаковок: {packs}. КИТУ: {boxes}. Штук: {units}. Кодов: {codes_n}.")
     y -= 20
     if rows:
         header_row()
@@ -28194,7 +28743,11 @@ def write_withdrawal_statement_pdf(path: str, rec: Dict[str, Any]) -> None:
     extra = (f"Отправлен: {rec.get('sent_at') or '—'}. Статус в Честном знаке: {status}. "
              f"Номер документа ЧЗ: {rec.get('doc_id') or '—'}.")
     note = ""
-    if not view["has_lines"]:
+    if rec.get("remote"):
+        note = "Восстановлено по данным ЧЗ. Состав упаковок на момент запроса."
+        if view["units"] == "—":
+            note += " Неполные сведения. Прочерк означает, что количество не подтверждено."
+    elif not view["has_lines"]:
         note = ("Список товаров в этом документе не сохранился: его отправляли версией, которая ещё "
                 "не записывала позиции. Ниже — только общий итог по кодам и штукам.")
     _write_positions_pdf(path, "Выписка по выводу из оборота", f"{intro} {extra}",
@@ -28227,6 +28780,7 @@ class WithdrawTab(ttk.Frame):
         self._journal_rows: List[Dict[str, Any]] = []
         self._following = False
         self._number_sync = False
+        self._remote_history = {}
         self._build()
         self.load_number()
         self.after(1500, self.refresh_journal)
@@ -28359,7 +28913,7 @@ class WithdrawTab(ttk.Frame):
         self.lbl_journal.pack(fill="x")
         jb = ttk.Frame(f2, padding=(0, 4))
         jb.pack(fill="x")
-        ttk.Button(jb, text="Обновить статусы из ЧЗ", command=self.update_statuses).pack(side="left")
+        ttk.Button(jb, text="Обновить журнал из ЧЗ", command=self.update_statuses).pack(side="left")
         ttk.Button(jb, text="Подробно (ответ ЧЗ)…", command=self.journal_details).pack(side="left", padx=6)
         ttk.Button(jb, text="Выписка в PDF…", command=self.save_journal_pdf).pack(side="left")
         ttk.Button(jb, text="Вложения…", command=lambda: self.show_boxes(True)).pack(side="left", padx=6)
@@ -28482,25 +29036,49 @@ class WithdrawTab(ttk.Frame):
             note = (note + ". " if note else "") + "Войдите в Честный знак, чтобы сверить номер с другими компьютерами"
         self.lbl_number.configure(text=note)
 
-    def sync_number(self, ask_login: bool = False):
+    def sync_number(self, ask_login: bool = False, *, refresh_pending=False):
         """Фоном сверить номера вывода выбранной группы с Честным знаком."""
         if self.busy or getattr(self, "_number_sync", False):
             return
         if not self.app.chz.client.logged_in and not ask_login:
             self.load_number()
+            self.refresh_journal()
             return
         pg = self._pg()
         previous = self.number_var.get().strip()
         self.stop_flag.clear()
         self._number_sync = True
+        history = {}
 
         def work(progress):
-            wd_sync_from_chz(self.app.chz.client, pg, progress, self.stop_flag)
+            client = self.app.chz.client
+            if refresh_pending:
+                pending = [r for r in wd_journal(5000, pg) if _wd_pending(r)
+                           and (not r.get("inn") or r["inn"] == client.inn)]
+                history["changed"] = wd_refresh_pending(client, pending, progress, self.stop_flag, len(pending))
+            previous_rows = self._remote_history.get((client.inn, pg), [])
+            keys = ("codes","units","positions","partial","doc_name","action_date")
+            history["statements"] = {r["doc_id"]: {k:r[k] for k in keys if k in r}
+                                     for r in previous_rows if r.get("positions") and not r.get("partial")}
+            history["reasons"] = {r["doc_id"]: r["reason"] for r in previous_rows
+                                  if r.get("reason") in dict(WD_REASONS)}
+            wd_sync_from_chz(client, pg, progress, self.stop_flag, history=history)
             return pg
 
-        def done(synced_pg):
+        def finish_history():
             self._number_sync = False
-            if synced_pg != self._pg():
+            if "docs" in history:
+                inn = history["inn"]
+                self._remote_history[inn, pg] = _wd_history_rows(history["docs"], pg, inn, history["known"], history["reasons"], history["statements"])
+            self.refresh_journal()
+            self._touch_balances(history.get("changed", 0))
+            if pg != self._pg():
+                self.after_idle(self.sync_number)
+                return False
+            return True
+
+        def done(synced_pg):
+            if not finish_history():
                 return
             n, note = wd_next_number(synced_pg)
             current = self.number_var.get().strip()
@@ -28510,7 +29088,8 @@ class WithdrawTab(ttk.Frame):
             self.status.configure(text=note or "Номер сверен с Честным знаком.")
 
         def failed(exc):
-            self._number_sync = False
+            if not finish_history():
+                return
             self.load_number()
             self.status.configure(text=f"Номер с Честным знаком не сверен: {_short(str(exc), 220)}")
             if ask_login:
@@ -29119,9 +29698,10 @@ class WithdrawTab(ttk.Frame):
 
     def _follow_once(self) -> None:
         """Тихо спросить Честный знак про документы, которые ещё обрабатываются."""
-        if self._following or self.busy or not self.app.chz.client.logged_in:
+        if self._following or self.busy or self._number_sync or not self.app.chz.client.logged_in:
             return
-        rows = [r for r in wd_journal(100) if _wd_pending(r)]
+        rows = [r for r in wd_journal(100) if _wd_pending(r)
+                and (not r.get("inn") or r["inn"] == self.app.chz.client.inn)]
         if not rows:
             return
         self._following = True
@@ -29146,18 +29726,24 @@ class WithdrawTab(ttk.Frame):
     def refresh_journal(self):
         pg = self._pg()
         name = dict(CHZ_PRODUCT_GROUPS).get(pg, pg)
-        rows = wd_journal(pg=pg)
+        client = self.app.chz.client
+        inn = client.inn if client.logged_in else ""
+        remote = self._remote_history.get((inn, pg), []) if inn else []
+        rows = _wd_combined(wd_journal(5000, pg), remote, pg, inn)
         self._journal_rows = rows
         if hasattr(self, "lbl_journal"):
             last_report = next((f"№{r['number']} · {r['contents_report']}" for r in rows
                                 if r.get("contents_report") and r.get("number")), "")
-            self.lbl_journal.configure(text=f"Документы группы «{name}»: {len(rows)}. " + last_report)
+            extra = sum(bool(r.get("remote")) for r in rows)
+            self.lbl_journal.configure(text=f"«{name}» · всего {len(rows)}, только из ЧЗ {extra}. " + last_report)
         tree = self.jtree
         tree.delete(*tree.get_children())
         for i, r in enumerate(rows):
             status = str(r.get("status") or "")
             tag = "ok" if status in CHZ_DOC_GOOD else ("bad" if status in CHZ_DOC_FINAL else "wait")
             text = CHZ_DOC_STATUS_RU.get(status, "отправлен, статус ещё не получен" if status == "SENT" else status)
+            if r.get("remote"):
+                text = "ЧЗ · " + (text or "статус неизвестен")
             if r.get("contents_report"):
                 text += " · " + r["contents_report"]
             tree.insert("", "end", iid=str(i), tags=(tag,),
@@ -29167,23 +29753,10 @@ class WithdrawTab(ttk.Frame):
                                 text, r.get("doc_id", "")))
 
     def update_statuses(self):
-        rows = [r for r in self._journal_rows if _wd_pending(r)]
-        if not rows:
-            self.status.configure(text="У выбранной группы все документы уже обработаны.")
+        if self.busy or self._number_sync or self._following:
+            self.status.configure(text="Идёт проверка. Обновите журнал после её завершения.")
             return
-
-        def work(progress):
-            return wd_refresh_pending(self.app.chz.client, rows, progress, limit=len(rows))
-
-        def done(n):
-            self.refresh_journal()
-            self.status.configure(text=f"Статусы дочитаны. Изменилось: {n}.")
-            self._touch_balances(n)
-
-        def failed(exc):
-            self.status.configure(text=f"Статусы не обновлены: {_short(str(exc), 300)}")
-
-        self.app.chz.run(self, work, done, failed, self._on_progress)
+        self.sync_number(True, refresh_pending=True)
 
     def show_boxes(self, journal=False):
         rec = self._selected_journal() if journal else None
@@ -29279,6 +29852,8 @@ class WithdrawTab(ttk.Frame):
                  f"Причина: {dict(WD_REASONS).get(r.get('reason', ''), r.get('reason', ''))}",
                  f"Отправлен: {r.get('sent_at', '')}",
                  f"Статус: {CHZ_DOC_STATUS_RU.get(r.get('status', ''), r.get('status', ''))}"]
+        if r.get("remote"):
+            lines.append("Из истории ЧЗ. Состав восстановлен по доступным данным. Прочерк означает, что сведения не получены.")
         if r.get("contents_report"):
             lines.append(r["contents_report"])
         positions = r.get("positions") or []
@@ -29288,7 +29863,7 @@ class WithdrawTab(ttk.Frame):
             for pos in positions:
                 if isinstance(pos, dict):
                     lines.append(f"• {pos.get('product') or pos.get('gtin') or '—'}: "
-                                 f"кодов {pos.get('codes', 0)}, штук {pos.get('units', 0)}")
+                                 f"кодов {pos.get('codes', 0)}, штук {'—' if pos.get('unknown') else pos.get('units', 0)}")
         if r.get("errors"):
             lines += ["", "Ошибки:"] + [f"• {e}" for e in r["errors"]]
         _text_dialog(self.app, "Вывод из оборота", "\n".join(lines))
@@ -29305,6 +29880,9 @@ class WithdrawTab(ttk.Frame):
         if rec is None:
             self.status.configure(text="Выделите документ в журнале.")
             return
+        if rec.get("remote") and rec.get("inn") != self.app.chz.client.inn:
+            self.status.configure(text="Войдите за организацию документа и обновите журнал.")
+            return
         view = wd_statement_view(rec)
         number = re.sub(r"[^\w.-]+", "_", str(rec.get("number") or "бн"), flags=re.U).strip("_") or "бн"
         sent = str(rec.get("sent_at") or "")[:10].replace("-", "") or datetime.now().strftime("%Y%m%d")
@@ -29316,6 +29894,11 @@ class WithdrawTab(ttk.Frame):
             return
         self.last_dir = os.path.dirname(path)
         note = "" if view["has_lines"] else " Список товаров в журнале не сохранился — в PDF только итог."
+        if rec.get("remote") and view["units"] == "—":
+            note = " ЧЗ не подтвердил полный состав. В выписке есть прочерки."
+            if not messagebox.askyesno(APP_TITLE, "ЧЗ не вернул полный состав. Сохранить неполную выписку с прочерками?",
+                                        parent=self.root):
+                return
 
         def failed(exc):
             show_error(APP_TITLE, f"Не удалось сохранить выписку:\n{exc}", parent=self.root)
@@ -31616,7 +32199,7 @@ def run_selftest(args: List[str]) -> int:
                         or any(r.kind != "P" for r in only_p["rows"])
                         or store.query(bounds)["matched"] != 257
                         or again["matched"] != 254 or again["badge"] != q["badge"]
-                        or "ix_codes_kind_exp" not in names or "ix_codes_status" not in names):
+                        or not any(name.startswith("ix_codes_kind_exp") for name in names) or not any(name.startswith("ix_codes_status") for name in names)):
                     raise RuntimeError(f"{how}: отбор штук, упаковок и палет неверен: "
                                        f"{only_u['matched']}, {only_g['matched']}, {only_p['matched']}")
         finally:
@@ -32475,6 +33058,141 @@ def run_selftest(args: List[str]) -> int:
     step("сроки годности: параллельные запросы", expiry_stream_check)
     step("сроки годности: коды на балансе (имитация ЧЗ)", expiry_check)
 
+    def saved_groups_check():
+        from unittest.mock import MagicMock
+        base = ExpiryStore(Path(tmp)/"saved-groups.sqlite3")
+        bounds = ("2026-12-25", "2027-03-25", "2027-06-25")
+        def load(groups, commit=True):
+            with base.writer(draft=True) as db:
+                rows = [(code, pg, "U", "001", "Товар", "WAIT_SHIPMENT" if code=="s" else "", "",
+                         "2026-12-01", "", "2025-01-01", "", 0, 0, "INTRODUCED")
+                        for pg, codes in groups.items() for code in codes]
+                base.stage_add(db, rows)
+                base.finalize(db, {"pgs":json.dumps(list(groups)), "inn":"test",
+                                   "refreshed":"2026-12-25 01:00"}, commit=commit)
+        def codes(pg):
+            view = base.group_store(pg)
+            assert view.meta()["pgs"] == [pg]
+            return [r.cis for r in view.iter_rows(bounds)]
+        load({"beer":"abc","water":"ws"})
+        assert codes("water") == ["w","s"]
+        load({"nabeer":"n"})
+        load({"softdrinks":"x"})
+        load({"beer":"d"}, False)
+        base = ExpiryStore(base.path)
+        assert codes("beer") == list("abc")
+        view = base.group_store("beer")
+        first = view.query(bounds,limit=1)
+        second = view.query(bounds,limit=1,page=1,cursor=first["next_cursor"])
+        assert first["matched"] == 3 and second["rows"][0].cis == "b"
+        assert view.balances(["beer"])[0]["units"] == 3
+        client = MagicMock(inn="test")
+        client.info_chunk.side_effect = lambda codes, **kw: {c:{"status":"RETIRED"} for c in codes}
+        assert expiry_sync_statuses(client, view, workers=1, pause=0)["processed"] == 3
+        assert codes("beer") == [] and codes("water") == ["w","s"]
+        assert view.meta().get("status_sync") and not base.meta().get("status_sync")
+        load({"beer":"d"})
+        assert codes("beer")==["d"] and codes("water")==["w","s"]
+        summary = base.group_summary(bounds, True, lambda *a: None)
+        assert set(summary)==set(EXPIRY_PGS) and all(v[1]["expired"]==1 for v in summary.values())
+        load({"water":"q"})
+        with closing(base.connect()) as db:
+            assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+            assert len(base._slots(db))==3
+        assert codes("water")==["q"] and codes("beer")==["d"]
+        return "четыре группы, смешанный файл, откат, перезапуск, страницы и статусы"
+
+    step("сроки годности: отдельные остатки", saved_groups_check)
+
+    def wd_remote_pdf_check():
+        import base64
+        from unittest.mock import patch, MagicMock
+        client = MagicMock(inn="demo")
+        codes = [f"u{i}" for i in range(2953)] + [f"b{i}" for i in range(6)]
+        payload = wd_document_json("demo", WdParams(action_date="2026-12-25", doc_name="Списание"), "14", codes)
+        card = {"docId":"test", "body":base64.b64encode(payload).decode()}
+        client.document_content.return_value = card
+        def lookup(batch, *args):
+            assert len(batch)<=CHZ_BATCH
+            return {c: (dict(status="RETIRED",packageType="BOX",child=[f"{c}x{i}" for i in range(12)])
+                        if c.startswith("b") and "x" not in c else
+                        dict(status="RETIRED",packageType="UNIT",gtin="00000000000001" if "x" in c else "00000000000002",
+                             productName="Вложенный товар" if "x" in c else "Штучный товар")) for c in batch}
+        client.cises_info.side_effect = lookup
+        docs = [dict(docId="test", status="CHECKED_OK", docDate="2026-12-25")]
+        with patch.dict(globals(), wd_chz_withdrawals=lambda *a:docs, wd_journal=lambda *a:[],
+                        _wd_chz_cache=lambda:{"dated-v1:beer:demo":{"test":14}},
+                        _wd_chz_cache_save=MagicMock(), _wd_counters=lambda:{}, wd_counter_set=MagicMock(),
+                        wd_counter_last=lambda *a:None, send_signed_document=MagicMock()) as env:
+            history = {"statements":{}}
+            assert wd_sync_from_chz(client,"beer",history=history)==14
+            rec = _wd_history_rows(**history)[0]
+            assert (rec["codes"],rec["units"],rec["reason"])==(2959,3025,"UTILIZATION")
+            assert any(r["boxes"]==6 and r["units"]==72 for r in rec["positions"])
+            assert wd_statement_view(rec)["units"]==3025
+            out = Path(tmp)/"remote-statement.pdf"
+            write_withdrawal_statement_pdf(str(out),rec)
+            assert out.read_bytes().startswith(b"%PDF")
+            env["send_signed_document"].assert_not_called()
+        assert not _wd_document_lines(card,"other","demo")
+        assert not _wd_document_lines(card,"test","other")
+        xml = "<receipt><products><product><cis>x</cis></product></products></receipt>"
+        assert _wd_document_lines(xml,"test","demo")["items"]==["x"]
+        client.cises_info.side_effect = lambda *a: {}
+        missing = dict(_wd_remote_positions(client,dict(items=["b"]),lambda *a:None),remote=True)
+        assert wd_statement_view(missing)["units"]=="—" and missing["codes"]==1
+        write_withdrawal_statement_pdf(str(out),missing)
+        return "2953 штуки и 6 КИТУ, 2959 кодов, 3025 штук, PDF и неполные данные"
+
+    step("вывод из оборота: выписка с другого ПК", wd_remote_pdf_check)
+
+    def wd_remote_reason_check():
+        import base64
+        from unittest.mock import patch, MagicMock
+        packet = base64.b64encode(b'{"action":"UTILIZATION"}').decode()
+        assert _wd_doc_reason({"body":packet},"a")=="UTILIZATION"
+        assert _wd_doc_reason({"body":"<receipt><action>EXPIRATION</action></receipt>"},"a")=="EXPIRATION"
+        assert _wd_doc_reason({"products":[{"withdrawal_type":"LOSS"}]},"a")=="LOSS"
+        assert not _wd_doc_reason({"document_type":"OTHER", "products":[{"action":"LOSS"},{"action":"OTHER"}]},"a")
+        assert not _wd_doc_reason({"docId":"b","action":"LOSS"},"a")
+        docs = [dict(docId=k, status="CHECKED_OK", docDate="2026-12-21") for k in "abcd"]
+        client = MagicMock(inn="test")
+        def fetch(key, group):
+            if key=="c":
+                raise ChzError("нет доступа")
+            return dict(body=json.dumps({"action":"UTILIZATION" if key=="a" else "EXPIRATION",
+                                         "document_number": "14"}))
+        client.document_content.side_effect = fetch
+        with patch.dict(globals(), wd_chz_withdrawals=lambda *a:docs,
+                        wd_journal=lambda *a:[dict(doc_id="d",reason="LOSS")],
+                        _wd_chz_cache=lambda:{"dated-v1:beer:test":{"a":13,"c":15,"d":16}},
+                        _wd_chz_cache_save=MagicMock(), _wd_counters=lambda:{}, wd_counter_set=MagicMock(),
+                        wd_counter_last=lambda *a:None):
+            history = {}
+            assert wd_sync_from_chz(client,"beer",history=history)==16
+            rows = _wd_history_rows(**history)
+            assert [r["reason"] for r in rows[:3]]==["UTILIZATION","EXPIRATION","—"]
+            assert [c.args[0] for c in client.document_content.call_args_list]==list("abc")
+            client.document_content.reset_mock()
+            assert wd_sync_from_chz(client,"beer")==16
+            client.document_content.assert_called_once_with("b","beer")
+        return "старые номера, карточка ЧЗ, недоступная причина и независимая сверка"
+
+    step("вывод из оборота: причины с другого ПК", wd_remote_reason_check)
+
+    def remote_journal_check():
+        docs = [dict(docId=key, senderInn=inn, status="CHECKED_OK", docDate="2026-12-21")
+                for key, inn in (("a","test"),("b","test"),("c","foreign"),("b","test"))]
+        rows = _wd_history_rows(docs,"beer","test",{"a":1,"b":2})
+        local = [dict(doc_id="a",pg="beer",status="SENT",units=12,positions=[1]),
+                 dict(doc_id="z",pg="beer",status="SENT"),dict(doc_id="q",pg="water")]
+        data = {r["doc_id"]:r for r in _wd_combined(local,rows,"beer","test")}
+        assert set(data)=={"a","b","z"} and data["b"]["remote"] and data["b"]["number"]=="2"
+        assert data["a"]["positions"]==[1] and data["a"]["status"]=="CHECKED_OK"
+        assert local[0]["status"]=="SENT" and len(_wd_combined([],rows,"beer","test"))==2
+        return "второй компьютер, повтор ID, локальные позиции, ИНН и группа"
+
+    step("вывод из оборота: общий журнал ЧЗ", remote_journal_check)
     def wd_warehouses_check():
         from unittest.mock import patch, MagicMock
         from types import SimpleNamespace
@@ -32632,8 +33350,11 @@ def run_selftest(args: List[str]) -> int:
                     raise RuntimeError("повтор занятого номера или неверная подсказка")
                 env["send_signed_document"].assert_not_called()
             _wd_journal_add({"pg": "beer", "number": "16", "status": "SENT", "doc_id": "local"})
-            if wd_sync_from_chz(client, "beer") != 13 or wd_next_number("beer")[0] != 17:
+            history = {}
+            if wd_sync_from_chz(client, "beer", history=history) != 13 or wd_next_number("beer")[0] != 17:
                 raise RuntimeError("потеря локальной отправки")
+            remote = _wd_history_rows(**history)
+            assert any(r["doc_id"] == "other-pc" and r["number"] == "13" for r in remote)
         return "дата ЧЗ, старый максимум, другая группа, второй ПК и занятые номера"
 
     step("вывод из оборота: продолжение по дате", withdrawal_date_check)
