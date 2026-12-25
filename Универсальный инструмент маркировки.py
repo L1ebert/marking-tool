@@ -559,9 +559,10 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.62"
+APP_VERSION = "4.9.63"
 WHATS_NEW = (
-    "Вся просрочка выбранной группы готовится на вывод по 10 000 штук без копирования страниц.",
+    "Вся просрочка выбранной группы готовится на вывод по 50 000 штук без копирования страниц.",
+    "PDF вывода получает имя по причине, дате и товарам. Коды документа в приложении.",
     "Сроки годности: новая просрочка по сохранённым группам, отметка просмотра и отбор всей просрочки.",
     "Выписки в PDF, количество кодов и штук для документов с другого компьютера по данным ЧЗ.",
     "Журнал вывода читает причины из карточек ЧЗ, в том числе у документов с другого компьютера.",
@@ -23988,7 +23989,7 @@ def _iter_csv_file(path: str):
                 owner.close()
 
 
-WD_EXPIRED_BATCH = 10_000
+WD_EXPIRED_BATCH = 50_000
 
 
 class ExpiryStore:
@@ -27134,7 +27135,7 @@ class ExpiryTab(ttk.Frame):
                 f"Подготовить все штуки со сроком раньше {today:%d.%m.%Y} без отгрузки?\n\n"
                 "Берутся все страницы группы, независимо от поиска, выделения и фильтров. "
                 "Короба и упаковки целиком не добавляются. Вложенные штуки берутся по своим срокам.\n\n"
-                "Новая очередь заменит предыдущую для этой группы. Продолжить старую можно через "
+                "Новая очередь по 50 000 штук заменит предыдущую для этой группы. Продолжить старую можно через "
                 "«Вывод из оборота» → «Очередь просрочки…». Ничего не отправится.",parent=self.root):
             return
         self.stop_flag.clear()
@@ -28516,6 +28517,10 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
                     _check_send_stop(stop)
                     log_event("withdrawal_positions_unavailable",error=type(exc).__name__)
                     summary = dict(codes=len(packet["items"]),units="—",partial=True)
+                try:
+                    _wd_store_pdf_codes(dict(doc_id=doc_id,inn=inn),packet["items"])
+                except OSError as exc:
+                    log_event("withdrawal_pdf_codes_error",error=type(exc).__name__)
                 history["statements"][doc_id] = summary
                 return True
         if need_reason:
@@ -28742,6 +28747,10 @@ def withdrawal_send(client: "ChzClient", check: WdCheck, p: WdParams,
             if check.criteria and check.criteria.batch_ref:
                 rec["batch_ref"] = check.criteria.batch_ref
                 rec["batch_size"] = len(check.criteria.batch_codes)
+            try:
+                _wd_store_pdf_codes(rec, codes)
+            except Exception as exc:
+                log_event("withdrawal_pdf_codes_error", error=type(exc).__name__)
             boxes = _wd_boxes(items)
             if boxes:
                 try:
@@ -28871,15 +28880,89 @@ def wd_statement_view(rec: Dict[str, Any]) -> Dict[str, Any]:
     return {"rows": rows, "packs": packs, "units": units, "codes": codes_n, "has_lines": bool(rows)}
 
 
+def _wd_store_pdf_codes(rec, codes):
+    # Отдельно от журнала, чтобы не читать миллионы строк при открытии вкладки.
+    path = _wd_snapshot_path(rec["doc_id"]).with_suffix(".codes.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix("." + os.urandom(8).hex() + ".tmp")
+    try:
+        tmp.write_text(json.dumps([rec["inn"],codes],ensure_ascii=False),encoding="utf-8")
+        os.replace(tmp,path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _wd_pdf_codes(rec):
+    if not rec.get("doc_id") or not rec.get("inn"):
+        return []
+    try:
+        inn, codes = json.loads(_wd_snapshot_path(rec["doc_id"]).with_suffix(".codes.json").read_text(encoding="utf-8"))
+        if (inn == rec["inn"] and isinstance(codes,list) and len(codes)==int(rec["codes"])
+                and all(isinstance(code,str) and code for code in codes) and len(set(codes))==len(codes)):
+            return codes
+    except (OSError,ValueError,TypeError,KeyError):
+        pass
+    return []
+
+
+def _wd_pdf_name(reason, date, rows, count, number):
+    def clean(value):
+        return " ".join(re.sub(r'[<>:"/\\|?*\x00-\x1f]'," ",str(value)).split()).strip(". ")
+    names = [clean(r["product"]) or r["gtin"] or "—" for r in rows if not r.get("shared")]
+    prefix = f"{clean(reason)[:42]}, {clean(_ru_date(date[:10]))}, "
+    suffix = f", {count} кодов, №{clean(number)[:16]}.pdf"
+    def fits(name):
+        return len(name.encode("utf-16-le"))<=360 and (os.name=="nt" or len(name.encode("utf-8"))<=245)
+    full = prefix + ", ".join(names) + suffix
+    if names and fits(full):
+        return full
+    short = [re.sub(r"^(?:пивной напиток|пиво|напиток)\s+(?:(?:светлое|темное|тёмное|фильтрованное|пастеризованное)\s+)*",
+                    "",name,flags=re.I) or name for name in names]
+    for width in range(32,5,-1):
+        label = ", ".join(n[:width].rstrip() for n in short)
+        if label and fits(prefix+label+suffix):
+            return prefix+label+suffix
+    label = f"{len(names)} поз." if names else "Вывод из оборота"
+    for n in short:
+        candidate = label + ", " + n[:20].rstrip()
+        if not fits(prefix+candidate+"…"+suffix):
+            break
+        label = candidate
+    return prefix+label+("…" if short else "")+suffix
+
+
+def _wd_pdf_appendix(c, codes, font, bold, left, right, top, bottom, heading):
+    # На одной строке до трёх кодов. Спецсимволы серийных номеров сохраняются.
+    width = (right-left)/3
+    per_page = 3 * (int((top-22-bottom-10)//10)+1)
+    y = bottom
+    col = 0
+    for i,code in enumerate(codes):
+        if not col and y < bottom+10:
+            c.showPage()
+            c.setFont(bold,10)
+            c.drawString(left,top,heading[:65])
+            c.setFont(font,9)
+            c.drawRightString(right,top,f"Коды {i+1}–{min(i+per_page,len(codes))} из {len(codes)}")
+            y = top-22
+        size = min(7.5,(width-6)/max(1,c.stringWidth(code,font,1)))
+        c.setFont(font,size)
+        c.drawString(left+col*width,y,code)
+        col = (col+1)%3
+        if not col:
+            y -= 10
+
+
 def _write_positions_pdf(path: str, title: str, intro: str, rows: List[Dict[str, Any]],
-                         packs: int, units: int, codes_n: int, note: str = "") -> None:
+                         packs: int, units: int, codes_n: int, note: str = "", code_list=(), heading="") -> None:
     """Лист A4: шапка и таблица товар / GTIN / упаковки / штуки / коды."""
     from reportlab.lib.pagesizes import A4
     from reportlab.pdfgen import canvas
     font, bold = label_fonts()
     page_w, page_h = A4
     c = canvas.Canvas(path, pagesize=A4)
-    c.setTitle(title)
+    products = ", ".join(r["product"] for r in rows if not r.get("shared"))
+    c.setTitle(", ".join(filter(None,[heading or title,products,f"{codes_n} кодов"])))
     c.setCreator(f"{APP_TITLE} {APP_VERSION}")
     left, right, bottom = 36, page_w - 36, 42
     gtin_w, num_w = 96, 58
@@ -28959,6 +29042,8 @@ def _write_positions_pdf(path: str, title: str, intro: str, rows: List[Dict[str,
     y -= 6
     c.setFont(bold, 11)
     c.drawString(left, y, f"Итого: упаковок {packs}, КИТУ {boxes}, штук {units}.")
+    if code_list:
+        _wd_pdf_appendix(c,code_list,font,bold,left,right,page_h-46,bottom,heading)
     c.save()
 
 
@@ -28971,7 +29056,9 @@ def write_withdrawal_positions_pdf(path: str, check: WdCheck, p: WdParams) -> No
         path, "Позиции к выводу из оборота",
         f"{head}Причина: {_wd_reason_text(p)}. Дата вывода: {_ru_date(p.action_date)}. "
         f"Документ «{p.doc_name}» №{p.number} от {_ru_date(p.doc_date)}.",
-        rows, sum(r["packs"] for r in rows), sum(r["units"] for r in rows), sum(r["codes"] for r in rows))
+        rows, sum(r["packs"] for r in rows), sum(r["units"] for r in rows), sum(r["codes"] for r in rows),
+        code_list=[it.cis for it in check.items if it.ok and it.cis],
+        heading=f"{_wd_reason_text(p)}, {_ru_date(p.action_date)}, №{p.number}")
 
 
 def write_withdrawal_statement_pdf(path: str, rec: Dict[str, Any]) -> None:
@@ -28995,8 +29082,12 @@ def write_withdrawal_statement_pdf(path: str, rec: Dict[str, Any]) -> None:
     elif not view["has_lines"]:
         note = ("Список товаров в этом документе не сохранился: его отправляли версией, которая ещё "
                 "не записывала позиции. Ниже — только общий итог по кодам и штукам.")
+    codes = _wd_pdf_codes(rec)
+    if not codes:
+        note += " Перечень кодов недоступен. В приложении нет данных по отдельным кодам."
     _write_positions_pdf(path, "Выписка по выводу из оборота", f"{intro} {extra}",
-                         view["rows"], view["packs"], view["units"], view["codes"], note)
+                         view["rows"], view["packs"], view["units"], view["codes"], note, codes,
+                         f"{reason}, {when or (rec.get('sent_at') or '')[:10]}, №{number}")
 
 
 class WithdrawTab(ttk.Frame):
@@ -29958,7 +30049,7 @@ class WithdrawTab(ttk.Frame):
                        lambda exc: show_error(APP_TITLE, f"Не удалось сохранить:\n{exc}", parent=self.root))
 
     def save_positions_file(self, kind: str, params: WdParams, parent=None):
-        """Позиции к списанию — в PDF или Excel, без полного списка кодов."""
+        """Позиции к списанию. В PDF включаются коды документа."""
         if self.check is None or not wd_positions(self.check.items):
             self.status.configure(text="Нет позиций, которые пойдут в документ.")
             return
@@ -29971,7 +30062,8 @@ class WithdrawTab(ttk.Frame):
             if kind == "pdf":
                 path = filedialog.asksaveasfilename(
                     parent=owner, defaultextension=".pdf", filetypes=[("PDF", "*.pdf")],
-                    initialfile=f"позиции_вывода_{wd_file_slug(self.check.pg or self._pg())}_{datetime.now():%Y-%m-%d_%H%M}.pdf",
+                    initialfile=_wd_pdf_name(_wd_reason_text(params),params.action_date,wd_positions(self.check.items),
+                                             sum(1 for it in self.check.items if it.ok and it.cis),params.number),
                     initialdir=self.last_dir or None)
             else:
                 path = filedialog.asksaveasfilename(
@@ -30199,10 +30291,11 @@ class WithdrawTab(ttk.Frame):
             return
         view = wd_statement_view(rec)
         number = re.sub(r"[^\w.-]+", "_", str(rec.get("number") or "бн"), flags=re.U).strip("_") or "бн"
-        sent = str(rec.get("sent_at") or "")[:10].replace("-", "") or datetime.now().strftime("%Y%m%d")
+        sent = str(rec.get("sent_at") or "")[:10].replace(".", "-") or "без даты"
         path = filedialog.asksaveasfilename(
             parent=self.root, defaultextension=".pdf", filetypes=[("PDF", "*.pdf")],
-            initialfile=f"выписка_вывода_{wd_file_slug(str(rec.get('pg') or ''))}_{number}_{sent}.pdf",
+            initialfile=_wd_pdf_name(dict(WD_REASONS).get(rec.get("reason"),rec.get("reason") or "Вывод из оборота"),
+                                     rec.get("action_date") or sent,view["rows"],view["codes"],number),
             initialdir=self.last_dir or None)
         if not path:
             return
@@ -30228,13 +30321,23 @@ class WithdrawTab(ttk.Frame):
                         warning = " Позиции восстановлены по сохранённым вложениям."
                 except Exception as exc:
                     log_event("withdrawal_pdf_contents_error", error=type(exc).__name__)
+            if not _wd_pdf_codes(rec) and rec.get("inn") and rec.get("inn")==self.app.chz.client.inn:
+                def collect(card):
+                    codes = _wd_document_lines(card,rec["doc_id"],rec["inn"]).get("items",[])
+                    if codes and str(len(codes))==str(rec.get("codes")):
+                        _wd_store_pdf_codes(rec,codes)
+                        return True
+                    return False
+                _wd_load_reason(self.app.chz.client,rec["pg"],rec["doc_id"],None,None,None,collect)
+            if not _wd_pdf_codes(rec):
+                warning += " Перечень кодов недоступен."
             write_withdrawal_statement_pdf(path, prepared)
             return warning
 
         def done(warning):
             self.status.configure(text=f"Выписка сохранена → {path}.{warning}")
 
-        if _wd_missing_box_row(rec) is not None and self.app.chz.client.logged_in:
+        if self.app.chz.client.logged_in and rec.get("inn")==self.app.chz.client.inn:
             self.app.chz.run(self, work, done, failed, self._on_progress)
         else:
             BackgroundTask(self, lambda progress: write_withdrawal_statement_pdf(path, rec),
@@ -33552,6 +33655,16 @@ def run_selftest(args: List[str]) -> int:
 
     step("сроки годности: отдельные остатки", saved_groups_check)
 
+    def wd_pdf_name_check():
+        rows = [dict(product='Пиво "А"/Б',gtin="1"),dict(product="Сок",gtin="2")]
+        name = _wd_pdf_name("Истечение срока годности","2026-12-25",rows,50000,18)
+        assert name == "Истечение срока годности, 25.12.2026, Пиво А Б, Сок, 50000 кодов, №18.pdf"
+        long_name = _wd_pdf_name("Истечение срока годности","2026-12-25",rows*50,50000,18)
+        assert len(long_name.encode("utf-16-le"))<=360 and long_name.endswith("50000 кодов, №18.pdf")
+        return "дата, причина, позиции, спецсимволы и длинное имя"
+
+    step("вывод из оборота: название PDF", wd_pdf_name_check)
+
     def wd_remote_pdf_check():
         import base64
         from unittest.mock import patch, MagicMock
@@ -33568,13 +33681,14 @@ def run_selftest(args: List[str]) -> int:
                              productName="Вложенный товар" if "x" in c else "Штучный товар")) for c in batch}
         client.cises_info.side_effect = lookup
         docs = [dict(docId="test", status="CHECKED_OK", docDate="2026-12-25")]
-        with patch.dict(globals(), wd_chz_withdrawals=lambda *a:docs, wd_journal=lambda *a:[],
+        with patch.dict(globals(), WD_JOURNAL_FILE=Path(tmp)/"test.jsonl", wd_chz_withdrawals=lambda *a:docs, wd_journal=lambda *a:[],
                         _wd_chz_cache=lambda:{"dated-v1:beer:demo":{"test":14}},
                         _wd_chz_cache_save=MagicMock(), _wd_counters=lambda:{}, wd_counter_set=MagicMock(),
                         wd_counter_last=lambda *a:None, send_signed_document=MagicMock()) as env:
             history = {"statements":{}}
             assert wd_sync_from_chz(client,"beer",history=history)==14
             rec = _wd_history_rows(**history)[0]
+            assert _wd_pdf_codes(rec)==codes and not _wd_pdf_codes(dict(rec,inn="other"))
             assert (rec["codes"],rec["units"],rec["reason"])==(2959,3025,"UTILIZATION")
             assert any(r["boxes"]==6 and r["units"]==72 for r in rec["positions"])
             assert wd_statement_view(rec)["units"]==3025
