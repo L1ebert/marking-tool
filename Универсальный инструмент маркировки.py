@@ -559,9 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.63"
+APP_VERSION = "4.9.64"
 WHATS_NEW = (
-    "Вся просрочка выбранной группы готовится на вывод по 50 000 штук без копирования страниц.",
+    "Вся просрочка выбранной группы готовится на вывод по 200 000 штук без копирования страниц.",
     "PDF вывода получает имя по причине, дате и товарам. Коды документа в приложении.",
     "Сроки годности: новая просрочка по сохранённым группам, отметка просмотра и отбор всей просрочки.",
     "Выписки в PDF, количество кодов и штук для документов с другого компьютера по данным ЧЗ.",
@@ -23989,7 +23989,7 @@ def _iter_csv_file(path: str):
                 owner.close()
 
 
-WD_EXPIRED_BATCH = 50_000
+WD_EXPIRED_BATCH = 200_000
 
 
 class ExpiryStore:
@@ -27135,7 +27135,7 @@ class ExpiryTab(ttk.Frame):
                 f"Подготовить все штуки со сроком раньше {today:%d.%m.%Y} без отгрузки?\n\n"
                 "Берутся все страницы группы, независимо от поиска, выделения и фильтров. "
                 "Короба и упаковки целиком не добавляются. Вложенные штуки берутся по своим срокам.\n\n"
-                "Новая очередь по 50 000 штук заменит предыдущую для этой группы. Продолжить старую можно через "
+                "Новая очередь по 200 000 штук заменит предыдущую для этой группы. Продолжить старую можно через "
                 "«Вывод из оборота» → «Очередь просрочки…». Ничего не отправится.",parent=self.root):
             return
         self.stop_flag.clear()
@@ -27451,7 +27451,12 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
     res = WdCheck(inn=client.inn, criteria=criteria, pg=pg)
     seen: Dict[str, int] = {}
     inputs: List[str] = []
-    for raw in raw_codes:
+    for index, raw in enumerate(raw_codes):
+        if index % WD_CHECK_CHUNK == 0:
+            if stop is not None and stop.is_set():
+                res.stopped = True
+                return res
+            say(0.0, f"Разбираю список · {index} из {len(raw_codes)}…")
         chk = check_code(raw, fix_layout=False, prefer_ki=True)
         cands = chz_candidates(chk)
         if not cands and not re.fullmatch(r"[\x20-\x7e]{8,}", raw.strip()):
@@ -27463,8 +27468,11 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
             continue
         seen[key] = len(inputs)
         inputs.append(raw.strip())
+    del seen
     total = len(inputs)
     infos: Dict[str, ChzInfo] = {}
+    groups_ok = {pg} if pg else set(EXPIRY_PGS)
+    pg_name = dict(CHZ_PRODUCT_GROUPS).get(pg, pg)
     for start in range(0, total, WD_CHECK_CHUNK):
         if stop is not None and stop.is_set():
             res.stopped = True
@@ -27472,62 +27480,65 @@ def withdrawal_check(client: "ChzClient", raw_codes: Sequence[str], criteria: Op
         chunk = inputs[start:start + WD_CHECK_CHUNK]
         say(start / max(1, total), f"Проверяю коды в Честном знаке: {start} из {total}…")
         got = chz_lookup_raw(client, chunk, None, stop, prefer_ki=True)
-        for code, info in got.items():
+        if stop is not None and stop.is_set():
+            res.stopped = True
+            return res
+        for info in got.values():
             info.raw = {"pg": _record_pg(info.raw), "type": _package_type(info.raw),
                         "exp": _expiry_date((info.raw.get("cisInfo") or info.raw).get("expirationDate")
                                             if isinstance(info.raw, dict) else "")}
-            infos[code] = info
+        for raw in chunk:
+            info = got.get(raw)
+            item = WdItem(source=raw)
+            res.items.append(item)
+            if info is None or not info.found:
+                extra = info.error if info is not None and info.error and "Честн" not in info.error else ""
+                item.verdict = "нет в Честном знаке" + (f" ({extra})" if extra else "")
+                if info is not None and _ambiguous_93(info.requested):
+                    item.verdict += ". " + _KI_93_HINT
+                continue
+            if _ambiguous_93(info.requested) and info.cis and info.cis != info.requested:
+                item.verdict = "В ответе ЧЗ другой КИ — проверьте исходный код"
+                continue
+            meta = info.raw
+            item.cis, item.pg, item.kind = info.cis or info.requested, meta.get("pg", ""), meta.get("type", "")
+            if criteria and criteria.batch_ref and item.kind=="LEVEL0":
+                item.kind = "UNIT"
+            item.status, item.status_ex, item.owner = info.status, info.status_ex, info.owner_inn
+            item.gtin, item.product, item.expiration = info.gtin, info.product, meta.get("exp", "") or info.expiration
+            if item.kind == "UNIT":
+                item.units = 1
+            elif item.kind in ("GROUP", "LEVEL1"):
+                item.units = len(info.child_codes) or int(info.children or 0)
+            if client.inn and info.owner_inn and info.owner_inn != client.inn:
+                item.verdict = f"владелец другой (ИНН {info.owner_inn})"
+            elif info.status != "INTRODUCED":
+                item.verdict = f"статус «{info.status_ru}» — не в обороте"
+            elif info.status_ex in EXPIRY_SHIP_STATES:
+                item.verdict = f"в отгрузке ({info.status_ex_ru}) — сначала дождитесь приёмки или отмены УПД"
+            elif info.status_ex and info.status_ex != "EMPTY":
+                item.verdict = (f"доп. статус «{info.status_ex_ru or info.status_ex}» — в документ не идёт")
+            elif item.pg and item.pg not in groups_ok:
+                item.verdict = (f"товарная группа «{dict(CHZ_PRODUCT_GROUPS).get(item.pg, item.pg)}» — "
+                                + (f"в операции выбрана «{pg_name}»" if pg else "не наша"))
+            elif not item.pg:
+                item.verdict = "Честный знак не назвал товарную группу"
+            elif criteria and criteria.batch_ref and (item.kind not in ("UNIT","LEVEL0") or info.child_codes
+                    or item.cis != raw or info.owner_inn != client.inn):
+                item.verdict = "ЧЗ не подтвердил точный код, владельца или вид «штука»"
+            elif criteria is not None and criteria.mismatch(item.expiration, info.status_ex):
+                item.verdict = "не подходит под отбор: " + criteria.mismatch(item.expiration, info.status_ex)
+            elif (shelf := wd_shelf_too_long(item.expiration)):
+                item.verdict = shelf
+            else:
+                item.ok = True
+                item.verdict = "пойдёт в документ"
+            if item.ok and item.kind not in ("UNIT", "GROUP", "LEVEL1"):
+                item.units = -1                    # короб/паллета: посчитаем по вложениям ниже
+            if item.ok and item.kind != "UNIT":
+                infos[raw] = info
+        del got
     say(1.0, "Сверяю результаты…")
-    groups_ok = {pg} if pg else set(EXPIRY_PGS)
-    pg_name = dict(CHZ_PRODUCT_GROUPS).get(pg, pg)
-    for raw in inputs:
-        info = infos.get(raw)
-        item = WdItem(source=raw)
-        res.items.append(item)
-        if info is None or not info.found:
-            extra = info.error if info is not None and info.error and "Честн" not in info.error else ""
-            item.verdict = "нет в Честном знаке" + (f" ({extra})" if extra else "")
-            if info is not None and _ambiguous_93(info.requested):
-                item.verdict += ". " + _KI_93_HINT
-            continue
-        if _ambiguous_93(info.requested) and info.cis and info.cis != info.requested:
-            item.verdict = "В ответе ЧЗ другой КИ — проверьте исходный код"
-            continue
-        meta = info.raw
-        item.cis, item.pg, item.kind = info.cis or info.requested, meta.get("pg", ""), meta.get("type", "")
-        if criteria and criteria.batch_ref and item.kind=="LEVEL0":
-            item.kind = "UNIT"
-        item.status, item.status_ex, item.owner = info.status, info.status_ex, info.owner_inn
-        item.gtin, item.product, item.expiration = info.gtin, info.product, meta.get("exp", "") or info.expiration
-        if item.kind == "UNIT":
-            item.units = 1
-        elif item.kind in ("GROUP", "LEVEL1"):
-            item.units = len(info.child_codes) or int(info.children or 0)
-        if client.inn and info.owner_inn and info.owner_inn != client.inn:
-            item.verdict = f"владелец другой (ИНН {info.owner_inn})"
-        elif info.status != "INTRODUCED":
-            item.verdict = f"статус «{info.status_ru}» — не в обороте"
-        elif info.status_ex in EXPIRY_SHIP_STATES:
-            item.verdict = f"в отгрузке ({info.status_ex_ru}) — сначала дождитесь приёмки или отмены УПД"
-        elif info.status_ex and info.status_ex != "EMPTY":
-            item.verdict = (f"доп. статус «{info.status_ex_ru or info.status_ex}» — в документ не идёт")
-        elif item.pg and item.pg not in groups_ok:
-            item.verdict = (f"товарная группа «{dict(CHZ_PRODUCT_GROUPS).get(item.pg, item.pg)}» — "
-                            + (f"в операции выбрана «{pg_name}»" if pg else "не наша"))
-        elif not item.pg:
-            item.verdict = "Честный знак не назвал товарную группу"
-        elif criteria and criteria.batch_ref and (item.kind not in ("UNIT","LEVEL0") or info.child_codes
-                or item.cis != raw or info.owner_inn != client.inn):
-            item.verdict = "ЧЗ не подтвердил точный код, владельца или вид «штука»"
-        elif criteria is not None and criteria.mismatch(item.expiration, info.status_ex):
-            item.verdict = "не подходит под отбор: " + criteria.mismatch(item.expiration, info.status_ex)
-        elif (shelf := wd_shelf_too_long(item.expiration)):
-            item.verdict = shelf
-        else:
-            item.ok = True
-            item.verdict = "пойдёт в документ"
-        if item.ok and item.kind not in ("UNIT", "GROUP", "LEVEL1"):
-            item.units = -1                    # короб/паллета: посчитаем по вложениям ниже
     # коробы и паллеты: вложения (сколько штук выбудет; какие коды списка уже внутри)
     inside_of: Dict[str, str] = {}           # псевдоним кода → код из списка, внутри которого он лежит
     for item in res.items:
@@ -29826,8 +29837,13 @@ class WithdrawTab(ttk.Frame):
     def _show_check(self, check: WdCheck) -> None:
         tree = self.tree
         tree.delete(*tree.get_children())
-        order = sorted(range(len(check.items)), key=lambda i: (check.items[i].ok, i))   # проблемные — сверху
-        for n, i in enumerate(order):
+        # Для большой очереди оставляем полную сверку в Excel, в окне сначала отклонённые.
+        size = len(check.items) + len(check.not_codes)
+        preview = check.criteria and check.criteria.batch_ref and size > 4000
+        limit = 4000 if preview else size
+        import itertools
+        order = (i for ok in (False, True) for i,it in enumerate(check.items) if it.ok == ok)
+        for i in itertools.islice(order, max(0,limit-len(check.not_codes))):
             it = check.items[i]
             tag = "ok" if it.ok else ("covered" if it.covered_by else "bad")
             tree.insert("", "end", iid=str(i), tags=(tag,),
@@ -29836,9 +29852,11 @@ class WithdrawTab(ttk.Frame):
                                 CHZ_STATUS_EX_RU.get(it.status_ex, it.status_ex) or "—",
                                 dict(CHZ_PRODUCT_GROUPS).get(it.pg, it.pg) or "—", _ru_date(it.expiration) or "—",
                                 it.product))
-        for raw in check.not_codes:
+        for raw in check.not_codes[:limit]:
             tree.insert("", 0, tags=("bad",), values=("не похоже на код маркировки", raw, "", "", "", "", "", "", ""))
-        self.lbl_summary.configure(text=self._check_summary(check))
+        hint = (f"В окне 4 000 из {size} строк, сначала отклонённые. Полный список — «Сверку — в Excel…».\n"
+                if preview else "")
+        self.lbl_summary.configure(text=hint+self._check_summary(check))
         self._show_positions(check)
         self.nb.select(0)
 
