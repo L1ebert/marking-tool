@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.58"
+APP_VERSION = "4.9.59"
 WHATS_NEW = (
+    "Журнал вывода читает причины из карточек ЧЗ, в том числе у документов с другого компьютера.",
     "«Сроки годности» сохраняют группы отдельно. «Группы и сводка» открывает сохранённый список.",
     "В «Отправленных документах» видны документы из ЧЗ, в том числе с другого компьютера.",
     "«Вывод из оборота» → «Склады по группам…» сохраняет ФИАС и КПП отдельно для каждой товарной группы.",
@@ -27964,7 +27965,93 @@ def _wd_chz_list_span(client: "ChzClient", pg: str, doc_type: str, start: dateti
     return items
 
 
-def _wd_history_rows(docs, pg, inn, known):
+def _wd_doc_reason(info, doc_id):
+    """Только реквизиты вывода. Тип первичного документа OTHER не является причиной."""
+    import base64
+    import xml.etree.ElementTree as ET
+    fields = ("withdrawalType", "withdrawal_type", "withdrawalReason", "withdrawal_reason",
+              "withdrawType", "withdraw_type", "action")
+    wrappers = ("body", "document", "content", "data", "results", "receipt", "withdrawal", "productDocument",
+                "product_document")
+    labels = dict(WD_REASONS)
+    found = set()
+
+    def add(raw):
+        if isinstance(raw, dict):
+            raw = _pick(raw, "code", "value", "name")
+        if isinstance(raw, str):
+            value = raw.strip()
+            for code, label in labels.items():
+                if value.upper() == code or value.casefold() == label.casefold():
+                    found.add(code)
+                    break
+
+    def visit(value, depth=0):
+        if depth > 7:
+            return
+        if isinstance(value, str):
+            text = value.lstrip("\ufeff \t\r\n")
+            if text.startswith(("ey", "ew", "PD", "PH", "77u/")):
+                text = base64.b64decode("".join(text.split()), validate=True).decode("utf-8-sig").strip()
+            if text.startswith("<"):
+                if "<!DOCTYPE" in text or "<!ENTITY" in text:
+                    return
+                visit(ET.fromstring(text), depth+1)
+                return
+            if not text.startswith(("{", "[")):
+                return
+            value = json.loads(text)
+        if isinstance(value, ET.Element):
+            for child in value:
+                tag = child.tag.rsplit("}", 1)[-1]
+                if tag in fields:
+                    add(child.text)
+                elif tag in wrappers:
+                    visit(child, depth+1)
+        elif isinstance(value, list) and len(value) == 1:
+            visit(value[0], depth+1)
+        elif isinstance(value, dict):
+            ref = _pick(value, "docId", "documentId", "doc_id")
+            if ref and ref != doc_id:
+                raise ValueError("ID")
+            for key in fields:
+                add(value.get(key))
+            for key in wrappers:
+                if value.get(key):
+                    visit(value[key], depth+1)
+            products = value.get("products")
+            if not found and isinstance(products, list):
+                for item in products:
+                    if isinstance(item, dict):
+                        for key in fields:
+                            add(item.get(key))
+                        if len(found)>1:
+                            break
+    try:
+        visit(info)
+    except (ValueError, RecursionError, ET.ParseError, LookupError):
+        return ""
+    return next(iter(found)) if len(found)==1 else ""
+
+
+def _wd_load_reason(client, pg, doc_id, info, detail, stop):
+    """Дочитывание для журнала не участвует в выборе номера и отправке."""
+    for card, method in ((info, "document_content"), (detail, "document_info")):
+        _check_send_stop(stop)
+        if card is None:
+            try:
+                card = getattr(client, method)(doc_id, pg)
+            except Exception as exc:
+                log_event("withdrawal_reason_unavailable", {"method": method, "error": type(exc).__name__})
+                return ""
+        _check_send_stop(stop)
+        reason = _wd_doc_reason(card, doc_id)
+        if reason:
+            return reason
+    return ""
+
+
+def _wd_history_rows(docs, pg, inn, known, reasons=None):
     rows = []
     for doc in docs:
         brief = _doc_brief(doc)
@@ -27974,7 +28061,7 @@ def _wd_history_rows(docs, pg, inn, known):
         rows.append(dict(doc_id=key, pg=pg, number=str(known.get(key) or "—"),
                          sent_at=brief["when"] or brief["date"], status=brief["status"].upper(),
                          codes=_pick(doc, "cisCount", "codesCount") or "—", units="—",
-                         reason=_pick(doc, "withdrawalType", "action") or "—", remote=True))
+                         reason=(reasons or {}).get(key) or _wd_doc_reason(doc, key) or "—", remote=True))
     return rows
 
 
@@ -27990,8 +28077,11 @@ def _wd_combined(local, remote, pg, inn):
         if row is None:
             by_id[key] = dict(doc)
             rows.append(by_id[key])
-        elif doc.get("status") and row.get("status") not in CHZ_DOC_FINAL:
-            row["status"] = doc["status"]
+        else:
+            if doc.get("status") and row.get("status") not in CHZ_DOC_FINAL:
+                row["status"] = doc["status"]
+            if not row.get("reason") or row["reason"] == "—":
+                row["reason"] = doc.get("reason") or "—"
     return sorted(rows, key=lambda r: r.get("sent_at") or "", reverse=True)
 
 
@@ -28008,7 +28098,12 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
     cache_key = f"dated-v1:{pg}:{getattr(client, 'inn', '')}" if chronological else pg
     known = dict(cache.get(cache_key) or {})
     if history is not None:
-        history.update(inn=getattr(client, "inn", ""), pg=pg, docs=docs, known=known)
+        inn = getattr(client, "inn", "")
+        history.update(inn=inn, pg=pg, docs=docs, known=known)
+        reasons = history.setdefault("reasons", {})
+        local_ids = {row["doc_id"] for row in wd_journal(5000, pg)
+                     if row.get("doc_id") and row.get("reason") in dict(WD_REASONS)
+                     and (not row.get("inn") or row["inn"] == inn)}
     used = set()
     dated = []
     undated = set()
@@ -28023,16 +28118,28 @@ def wd_sync_from_chz(client: "ChzClient", pg: str,
         doc_id = brief["id"]
         status = brief["status"].upper()
         say(i / max(1, len(docs)), f"Номер документа вывода {i + 1} из {len(docs)}…")
+        need_reason = (history is not None and doc_id and doc_id not in local_ids
+                       and not (inn and brief["sender_inn"] and inn != brief["sender_inn"]))
+        if need_reason:
+            reason = _wd_doc_reason(doc, doc_id) or reasons.get(doc_id)
+            if reason:
+                reasons[doc_id] = reason
+                need_reason = False
         if doc_id and doc_id in known:
             number = known[doc_id]
+            if need_reason:
+                reasons[doc_id] = _wd_load_reason(client, pg, doc_id, None, None, stop)
         else:
             info = client.document_content(doc_id, pg) if doc_id else None
             _check_send_stop(stop)
             number = wd_doc_primary_number(info, doc_id)
+            detail = None
             if number is None and doc_id and hasattr(client, "document_info"):
                 detail = client.document_info(doc_id, pg)
                 _check_send_stop(stop)
                 number = wd_doc_primary_number(detail, doc_id)
+            if need_reason:
+                reasons[doc_id] = _wd_load_reason(client, pg, doc_id, info or {}, detail, stop)
             status = str(brief.get("status") or "").upper()
             if number is None and doc_id and status == "CHECKED_OK":
                 if journal is None:
@@ -28771,6 +28878,9 @@ class WithdrawTab(ttk.Frame):
                 pending = [r for r in wd_journal(5000, pg) if _wd_pending(r)
                            and (not r.get("inn") or r["inn"] == client.inn)]
                 history["changed"] = wd_refresh_pending(client, pending, progress, self.stop_flag, len(pending))
+            previous_rows = self._remote_history.get((client.inn, pg), [])
+            history["reasons"] = {r["doc_id"]: r["reason"] for r in previous_rows
+                                  if r.get("reason") in dict(WD_REASONS)}
             wd_sync_from_chz(client, pg, progress, self.stop_flag, history=history)
             return pg
 
@@ -28778,7 +28888,7 @@ class WithdrawTab(ttk.Frame):
             self._number_sync = False
             if "docs" in history:
                 inn = history["inn"]
-                self._remote_history[inn, pg] = _wd_history_rows(history["docs"], pg, inn, history["known"])
+                self._remote_history[inn, pg] = _wd_history_rows(history["docs"], pg, inn, history["known"], history["reasons"])
             self.refresh_journal()
             self._touch_balances(history.get("changed", 0))
             if pg != self._pg():
@@ -32807,6 +32917,40 @@ def run_selftest(args: List[str]) -> int:
         return "четыре группы, смешанный файл, откат, перезапуск, страницы и статусы"
 
     step("сроки годности: отдельные остатки", saved_groups_check)
+
+    def wd_remote_reason_check():
+        import base64
+        from unittest.mock import patch, MagicMock
+        packet = base64.b64encode(b'{"action":"UTILIZATION"}').decode()
+        assert _wd_doc_reason({"body":packet},"a")=="UTILIZATION"
+        assert _wd_doc_reason({"body":"<receipt><action>EXPIRATION</action></receipt>"},"a")=="EXPIRATION"
+        assert _wd_doc_reason({"products":[{"withdrawal_type":"LOSS"}]},"a")=="LOSS"
+        assert not _wd_doc_reason({"document_type":"OTHER", "products":[{"action":"LOSS"},{"action":"OTHER"}]},"a")
+        assert not _wd_doc_reason({"docId":"b","action":"LOSS"},"a")
+        docs = [dict(docId=k, status="CHECKED_OK", docDate="2026-12-21") for k in "abcd"]
+        client = MagicMock(inn="test")
+        def fetch(key, group):
+            if key=="c":
+                raise ChzError("нет доступа")
+            return dict(body=json.dumps({"action":"UTILIZATION" if key=="a" else "EXPIRATION",
+                                         "document_number": "14"}))
+        client.document_content.side_effect = fetch
+        with patch.dict(globals(), wd_chz_withdrawals=lambda *a:docs,
+                        wd_journal=lambda *a:[dict(doc_id="d",reason="LOSS")],
+                        _wd_chz_cache=lambda:{"dated-v1:beer:test":{"a":13,"c":15,"d":16}},
+                        _wd_chz_cache_save=MagicMock(), _wd_counters=lambda:{}, wd_counter_set=MagicMock(),
+                        wd_counter_last=lambda *a:None):
+            history = {}
+            assert wd_sync_from_chz(client,"beer",history=history)==16
+            rows = _wd_history_rows(**history)
+            assert [r["reason"] for r in rows[:3]]==["UTILIZATION","EXPIRATION","—"]
+            assert [c.args[0] for c in client.document_content.call_args_list]==list("abc")
+            client.document_content.reset_mock()
+            assert wd_sync_from_chz(client,"beer")==16
+            client.document_content.assert_called_once_with("b","beer")
+        return "старые номера, карточка ЧЗ, недоступная причина и независимая сверка"
+
+    step("вывод из оборота: причины с другого ПК", wd_remote_reason_check)
 
     def remote_journal_check():
         docs = [dict(docId=key, senderInn=inn, status="CHECKED_OK", docDate="2026-12-21")
