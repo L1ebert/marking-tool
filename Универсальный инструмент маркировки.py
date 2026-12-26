@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.66"
+APP_VERSION = "4.9.67"
 WHATS_NEW = (
+    "Сохранённые коды видны до завершения подсчёта. Повторное открытие использует сохранённые итоги.",
     "Сроки годности → Группы и сводка → История остатков. Сравнение по товарам и выгрузка в Excel.",
     "Вся просрочка выбранной группы готовится на вывод по 200 000 штук без копирования страниц.",
     "PDF вывода получает имя по причине, дате и товарам. В выписке только позиции и итоги без перечня кодов.",
@@ -24195,6 +24196,11 @@ class ExpiryStore:
         result = {}
         with closing(self.connect()) as con:
             con.execute("BEGIN IMMEDIATE")
+            filters = (today.isoformat(),bool(hide_ship))
+            disk_key = self._summary_key("fresh",filters)
+            saved = self._read_summary("fresh",disk_key)
+            if saved is not None:
+                return saved
             sources = self._slots(con)
             active = dict(con.execute("SELECT key,value FROM main.meta"))
             sources.update({pg: 0 for pg in self._groups(active)})
@@ -24214,6 +24220,7 @@ class ExpiryStore:
                 result[pg] = con.execute(f"SELECT COUNT(*) FROM main.{table} AS codes WHERE "+condition,
                                          params).fetchone()[0]
             con.commit()
+            self._save_summary("fresh",filters,disk_key,result)
         return result
 
     def _owner_sql(self):
@@ -24489,6 +24496,56 @@ class ExpiryStore:
                 found.append((extra, getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), st.st_size))
         return tuple(found)
 
+    def _summary_key(self, category, filters):
+        # Только для базы без незаписанных страниц WAL. Сами коды всегда читаются из SQLite.
+        try:
+            stamp = self.path.stat()
+            wal = Path(str(self.path)+"-wal")
+            if wal.exists() and wal.stat().st_size:
+                return None
+            with self.path.open("rb") as f:
+                header = f.read(100).hex()
+            return json.dumps([1,category,self.scope,stamp.st_ino,stamp.st_size,stamp.st_mtime_ns,
+                               stamp.st_ctime_ns,header,filters],ensure_ascii=True)
+        except OSError:
+            return None
+
+    def _summary_file(self, category):
+        return self.path.with_name(self.path.name+"."+category+"."+(self.scope or "main")+".json")
+
+    def _read_summary(self, category, key):
+        if not key:
+            return None
+        import hashlib
+        try:
+            path = self._summary_file(category)
+            if path.stat().st_size > 4_000_000:
+                return None
+            digest,body = path.read_bytes().split(b"\n",1)
+            if digest == hashlib.sha256(key.encode()+body).hexdigest().encode():
+                return json.loads(body)
+        except (OSError,ValueError,RecursionError):
+            pass
+        return None
+
+    def _save_summary(self, category, filters, key, data):
+        if not key or key != self._summary_key(category,filters):
+            return
+        import hashlib
+        path = self._summary_file(category)
+        tmp = path.with_suffix("."+os.urandom(6).hex()+".tmp")
+        try:
+            body = json.dumps(data,ensure_ascii=False).encode()
+            if len(body) > 3_900_000:
+                return
+            tmp.write_bytes(hashlib.sha256(key.encode()+body).hexdigest().encode()+b"\n"+body)
+            os.replace(tmp,path)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def _ensure_indexes(self, con) -> None:
         """Старый список без индексов вида и статуса — достроить один раз, уже в фоновом отборе."""
         if self._indexes_ready:
@@ -24511,32 +24568,36 @@ class ExpiryStore:
             self._indexes_ready = True
 
     def _overview(self, con, bounds: Tuple[str, str, str], show: str, date_from: str, date_to: str,
-                  hide_ship: bool, params: Dict[str, Any], period: str, allow_stale: bool = False) -> Dict[str, Any]:
+                  hide_ship: bool, params: Dict[str, Any], period: str, allow_stale: bool = False, stamp=None) -> Dict[str, Any]:
         """Цвета, виды и числа над таблицей. От поиска и «Вида» не зависят — их можно запомнить.
         allow_stale — пока идёт проверка статусов, не пересчитывать весь склад на каждый щелчок фильтра."""
         cached = self._overview_cache
         if allow_stale and cached is not None:
             return cached[1]
         self._ensure_indexes(con)
-        key = (self._db_stamp(), bounds, show, date_from, date_to, bool(hide_ship))
+        key = (stamp or self._db_stamp(), bounds, show, date_from, date_to, bool(hide_ship))
         cached = self._overview_cache
         if cached is not None and cached[0] == key:
             return cached[1]
         ship_sql = " AND " + self.SHIP_SQL if hide_ship else ""
-        badge = con.execute("SELECT COUNT(*) FROM codes WHERE expiration != '' AND expiration < :y AND "
-                            + self.ACTIVE_SQL + ship_sql, params).fetchone()[0]
-        shipping = con.execute(
-            "SELECT COUNT(*) FROM codes WHERE status_ex IN ('WAIT_SHIPMENT', 'MOVING_BY_UD') AND "
-            + self.ACTIVE_SQL).fetchone()[0]
-        retired = con.execute("SELECT COUNT(*) FROM codes WHERE " + self.RETIRED_SQL).fetchone()[0]
-        disaggregated = con.execute("SELECT COUNT(*) FROM codes WHERE " + self.DISAGG_SQL).fetchone()[0]
+        badge,shipping,retired,disaggregated = con.execute(
+            f"""SELECT COUNT(CASE WHEN expiration != '' AND expiration < :y AND {self.ACTIVE_SQL}{ship_sql} THEN 1 END),
+                COUNT(CASE WHEN status_ex IN ('WAIT_SHIPMENT','MOVING_BY_UD') AND {self.ACTIVE_SQL} THEN 1 END),
+                COUNT(CASE WHEN {self.RETIRED_SQL} THEN 1 END), COUNT(CASE WHEN {self.DISAGG_SQL} THEN 1 END)
+                FROM codes NOT INDEXED""",params).fetchone()
         levels: Counter = Counter()
         units: Counter = Counter()
         groups: Counter = Counter()
         pallets: Counter = Counter()
-        for level, kind, n in con.execute(
-                f"SELECT {self.LEVEL_SQL} AS lvl, kind, COUNT(*) FROM codes WHERE {period} GROUP BY lvl, kind",
+        inside = Counter()
+        dated = nonnull = 0
+        for level, kind, n, contents, dates, present in con.execute(
+                f"SELECT {self.LEVEL_SQL} AS lvl, kind, COUNT(*), SUM(units_inside), "
+                f"COUNT(NULLIF(expiration,'')), COUNT(expiration) FROM codes WHERE {period} GROUP BY lvl, kind",
                 params):
+            inside[level] += int(contents or 0)
+            dated += dates
+            nonnull += present
             levels[level] += n
             if kind == "U":
                 units[level] += n
@@ -24544,11 +24605,8 @@ class ExpiryStore:
                 groups[level] += n
             elif kind == "P":
                 pallets[level] += n
-        inside: Counter = Counter()
-        for level, n in con.execute(f"SELECT {self.LEVEL_SQL} AS lvl, IFNULL(SUM(units_inside), 0) FROM codes "
-                                    f"WHERE {period} GROUP BY lvl", params):
-            inside[level] += int(n or 0)
-        payload = {"badge": int(badge), "levels": levels, "units": units, "groups": groups, "pallets": pallets,
+        payload = {"counts": (sum(levels.values()), sum(inside.values()), dated, nonnull),
+                   "badge": int(badge), "levels": levels, "units": units, "groups": groups, "pallets": pallets,
                    "inside": inside, "shipping": int(shipping), "retired": int(retired),
                    "disaggregated": int(disaggregated)}
         self._overview_cache = (key, payload)
@@ -24627,7 +24685,7 @@ class ExpiryStore:
     def query(self, bounds: Tuple[str, str, str], show: str = "all", date_from: str = "", date_to: str = "",
               needle: str = "", limit: int = EXPIRY_SHOW_LIMIT, hide_ship: bool = False,
               exp_filter: Tuple[str, str, str] = ("", "", ""), unit: str = "",
-              allow_stale: bool = False, page: int = 0, cursor=None) -> Dict[str, Any]:
+              allow_stale: bool = False, page: int = 0, cursor=None, preview=None) -> Dict[str, Any]:
         """Нумерация с нуля. Курсор пригоден только для того же списка и отбора."""
         period, extra = self._where(show, date_from, date_to, needle, hide_ship, exp_filter, unit)
         params = {"t": bounds[0], "r": bounds[1], "y": bounds[2], "df": date_from, "dt": date_to,
@@ -24635,12 +24693,25 @@ class ExpiryStore:
         where = " AND ".join([period] + extra)
         con = self.connect()
         try:
-            overview = self._overview(con, bounds, show, date_from, date_to, hide_ship, params, period,
-                                      allow_stale)
+            self._ensure_indexes(con)
+            filters = (bounds,period,date_from,date_to)
+            disk_key = None if allow_stale else self._summary_key("overview",filters)
             key = (self._db_stamp(), where, tuple(params.items()))
-            cached = self._page_counts
             con.execute("BEGIN")
-            if cached and cached[0] == key:
+            first = None
+            if preview and page == 0 and not extra and limit > 0:
+                # На первой странице пропускать пустые сегменты по счётчику не требуется.
+                raw = self._window_rows(con,where,params,limit,0,1,1)
+                first = [ExpiryRow(*(v or "" for v in row[1:])) for _, row in raw]
+                preview(first)
+            overview = self._read_summary("overview",disk_key)
+            if overview is None:
+                overview = self._overview(con,bounds,show,date_from,date_to,hide_ship,params,period,allow_stale,stamp=key[0])
+                self._save_summary("overview",filters,disk_key,overview)
+            cached = self._page_counts
+            if not extra and not allow_stale:
+                counts = overview["counts"]
+            elif cached and cached[0] == key:
                 counts = cached[1]
             else:
                 counts = con.execute(f"SELECT COUNT(*), IFNULL(SUM(units_inside), 0), "
@@ -24651,9 +24722,12 @@ class ExpiryStore:
             page = min(max(0, page), max(0, (matched - 1) // limit)) if limit > 0 else 0
             offset = page * limit
             anchor = cursor[2] if cursor and cursor[:2] == (key, offset) else None
-            raw = self._window_rows(con, where, params, limit, 0 if anchor else offset,
-                                    dated, nonnull - dated, anchor)
-            rows = [ExpiryRow(*(v or "" for v in row[1:])) for _, row in raw]
+            if first is None:
+                raw = self._window_rows(con, where, params, limit, 0 if anchor else offset,
+                                        dated, nonnull - dated, anchor)
+                rows = [ExpiryRow(*(v or "" for v in row[1:])) for _, row in raw]
+            else:
+                rows = first
             next_cursor = None
             if raw:
                 next_cursor = (key, offset + len(rows), (raw[-1][0], rows[-1].expiration, raw[-1][1][0]))
@@ -24711,12 +24785,18 @@ class ExpiryStore:
             cached = self._balance_cache
             if cached is not None and cached[0] == cache_key:
                 return list(cached[1])
+            disk_key = None if needle.strip() or allow_stale else self._summary_key("stock",pgs)
+            saved = self._read_summary("stock",disk_key)
+            if saved is not None:
+                self._balance_cache = (cache_key,saved)
+                return list(saved)
             out = []
             for gtin, product, pg, units, packs, inside, shipping, retired_u, retired_g in con.execute(sql, params):
                 out.append({"gtin": gtin or "", "product": product or "", "pg": pg or "",
                             "units": int(units or 0), "packs": int(packs or 0), "inside": int(inside or 0),
                             "shipping": int(shipping or 0), "retired_u": int(retired_u or 0),
                             "retired_g": int(retired_g or 0)})
+            self._save_summary("stock",pgs,disk_key,out)
             self._balance_cache = (cache_key, out)
             return out
         finally:
@@ -25961,7 +26041,7 @@ class ExpiryTab(ttk.Frame):
         self._loading_page = False
         self._build()
         self.update_fresh()
-        self.after(1200, self._load_cache)
+        self.after_idle(self._load_cache)
         self.after(1500, self._draft_hint)
         self.after(self.TICK_MS, self._tick)
 
@@ -26902,28 +26982,53 @@ class ExpiryTab(ttk.Frame):
 
         store = self.store
 
+        busy = self.busy
         def work(progress):
-            return (store.query(f["bounds"], f["show"], f["date_from"], f["date_to"], f["needle"],
-                                     EXPIRY_SHOW_LIMIT, f["hide_ship"], f["exp_filter"], f["unit"],
-                                     allow_stale=self.busy, page=page, cursor=cursor),
-                    store.balances(pgs, f["needle"], allow_stale=self.busy), wd_written_off())
+            q = store.query(f["bounds"], f["show"], f["date_from"], f["date_to"], f["needle"],
+                            EXPIRY_SHOW_LIMIT, f["hide_ship"], f["exp_filter"], f["unit"],
+                            allow_stale=busy, page=page, cursor=cursor,
+                            preview=(lambda rows:progress(0,rows)) if not busy else None)
+            progress(1,q)
+            if gen != self._gen:
+                return None
+            return store.balances(pgs, f["needle"], allow_stale=busy), wd_written_off()
+
+        def display(stage, data):
+            if gen != self._gen:
+                return
+            if stage==0:
+                self.shown = data
+                self._page_filters = self._next_cursor = None
+                self._has_filter = False
+                self.lbl_summary.configure(text="Считаю итоги по всему списку…")
+                self._draw_codes(data,f)
+            else:
+                self._show(data,f)
 
         def done(res):
-            if gen != self._gen:            # пока считалось, отбор поменяли — покажет следующий запрос
+            if gen != self._gen or res is None:
                 return
-            q, stock, written = res
-            self._show(q, f)
-            self._show_stock(stock, written, pgs, f["needle"])
+            self._show_stock(*res, pgs, f["needle"])
 
         def failed(exc):
             if gen != self._gen:
                 return
+            if self._loading_page:
+                self._fill_token = None
+                self.shown, self.matched = [], 0
+                self.tree.delete(*self.tree.get_children())
+                self.lbl_summary.configure(text="Не удалось загрузить данные.")
+            self.lbl_stock.configure(text="Не удалось загрузить остатки.")
             self._loading_page = False
             self._page_controls()
             log_event("expiry_query_error", error=str(exc))
             self.status.configure(text=f"Не удалось прочитать список: {_short(str(exc), 300)}")
 
-        BackgroundTask(self, work, done, failed)
+        if not busy:
+            self._stock_rows = []
+            self.stock_tree.delete(*self.stock_tree.get_children())
+            self.lbl_stock.configure(text="Считаю остатки по товарам…")
+        BackgroundTask(self, work, done, failed, display)
 
     @staticmethod
     def _state_text(row: ExpiryRow) -> str:
@@ -26933,14 +27038,8 @@ class ExpiryTab(ttk.Frame):
         extra = CHZ_STATUS_EX_RU.get(row.status_ex, row.status_ex)
         return ", ".join(p for p in (life, extra) if p) or "—"
 
-    def _show(self, q: Dict[str, Any], f: Dict[str, Any]) -> None:
+    def _draw_codes(self, rows, f):
         today_dt, red, yellow, bounds = f["today"], f["red"], f["yellow"], f["bounds"]
-        self.shown = q["rows"]
-        self.matched = q["matched"]
-        self._page, self._next_cursor = q["page"], q["next_cursor"]
-        self._page_filters = f
-        self._loading_page = False
-        self._page_controls()
         tree = self.tree
         self._fill_token = token = object()
         kids = tree.get_children()
@@ -26948,7 +27047,7 @@ class ExpiryTab(ttk.Frame):
             tree.delete(*kids)
         names = dict(CHZ_PRODUCT_GROUPS)
         tag_of = {k: tag for k, _label, tag in EXPIRY_LEVELS}
-        rows = self.shown
+
 
         def pump(i: int = 0) -> None:
             if self._fill_token is not token:
@@ -26969,6 +27068,17 @@ class ExpiryTab(ttk.Frame):
 
         pump()
         tree.yview_moveto(0)
+
+    def _show(self, q: Dict[str, Any], f: Dict[str, Any]) -> None:
+        today_dt, red, yellow, bounds = f["today"], f["red"], f["yellow"], f["bounds"]
+        if self.shown is not q["rows"]:
+            self._draw_codes(q["rows"],f)
+        self.shown = q["rows"]
+        self.matched = q["matched"]
+        self._page, self._next_cursor = q["page"], q["next_cursor"]
+        self._page_filters = f
+        self._loading_page = False
+        self._page_controls()
         levels, units = q["levels"], q["units"]
         total = sum(levels.values())
         n_units, n_groups = sum(units.values()), sum(q["groups"].values())
@@ -33741,6 +33851,38 @@ def run_selftest(args: List[str]) -> int:
         return "первый день, пропущенные дни, повторная загрузка, ИНН, отгрузка и выборочная отметка"
 
     step("сроки годности: новая просрочка",new_expiry_check)
+
+    def reopen_expiry_check():
+        from unittest.mock import patch
+        db = Path(tmp)/"rapid.sqlite"
+        store = ExpiryStore(db)
+        bounds = ("2026-12-26","2027-03-26","2027-06-26")
+        with store.writer(draft=True) as con:
+            store.stage_add(con,[(str(i),"beer","U","01","Товар","WAIT_SHIPMENT" if i==3 else "","",
+                                  exp,"","2026-01-03","",0,0,"INTRODUCED")
+                                 for i,exp in enumerate(("", "2026-12-26","2026-12-25","2026-12-24"))])
+            store.finalize(con,dict(inn="A",pgs='["beer"]',refreshed="2026-12-26 10:00"))
+        preview = []
+        first = store.query(bounds,hide_ship=True,preview=preview.append)
+        assert preview[0] is first["rows"] and [r.cis for r in preview[0]]==["2","1","0"]
+        assert first["matched"]==3 and first["levels"]["expired"]==1
+        assert store.balances(["beer"])[0]["units"]==4
+        other = ExpiryStore(db)
+        with patch.object(other,"_overview",side_effect=AssertionError("лишний пересчёт")):
+            assert other.query(bounds,hide_ship=True)["levels"]==first["levels"]
+        assert other.query(("2026-12-27",*bounds[1:]),hide_ship=True)["levels"]["expired"]==2
+        assert other.query(bounds,hide_ship=False)["matched"]==4
+        other._summary_file("overview").write_bytes(b"partial")
+        assert ExpiryStore(db).query(bounds)["matched"]==4
+        with closing(store.connect()) as con:
+            con.execute("UPDATE codes SET status='RETIRED' WHERE cis='2'")
+            con.commit()
+            assert ExpiryStore(db).query(bounds)["matched"]==3
+            assert ExpiryStore(db).balances(["beer"])[0]["units"]==3
+        assert ExpiryStore(db).query(bounds,hide_ship=True)["levels"]["expired"]==0
+        return "первая страница, повторное открытие, дата, отгрузка, повреждение кэша и запись в WAL"
+
+    step("быстрое открытие остатков",reopen_expiry_check)
 
     def stock_history_check():
         store = ExpiryStore(Path(tmp)/"history.sqlite")
