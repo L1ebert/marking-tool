@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.65"
+APP_VERSION = "4.9.66"
 WHATS_NEW = (
+    "Сроки годности → Группы и сводка → История остатков. Сравнение по товарам и выгрузка в Excel.",
     "Вся просрочка выбранной группы готовится на вывод по 200 000 штук без копирования страниц.",
     "PDF вывода получает имя по причине, дате и товарам. В выписке только позиции и итоги без перечня кодов.",
     "Сроки годности: новая просрочка по сохранённым группам, отметка просмотра и отбор всей просрочки.",
@@ -24025,6 +24026,10 @@ class ExpiryStore:
                     CREATE TABLE IF NOT EXISTS expiry_withdraw_queue(
                         pg TEXT, part INTEGER, ref TEXT, inn TEXT, created TEXT, cutoff TEXT,
                         amount INTEGER, payload TEXT, PRIMARY KEY(pg,part)) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS stock_history(
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, inn TEXT NOT NULL, pg TEXT NOT NULL,
+                        stamp TEXT NOT NULL, source TEXT NOT NULL, totals TEXT NOT NULL);
+                    CREATE INDEX IF NOT EXISTS stock_history_pg ON stock_history(inn,pg,id);
                     CREATE TABLE IF NOT EXISTS expiry_slots(pg TEXT PRIMARY KEY, snapshot INTEGER NOT NULL);
                     CREATE TABLE IF NOT EXISTS codes(
                         cis TEXT PRIMARY KEY, pg TEXT, kind TEXT, gtin TEXT, product TEXT, status_ex TEXT,
@@ -24233,6 +24238,58 @@ class ExpiryStore:
             con.commit()
         self._page_counts = None
 
+    def _record_stock(self, con, meta, source, table="codes"):
+        # Снимок и исходные остатки фиксируются в одной транзакции.
+        inn = meta.get("inn") or ""
+        now = datetime.now()
+        groups = self._groups(meta)
+        if not groups:
+            return
+        data = {pg: [] for pg in groups}
+        sql = f"""SELECT pg,IFNULL(gtin,''),MAX(IFNULL(product,'')),COUNT(*),
+                  SUM(CASE WHEN {self.EXPIRED_SQL} THEN 1 ELSE 0 END)
+                  FROM {table} WHERE kind='U' AND {self.ACTIVE_SQL} AND {self.SHIP_SQL}
+                  GROUP BY pg,IFNULL(gtin,''),CASE WHEN IFNULL(gtin,'')='' THEN IFNULL(product,'') ELSE '' END"""
+        for pg,gtin,name,count,expired in con.execute(sql,dict(t=now.date().isoformat())):
+            if pg in data:
+                data[pg].append((gtin,name,count,expired))
+        for pg,rows in data.items():
+            con.execute("INSERT INTO stock_history(inn,pg,stamp,source,totals) VALUES (?,?,?,?,?)",
+                        (inn,pg,now.strftime("%d.%m.%Y %H:%M:%S"),source,json.dumps(rows,ensure_ascii=False)))
+            con.execute("""DELETE FROM stock_history WHERE inn=? AND pg=? AND id IN
+                           (SELECT id FROM stock_history WHERE inn=? AND pg=? ORDER BY id DESC LIMIT -1 OFFSET 30)""",
+                        (inn,pg,inn,pg))
+
+    def stock_history(self, pg, save=False):
+        if pg not in EXPIRY_PGS:
+            raise ValueError("Выберите товарную группу.")
+        view = self.group_store(pg)
+        with view.writer() as con:
+            _, state = view._source(con)
+            meta = dict(con.execute(f"SELECT key,value FROM {state}"))
+            inn = meta.get("inn") or ""
+            if save:
+                if meta.get("sync_cursor"):
+                    raise ValueError("Сначала завершите сверку статусов.")
+                con.execute("BEGIN IMMEDIATE")
+                view._record_stock(con,meta,"Вручную")
+                con.commit()
+            rows = con.execute("SELECT id,stamp,source,totals FROM stock_history WHERE inn=? AND pg=? ORDER BY id DESC",
+                               (inn,pg)).fetchall()
+        return inn,rows
+
+    @staticmethod
+    def stock_diff(old, new):
+        def read(payload):
+            return {(g, "" if g else n):(n,u,e) for g,n,u,e in json.loads(payload)}
+        before, after = read(old),read(new)
+        rows = []
+        for key in before.keys() | after.keys():
+            name0,u0,e0 = before.get(key,("",0,0))
+            name,u,e = after.get(key,("",0,0))
+            rows.append((name or name0 or "—",key[0] or "—",u0,u,u-u0,e0,e,e-e0))
+        return sorted(rows,key=lambda r:(-abs(r[7]),-abs(r[4]),r[0],r[1]))
+
     def group_summary(self, bounds, hide_ship, progress, stop=None):
         result = {}
         with closing(self.connect()) as con:
@@ -24385,7 +24442,8 @@ class ExpiryStore:
             "no_date": int(con.execute("SELECT COUNT(*) FROM expiry_draft WHERE expiration = ''").fetchone()[0]),
             "units_inside": int(con.execute("SELECT IFNULL(SUM(units_inside), 0) FROM expiry_draft").fetchone()[0]),
         }
-        step(9, "Заменяю предыдущий список")
+        step(9, "Сохраняю историю остатков по товарам")
+        self._record_stock(con,meta,meta.get("source_file") or "Загрузка ЧЗ","expiry_draft")
         self._archive(con, meta, time.time_ns() // 1000)
         con.execute("DROP TRIGGER IF EXISTS expiry_file_marker")
         con.execute("DROP TABLE IF EXISTS expiry_resume")
@@ -25478,6 +25536,8 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
                 stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
                 con.execute(f"INSERT OR REPLACE INTO {state}(key, value) VALUES ('status_sync', ?)", (stamp,))
                 counts["status_sync"] = stamp
+                say(-1.0, "Сохраняю историю остатков по товарам…")
+                store._record_stock(con,dict(con.execute(f"SELECT key,value FROM {state}")),"Сверка ЧЗ")
             con.execute(f"DELETE FROM {state} WHERE key IN ('sync_cursor','sync_counts')")
             con.commit()
     counts["confirmed"] = counts["attempted"] - counts["not_found"]
@@ -25750,6 +25810,30 @@ def write_expiry_xlsx(path: str, rows, today, red: int, yellow: int, refreshed: 
         info.append(line)
     wb.save(path)
     return n
+
+
+def write_stock_history_xlsx(path,group,caption,old,new,summary,rows):
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    book = Workbook(write_only=True)
+    sheet = book.create_sheet("Остатки")
+    sheet.freeze_panes = "C6"
+    for key in "ABCDEFGH":
+        sheet.column_dimensions[key].width = 55 if key in "AB" else 23
+    def literal(text):
+        cell = WriteOnlyCell(sheet,value=ILLEGAL_CHARACTERS_RE.sub("",str(text)))
+        cell.data_type = "s"
+        return cell
+    sheet.append([group,caption])
+    sheet.append(["Было",literal(old)])
+    sheet.append(["Стало",literal(new)])
+    sheet.append(["Штуки без отгрузки · итоги по всей группе",summary])
+    sheet.append(["Товар","GTIN","Было","Стало","Изменение остатка","Просрочено до","Просрочено после","Изменение просрочки"])
+    for row in rows:
+        sheet.append([literal(row[0]),literal(row[1]),*row[2:]])
+    sheet.auto_filter.ref = f"A5:H{len(rows)+5}"
+    book.save(path)
 
 
 def write_stock_pdf(path: str, rows: Sequence[Dict[str, Any]], refreshed: str = "") -> None:
@@ -26137,6 +26221,100 @@ class ExpiryTab(ttk.Frame):
         self._set_busy(True)
         BackgroundTask(self, lambda _:store.review_fresh(f,count), finish, finish)
 
+    def show_stock_history(self, pg):
+        win = tk.Toplevel(self.root)
+        win.title("История остатков · " + _pg_label(pg))
+        win.transient(self.root)
+        frame = ttk.Frame(win,padding=12)
+        frame.pack(fill="both",expand=True)
+        caption = ttk.Label(frame,text="Читаю историю…")
+        caption.pack(anchor="w")
+        ttk.Label(frame,text="Штуки в обороте без отгрузки. Срок проверяется на дату каждого снимка. "
+                  "Разница зависит от состава загруженного списка.",style="Muted.TLabel").pack(anchor="w",pady=5)
+        bar = ttk.Frame(frame)
+        bar.pack(fill="x")
+        picks = []
+        for label in ("Было","Стало"):
+            ttk.Label(bar,text=label).pack(side="left",padx=4)
+            pick = ttk.Combobox(bar,state="readonly",width=36)
+            pick.pack(side="left",fill="x",expand=True)
+            picks.append(pick)
+        summary = ttk.Label(frame,text="")
+        summary.pack(anchor="w",pady=8)
+        cols = [("name","Товар",260,"w"),("gtin","GTIN",126,"w"),("u0","Было",80,"e"),
+                ("u","Стало",80,"e"),("du","Разница",82,"e"),("e0","Истекло до",98,"e"),
+                ("e","Истекло после",114,"e"),("de","Разница",82,"e")]
+        tf,tree = _make_tree(frame,self.app,cols,stretch_key="name",height=14)
+        tf.pack(fill="both",expand=True)
+        foot = ttk.Frame(frame)
+        foot.pack(fill="x",pady=(8,0))
+        records,rows = [],[]
+        changed = tk.BooleanVar(win,False)
+        def render(*args):
+            tree.delete(*tree.get_children())
+            rows.clear()
+            export.configure(state="disabled")
+            a,b = [p.current() for p in picks]
+            if min(a,b)<0 or not records:
+                summary.configure(text="Сохраните текущие остатки. После следующей загрузки появится сравнение.")
+                return
+            if a<b:
+                summary.configure(text="Выберите более ранний снимок слева.")
+                return
+            data = self._base.stock_diff(records[a][3],records[b][3])
+            u0,u,e0,e = [sum(row[i] for row in data) for i in (2,3,5,6)]
+            title = (f"На балансе {u:,} шт. · просрочено {e:,} шт. · выберите два разных снимка для сравнения"
+                     if a==b else f"На балансе {u0:,} → {u:,} ({u-u0:+,}) шт.    Просрочено {e0:,} → {e:,} ({e-e0:+,}) шт.")
+            rows.extend(r for r in data if a==b or not changed.get() or r[4] or r[7])
+            summary.configure(text=title.replace(","," ")+f"    Показано позиций {len(rows)} из {len(data)}")
+            for r in rows:
+                tree.insert("","end",values=(*r[:2],*(format(r[i],"+," if i in (4,7) else ",").replace(","," ") for i in range(2,8))))
+            if rows:
+                export.configure(state="normal")
+        for p in picks:
+            p.bind("<<ComboboxSelected>>",render)
+        def load(save=False):
+            save_btn.configure(state="disabled")
+            export.configure(state="disabled")
+            summary.configure(text="Считаю остатки…" if save else "Загружаю снимки…")
+            def done(result):
+                if not win.winfo_exists():
+                    return
+                inn,snapshots = result
+                caption.configure(text=f"ИНН {inn or 'не указан'} · на этом компьютере сохранено {len(snapshots)} из 30 снимков")
+                records[:] = snapshots
+                labels = [f"{stamp} · {source} · №{key}" for key,stamp,source,_ in records]
+                for i,p in enumerate(picks):
+                    p.configure(values=labels)
+                    if labels:
+                        p.current(min(1-i,len(labels)-1))
+                save_btn.configure(state="normal")
+                render()
+            def fail(exc):
+                if win.winfo_exists():
+                    summary.configure(text=str(exc))
+                    save_btn.configure(state="normal")
+            BackgroundTask(self,lambda progress:self._base.stock_history(pg,save),done,fail)
+        def save_excel():
+            path = filedialog.asksaveasfilename(parent=win,defaultextension=".xlsx",filetypes=[("Excel","*.xlsx")],
+                                               initialfile=f"остатки_{pg}_{datetime.now():%Y-%m-%d_%H%M}.xlsx")
+            if not path:
+                return
+            try:
+                write_stock_history_xlsx(path,_pg_label(pg),caption.cget("text"),picks[0].get(),
+                                         picks[1].get(),summary.cget("text"),rows)
+            except Exception as exc:
+                show_error(APP_TITLE,str(exc),parent=win)
+        save_btn = ttk.Button(foot,text="Сохранить текущие остатки",command=lambda:load(True))
+        save_btn.pack(side="left")
+        ttk.Checkbutton(foot,text="Только изменения",variable=changed,command=render).pack(side="left",padx=10)
+        export = ttk.Button(foot,text="В Excel…",command=save_excel)
+        export.pack(side="left")
+        ttk.Button(foot,text="Закрыть",command=win.destroy).pack(side="right")
+        win.bind("<Escape>",lambda event:win.destroy())
+        win.grab_set()
+        load()
+
     def show_groups(self, fresh=False):
         if self.busy:
             return
@@ -26184,6 +26362,14 @@ class ExpiryTab(ttk.Frame):
         ttk.Button(bar, text="Показать новую просрочку", command=lambda:select(only_new=True),
                    style="Accent.TButton").pack(side="left")
         ttk.Button(bar, text="Открыть всю группу", command=lambda:select(only_new=False)).pack(side="left", padx=6)
+        def history():
+            choice = tree.selection()
+            if not choice or choice[0] not in EXPIRY_PGS:
+                note.configure(text="Выберите строку товарной группы.")
+                return
+            win.destroy()
+            self.show_stock_history(choice[0])
+        ttk.Button(bar,text="История остатков…",command=history).pack(side="left")
         ttk.Button(bar, text="Закрыть", command=win.destroy).pack(side="right")
         win.bind("<Escape>", lambda e: win.destroy())
         stop = threading.Event()
@@ -33555,6 +33741,39 @@ def run_selftest(args: List[str]) -> int:
         return "первый день, пропущенные дни, повторная загрузка, ИНН, отгрузка и выборочная отметка"
 
     step("сроки годности: новая просрочка",new_expiry_check)
+
+    def stock_history_check():
+        store = ExpiryStore(Path(tmp)/"history.sqlite")
+        def load(inn,qty,commit=True):
+            with store.writer(draft=True) as db:
+                rows = [(str(i),pg,"U",gtin,"Товар",ship,"",exp,"","","",0,0,status)
+                        for i,(pg,gtin,ship,exp,status) in enumerate(
+                        [("beer","01","","2020-01-01","INTRODUCED")]*qty +
+                        [("beer","01","WAIT_SHIPMENT","2020-01-01","INTRODUCED"),
+                         ("beer","02","","2020-01-01","RETIRED"),("water","03","","","INTRODUCED")])]
+                store.stage_add(db,rows)
+                store.finalize(db,dict(inn=inn,pgs='["beer","water"]',refreshed="2026-12-26 10:00"),commit=commit)
+        load("A",2)
+        load("A",3)
+        load("A",7,False)
+        _,hist = store.stock_history("beer")
+        assert len(hist)==2 and store.stock_diff(hist[1][3],hist[0][3])[0][2:]==(2,3,1,2,3,1)
+        if lazy_module("openpyxl"):
+            from openpyxl import load_workbook
+            out = Path(tmp)/"stock-history.xlsx"
+            write_stock_history_xlsx(out,"Пиво","A","до","после","итог",[("=Товар","001",2,3,1,2,3,1)])
+            book = load_workbook(out)
+            assert book.active["A6"].data_type=="s" and book.active["B6"].value=="001" and book.active["H6"].value==1
+            book.close()
+        assert json.loads(store.stock_history("water",True)[1][0][3])[0][2:]==[1,0]
+        load("B",1)
+        assert len(store.stock_history("beer")[1])==1
+        for i in range(31):
+            store.stock_history("beer",True)
+        assert len(store.stock_history("beer")[1])==30
+        return "сравнение, отгрузка, группы, ИНН, откат и 30 снимков"
+
+    step("история остатков",stock_history_check)
 
     def saved_groups_check():
         from unittest.mock import MagicMock
