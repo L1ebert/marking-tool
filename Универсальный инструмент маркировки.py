@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.68"
+APP_VERSION = "4.9.69"
 WHATS_NEW = (
+    "Проверка статусов при нехватке памяти ждёт и продолжается сама. В истории видны минимум памяти и паузы.",
     "Прогноз на 7, 14, 30, 60 и 90 дней, переход к кодам, Excel, PDF и выборочная сверка статусов.",
     "Сохранённые коды видны до завершения подсчёта. Повторное открытие использует сохранённые итоги.",
     "Сроки годности → Группы и сводка → История остатков. Сравнение по товарам и выгрузка в Excel.",
@@ -22984,7 +22985,10 @@ EXPIRY_API_BATCH = 1000           # предел cises/info, только для
 EXPIRY_SYNC_WORKERS = 1            # запасной темп: один запрос, если компьютер слабый
 EXPIRY_SYNC_RPS = 2.0              # запросов сверки в секунду
 EXPIRY_SYNC_PAUSE = 0.0            # в один поток интервал между запросами выдерживает RateLimiter
-EXPIRY_LOW_RAM_MB = 900            # ниже — сверку останавливаем, список на экране не трогаем
+EXPIRY_LOW_RAM_MB = 900
+EXPIRY_RESUME_RAM_MB = 1100
+EXPIRY_CRITICAL_RAM_MB = 512
+EXPIRY_RAM_POLL = 5
 EXPIRY_FULL_RAM_MB = 1600          # ниже — полную выгрузку сами не начинаем
 EXPIRY_AUTO_HOURS = 24             # пока программа открыта: сверка статусов не чаще раза в сутки
 EXPIRY_FULL_AFTER_DAYS = 3         # полная выгрузка, если прошлой больше 3 суток
@@ -23448,6 +23452,9 @@ class _ExpiryReport:
         self.lock = threading.Lock()
         self.requests = self.retries = self.gaps = 0
         self.checked = self.missing = self.peak = self.rss = 0
+        self.min_free = None
+        self.pause_count = 0
+        self.pause_seconds = 0.0
         self.phases = []
         self.phase = ""
         self.resumed = False
@@ -23468,8 +23475,13 @@ class _ExpiryReport:
             self.retries += int(retry or gap)
             self.gaps += int(gap)
 
+    def record_free(self, free):
+        with self.lock:
+            self.min_free = min(self.min_free,free) if self.min_free is not None else free
+
     def _sample(self, event):
         while not event.wait(1):
+            self.record_free(ram_mb()[0])
             self.rss = max(self.rss, _expiry_process_mb() or 0)
 
     def wrap(self, work):
@@ -23478,6 +23490,7 @@ class _ExpiryReport:
             self.begin = datetime.now()
             self.started = time.monotonic()
             self.rss = _expiry_process_mb() or 0
+            self.record_free(ram_mb()[0])
             end = threading.Event()
             sampler = threading.Thread(target=self._sample, args=(end,), daemon=True)
             try:
@@ -23541,8 +23554,12 @@ class _ExpiryReport:
             f"Подтверждено {number(self.checked - self.missing)} · без подтверждения {number(self.missing)}",
             f"Запросов статусов {number(self.requests)} · повторных {number(self.retries)} "
             f"(из них по пропущенным {number(self.gaps)}) · память до {memory}",
+            f"Минимум свободной памяти компьютера {self.min_free} МБ · автопауз {self.pause_count} "
+            f"· ожидание памяти {clock(self.pause_seconds)}",
             timing,
         ]
+        if self.pause_count:
+            self.summary += f" · пауз по памяти {self.pause_count} ({clock(self.pause_seconds)})"
         if isinstance(data, ExpiryResult) and not data.stopped:
             lines.insert(2, f"В списке после загрузки {number(data.total)}")
         _expiry_history(self.path, "\n".join(lines))
@@ -25317,10 +25334,11 @@ def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed
     while stop is None or not stop.is_set():
         try:
             with closing(_expiry_queue(client, con, stop, workers, rps, need=need, last=last,
-                                       fixed=fixed, counts=counts, report=report,partial=partial)) as queue:
+                                       fixed=fixed, counts=counts, report=report,partial=partial,say=say)) as queue:
                 for part in queue:
                     yield part
                     last = part[0][-1][0]
+                    del part
                     failures = 0
             return
         except ChzError as exc:
@@ -25337,7 +25355,30 @@ def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed
                 return
 
 
-def _expiry_queue(client, con, stop, workers, rps, *, need, last, fixed, counts, report,partial=False):
+def _expiry_wait_ram(signal, free, say, report):
+    """Дожидаемся восстановления запаса с гистерезисом. «Стоп» прерывает ожидание."""
+    start = time.monotonic()
+    if report:
+        report.pause_count += 1
+    try:
+        while not signal.is_set():
+            if say:
+                elapsed = _ExpiryProgress.clock(time.monotonic()-start)
+                say(-1.0, f"Пауза по памяти · {elapsed} · свободно {free} МБ. "
+                    f"Продолжу при {EXPIRY_RESUME_RAM_MB} МБ. Проверяю каждые {EXPIRY_RAM_POLL} с. Можно нажать «Стоп».")
+            if signal.wait(EXPIRY_RAM_POLL):
+                return None
+            free,total = ram_mb()
+            if report:
+                report.record_free(free)
+            if free < EXPIRY_CRITICAL_RAM_MB or free >= EXPIRY_RESUME_RAM_MB:
+                return free,total
+    finally:
+        if report:
+            report.pause_seconds += time.monotonic()-start
+
+
+def _expiry_queue(client, con, stop, workers, rps, *, need, last, fixed, counts, report,partial=False,say=None):
     """Только вызывающий поток читает SQLite. Сетевые задачи могут закончиться в любом порядке.
     Порядок выдачи сохраняется, поэтому курсор никогда не перескакивает через незаписанный ответ.
     need=0/1 — временная таблица импорта, None — повторная сверка остатков."""
@@ -25350,6 +25391,8 @@ def _expiry_queue(client, con, stop, workers, rps, *, need, last, fixed, counts,
     cores = os.cpu_count() or 2
     pending = deque()
     window, offset = [], 0
+    draining = False
+    initial_inn = getattr(client,"inn",None)
     if need is not None and not last:
         last = 0
     with ThreadPoolExecutor(max_workers=ceiling, thread_name_prefix="expiry",
@@ -25357,7 +25400,29 @@ def _expiry_queue(client, con, stop, workers, rps, *, need, last, fixed, counts,
         try:
             while not signal.is_set():
                 free, total = ram_mb()
+                if report:
+                    report.record_free(free)
+                # Приостановить выдачу новых порций. Принятые ответы передать вызывающему
+                # коду по порядку, чтобы он сохранил статусы и курсор перед ожиданием.
                 if free < EXPIRY_LOW_RAM_MB:
+                    draining = True
+                if draining and not pending and free >= EXPIRY_CRITICAL_RAM_MB:
+                    if free < EXPIRY_RESUME_RAM_MB:
+                        window, offset = [], 0
+                        sample = _expiry_wait_ram(signal,free,say,report)
+                        if sample is None or signal.is_set():
+                            return
+                        free,total = sample
+                    if free >= EXPIRY_RESUME_RAM_MB:
+                        if getattr(client,"inn",None) != initial_inn:
+                            raise ChzError("Во время паузы изменился ИНН. Войдите за прежнюю организацию.")
+                        draining = False
+                        memory = _ExpiryMemory()
+                        memory.until = time.monotonic()+12
+                        memory.reason = "плавный старт после паузы"
+                        if say:
+                            say(-1.0,f"Память освободилась · {free} МБ. Продолжаю проверку…")
+                if free < EXPIRY_CRITICAL_RAM_MB:
                     if need is not None:
                         raise ChzError(f"Свободно {free} МБ. Загрузка остановлена, прежний список сохранён.")
                     counts["low_memory"] = free
@@ -25368,6 +25433,8 @@ def _expiry_queue(client, con, stop, workers, rps, *, need, last, fixed, counts,
                 if fixed:
                     # Явные параметры автономной сверки сохраняют групповые точки остановки.
                     size, batch, active, limit = 5000, CHZ_BATCH, ceiling, ceiling
+                    if memory.until > time.monotonic():
+                        active = limit = 1
                 else:
                     batch, limit, memory_reason = memory.adjust(free, rss, batch, limit, time.monotonic())
                     limit = min(limit, ceiling)
@@ -25384,7 +25451,7 @@ def _expiry_queue(client, con, stop, workers, rps, *, need, last, fixed, counts,
                 # Ограничиваем и готовые ответы за медленным первым запросом.
                 # При малом запасе не держим вторую очередь сырых ответов.
                 backlog = active if free < 2500 or memory_reason else 2 * active
-                while len(waiting) < active and len(pending) < backlog and not signal.is_set():
+                while not draining and len(waiting) < active and len(pending) < backlog and not signal.is_set():
                     if offset >= len(window):
                         if need is None:
                             window = con.execute(
@@ -25428,6 +25495,7 @@ def _expiry_queue(client, con, stop, workers, rps, *, need, last, fixed, counts,
                                                   limit, rss, memory_reason)
                 yield rows, got, width, length, diagnostics
                 del rows, got
+                future = None
         finally:
             signal.cancel.set()
             for task, *_ in pending:
@@ -26944,7 +27012,7 @@ class ExpiryTab(ttk.Frame):
         note = ("Последние 50 запусков на этом компьютере. Сверка после паузы учитывает только новый запуск.\n"
                 "Один код может проверяться на разных этапах. Повтор запроса внутри этапа не удваивает счётчик.\n"
                 "Средняя скорость учитывает всё время обработки. Пик рассчитан по последним порциям каждого этапа.\n"
-                "Память основного процесса измеряется раз в секунду. Время указано по часам компьютера.\n\n")
+                "Память измеряется раз в секунду. Время автопауз включено в среднюю скорость. Время указано по часам компьютера.\n\n")
         _text_dialog(self.app, "Сроки годности — история проверок",
                      note + ("\n\n".join(rows) if rows else "Отчёты появятся после первой проверки или загрузки."))
 
@@ -33728,13 +33796,56 @@ def run_selftest(args: List[str]) -> int:
                                           workers=None, rps=None)
                 if (sorted(seen) != expected or "/1 " not in notes[0] or "/4 " not in notes[-1]):
                     raise RuntimeError("предел импорта не изменился вслед за доступной памятью")
-                with patch.dict(globals(), ram_mb=lambda: (800, 5970)):
+                with patch.dict(globals(), ram_mb=lambda: (450, 5970)):
                     low = expiry_sync_statuses(SlowFirst(), store, adapt=True)
-                if low.get("low_memory") != 800 or low.get("status_sync") or low["processed"]:
+                if low.get("low_memory") != 450 or low.get("status_sync") or low["processed"]:
                     raise RuntimeError("не сработала защита памяти")
         finally:
             con.close()
         return "медленный ответ, порядок, Стоп, продолжение, запись изменений и контроль памяти"
+
+    def expiry_memory_pause_check():
+        from unittest.mock import patch
+        store = ExpiryStore(Path(tmp)/"pause.sqlite")
+        expected = [f"X{i:05d}" for i in range(6500)]
+        with closing(store.connect()) as con:
+            con.executemany("INSERT INTO codes(cis,kind,status) VALUES (?,'U','INTRODUCED')",[(x,) for x in expected])
+            con.commit()
+        seen,notes = [],[]
+        free = [3300]
+        class Client:
+            inn = "demo"
+            def info_chunk(self,codes,**kwargs):
+                seen.extend(codes)
+                return {c:dict(cis=c,status="INTRODUCED",statusEx="WAIT_SHIPMENT") for c in codes}
+        path=Path(tmp)/"pause-history.sqlite"
+        report=_ExpiryReport("Статусы",path)
+        def progress(f,text):
+            if f>=0 and not notes:
+                free[0]=800
+            if text.startswith("Пауза по памяти"):
+                notes.append(len(seen))
+                with closing(store.connect()) as db:
+                    assert db.execute("SELECT COUNT(*) FROM codes WHERE status_ex='WAIT_SHIPMENT'").fetchone()[0]==len(seen)
+                free[0]=1000 if len(notes)==1 else 1200
+        with patch.dict(globals(),ram_mb=lambda:(free[0],5970),EXPIRY_RAM_POLL=0.01):
+            out=report.wrap(lambda p:expiry_sync_statuses(Client(),store,p,adapt=True,rps=1000))(progress)
+            assert len(notes)==2 and 0<notes[0]==notes[1]<len(expected)
+            assert sorted(seen)==expected and out["processed"]==len(expected)
+            assert report.pause_count==1 and report.min_free==800 and report.pause_seconds>0
+            assert "автопауз 1" in _expiry_history(path)[0]
+            seen.clear()
+            free[0]=800
+            cancel=threading.Event()
+            result=expiry_sync_statuses(Client(),store,lambda f,t:cancel.set(),cancel,adapt=True)
+            assert result["stopped"] and not seen
+            free[0]=850
+            def critical(f,t):
+                free[0]=400
+            assert expiry_sync_statuses(Client(),store,critical,adapt=True)["low_memory"]==400 and not seen
+        return "автопауза, сохранение очереди, гистерезис, история, Стоп и аварийный порог"
+
+    step("автопауза по памяти",expiry_memory_pause_check)
 
     def expiry_writer_check():
         import sqlite3
