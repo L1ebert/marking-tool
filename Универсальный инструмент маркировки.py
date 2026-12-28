@@ -559,8 +559,9 @@ def reload_libraries() -> None:
 # =========================
 APP_TITLE = "Универсальный инструмент маркировки"
 APP_SUBTITLE = "сканер кодов, Честный знак, печать DataMatrix"
-APP_VERSION = "4.9.67"
+APP_VERSION = "4.9.68"
 WHATS_NEW = (
+    "Прогноз на 7, 14, 30, 60 и 90 дней, переход к кодам, Excel, PDF и выборочная сверка статусов.",
     "Сохранённые коды видны до завершения подсчёта. Повторное открытие использует сохранённые итоги.",
     "Сроки годности → Группы и сводка → История остатков. Сравнение по товарам и выгрузка в Excel.",
     "Вся просрочка выбранной группы готовится на вывод по 200 000 штук без копирования страниц.",
@@ -23992,6 +23993,68 @@ def _iter_csv_file(path: str):
 
 
 WD_EXPIRED_BATCH = 200_000
+FORECAST_DAYS = (7,14,30,60,90)
+FORECAST_LABELS = ("Товар","GTIN","Группа","В обороте","Истекло",*(f"До {d} дн." for d in FORECAST_DAYS))
+FORECAST_PERIODS = ("Весь остаток","Уже истекло",*(f"Ближайшие {d} дн." for d in FORECAST_DAYS))
+
+
+def forecast_dates(day,index):
+    if index<2:
+        return ("","","")
+    return "range",day.isoformat(),(day+timedelta(days=FORECAST_DAYS[index-2]-1)).isoformat()
+
+
+def forecast_values(rows):
+    for pg,gtin,name,*nums in rows:
+        yield (name or "—",gtin or "—",_pg_label(pg),*nums)
+
+
+def write_forecast(path,rows,caption,pdf):
+    totals = ("Итого","","",*(sum(r[i] for r in rows) for i in range(3,len(FORECAST_LABELS))))
+    if not pdf:
+        from openpyxl import Workbook
+        from openpyxl.styles import Font
+        from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+        book = Workbook()
+        ws = book.active
+        ws.title = "Прогноз"
+        ws.append([caption])
+        ws.merge_cells("A1:J1")
+        ws.append(list(FORECAST_LABELS))
+        ws.freeze_panes = "D3"
+        for i,width in enumerate((55,19,34,16,15,13,13,13,13,13)):
+            ws.column_dimensions[chr(65+i)].width = width
+        for n,row in enumerate(forecast_values(rows),3):
+            ws.append([ILLEGAL_CHARACTERS_RE.sub("",v) if isinstance(v,str) else v for v in row])
+            for i in (1,2,3):
+                ws.cell(n,i).data_type="s"
+        ws.auto_filter.ref = f"A2:J{len(rows)+2}"
+        ws.append(totals)
+        for cell in (*ws[2],*ws[len(rows)+3]):
+            cell.font=Font(bold=True)
+        book.save(path)
+        return
+    from reportlab.lib.pagesizes import A4,landscape
+    from reportlab.platypus import Table,TableStyle,Paragraph,SimpleDocTemplate
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib import colors
+    from xml.sax.saxutils import escape
+    font,bold=label_fonts()
+    style=ParagraphStyle("name",fontName=font,fontSize=8,leading=10)
+    data=[FORECAST_LABELS]
+    for name,gtin,group,*nums in forecast_values(rows):
+        data.append([Paragraph(escape(name),style),Paragraph(escape(gtin),style),Paragraph(escape(group),style),*nums])
+    data.append(totals)
+    table=Table(data,colWidths=[218,90,100,61,55,52,52,52,52,52],repeatRows=1)
+    table.setStyle(TableStyle([("FONTNAME",(0,0),(-1,-1),font),("FONTSIZE",(0,0),(-1,-1),8),
+        ("FONTNAME",(0,0),(-1,0),bold),("FONTNAME",(0,-1),(-1,-1),bold),
+        ("ALIGN",(3,0),(-1,-1),"RIGHT"),("VALIGN",(0,0),(-1,-1),"MIDDLE"),
+        ("BACKGROUND",(0,0),(-1,0),colors.HexColor("#dceaf5")),
+        ("ROWBACKGROUNDS",(0,1),(-1,-2),[colors.white,colors.HexColor("#f4f6f9")]),
+        ("BACKGROUND",(0,-1),(-1,-1),colors.HexColor("#dceaf5"))]))
+    doc=SimpleDocTemplate(path,pagesize=landscape(A4),leftMargin=18,rightMargin=18,topMargin=24,bottomMargin=24)
+    doc.build([Paragraph(escape(caption),ParagraphStyle("head",fontName=bold,fontSize=10,leading=14,spaceAfter=12)),table])
+
 
 
 class ExpiryStore:
@@ -24244,6 +24307,25 @@ class ExpiryStore:
                 raise ValueError("Список изменился. Обновите отбор и повторите.")
             con.commit()
         self._page_counts = None
+
+    def forecast(self,day,hide_ship):
+        filters=(day.isoformat(),hide_ship)
+        with closing(self.connect()) as con:
+            key=self._summary_key("forecast",filters)
+            cached=self._read_summary("forecast",key)
+            if cached is not None:
+                return [tuple(row) for row in cached]
+            dates={f"d{d}":(day+timedelta(days=d)).isoformat() for d in FORECAST_DAYS}
+            dates["t"]=day.isoformat()
+            windows=", ".join(f"COUNT(CASE WHEN length(expiration)=10 AND expiration>=:t AND expiration<:d{d} THEN 1 END)"
+                              for d in FORECAST_DAYS)
+            ship=" AND "+self.SHIP_SQL if hide_ship else ""
+            rows=con.execute(f"""SELECT IFNULL(pg,''), IFNULL(gtin,''), MAX(IFNULL(product,'')), COUNT(*),
+                       COUNT(CASE WHEN {self.EXPIRED_SQL} THEN 1 END),{windows}
+                       FROM codes WHERE kind='U' AND {self.ACTIVE_SQL}{ship}
+                       GROUP BY IFNULL(pg,''), IFNULL(gtin,'') ORDER BY 5 DESC,6 DESC,3,1,2""",dates).fetchall()
+            self._save_summary("forecast",filters,key,rows)
+            return rows
 
     def _record_stock(self, con, meta, source, table="codes"):
         # Снимок и исходные остатки фиксируются в одной транзакции.
@@ -24647,7 +24729,9 @@ class ExpiryStore:
             extra.append("(expiration IS NULL OR expiration = '')")
         elif show == "ok":
             extra.append("expiration >= :y")
-        if needle:
+        if needle.startswith("gtin:") and needle.count(":")==2:
+            extra.append("('gtin:' || lower(IFNULL(pg,'')) || ':' || lower(IFNULL(gtin,''))) = :n")
+        elif needle:
             extra.append("(instr(pylower(cis), :n) > 0 OR instr(gtin, :n) > 0 OR instr(pylower(product), :n) > 0)")
         if unit in ("U", "G", "P"):      # «Вид»: штуки, групповые упаковки или палеты; «всё вместе» — без условия
             extra.append("kind = :uk")
@@ -24757,7 +24841,10 @@ class ExpiryStore:
         marks = ",".join("?" * len(pgs))
         where = f"pg IN ({marks})"
         params: List[Any] = list(pgs)
-        if needle.strip():
+        if needle_key.startswith("gtin:") and needle_key.count(":")==2:
+            where += " AND ('gtin:' || lower(IFNULL(pg,'')) || ':' || lower(IFNULL(gtin,''))) = ?"
+            params.append(needle_key)
+        elif needle.strip():
             where += (" AND (instr(pylower(product), ?) > 0 OR instr(gtin, ?) > 0 "
                       "OR IFNULL(gtin, '') IN (SELECT IFNULL(gtin, '') FROM codes c2 "
                       "WHERE instr(pylower(c2.cis), ?) > 0))")
@@ -25224,13 +25311,13 @@ def _expiry_request(client, codes, limiter, stop):
 
 
 def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed=False,
-                   counts=None, report=None, say=None):
+                   counts=None, report=None, say=None, partial=False):
     """После коротких повторов клиента перезапустить очередь с последней записанной порции."""
     failures = 0
     while stop is None or not stop.is_set():
         try:
             with closing(_expiry_queue(client, con, stop, workers, rps, need=need, last=last,
-                                       fixed=fixed, counts=counts, report=report)) as queue:
+                                       fixed=fixed, counts=counts, report=report,partial=partial)) as queue:
                 for part in queue:
                     yield part
                     last = part[0][-1][0]
@@ -25250,7 +25337,7 @@ def _expiry_stream(client, con, stop, workers, rps, *, need=None, last="", fixed
                 return
 
 
-def _expiry_queue(client, con, stop, workers, rps, *, need, last, fixed, counts, report):
+def _expiry_queue(client, con, stop, workers, rps, *, need, last, fixed, counts, report,partial=False):
     """Только вызывающий поток читает SQLite. Сетевые задачи могут закончиться в любом порядке.
     Порядок выдачи сохраняется, поэтому курсор никогда не перескакивает через незаписанный ответ.
     need=0/1 — временная таблица импорта, None — повторная сверка остатков."""
@@ -25301,7 +25388,7 @@ def _expiry_queue(client, con, stop, workers, rps, *, need, last, fixed, counts,
                     if offset >= len(window):
                         if need is None:
                             window = con.execute(
-                                "SELECT cis, status, status_ex FROM codes WHERE cis > ? AND "
+                                "SELECT cis, status, status_ex FROM " + ("forecast_codes" if partial else "codes") + " WHERE cis > ? AND "
                                 + ExpiryStore.ACTIVE_SQL + " ORDER BY cis LIMIT ?", (last, size)).fetchall()
                         else:
                             window = con.execute(
@@ -25505,7 +25592,7 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
                          progress: Optional[Callable[[float, str], None]] = None,
                          stop: Optional[threading.Event] = None, workers: int = EXPIRY_SYNC_WORKERS,
                          rps: float = EXPIRY_SYNC_RPS, adapt: bool = False,
-                         pause: float = EXPIRY_SYNC_PAUSE, resume: bool = True) -> Dict[str, Any]:
+                         pause: float = EXPIRY_SYNC_PAUSE, resume: bool = True, selection=None) -> Dict[str, Any]:
     """Статусы уже загруженных кодов «в обороте» — заново из Честного знака, без новой выгрузки.
     Выведенные и расформированные остаются в базе, но из таблицы их прячет обычный отбор.
     Чужой код (владелец уже другой) из списка убирается. Коды, по которым ЧЗ ничего не ответил, не трогаются.
@@ -25526,32 +25613,66 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
         owner = con.execute(f"SELECT value FROM {state} WHERE key='inn'").fetchone()
         if owner and owner[0] and inn and owner[0] != inn:
             raise ChzError("Список относится к другому ИНН. Проверьте организацию перед сверкой.")
-        # Общая и частичная сверки используют разные курсоры. При смене режима
-        # нельзя возобновлять пропущенную часть по старым счётчикам.
-        if table == "codes":
-            if store.scope:
-                con.execute("DELETE FROM main.meta WHERE key IN ('sync_counts','sync_cursor','status_sync')")
-            else:
-                for pg in store._groups(dict(con.execute("SELECT key,value FROM main.meta"))):
-                    con.execute(f"DROP TABLE IF EXISTS expiry_meta_{pg}")
+        if selection is not None:
+            day,hide_ship,index,products,expected=selection
+            if day!=datetime.now().date() or not products or not 0<=index<len(FORECAST_PERIODS):
+                raise ChzError("Обновите прогноз и выберите позиции заново.")
+            say(-1,"Отбираю коды для выборочной проверки…")
+            con.execute("CREATE TEMP TABLE picks(pg TEXT,gtin TEXT,PRIMARY KEY(pg,gtin)) WITHOUT ROWID")
+            con.executemany("INSERT INTO picks VALUES (?,?)",products)
+            where=store.ACTIVE_SQL+" AND kind='U'"
+            if hide_ship:
+                where+=" AND "+store.SHIP_SQL
+            if index==1:
+                where+=" AND "+store.EXPIRED_SQL
+            elif index>=2:
+                where+=" AND length(expiration)=10 AND expiration BETWEEN :t AND :until"
+            con.execute("CREATE TEMP TABLE forecast_codes(cis TEXT PRIMARY KEY,status TEXT,status_ex TEXT) WITHOUT ROWID")
+            if stop is not None:
+                con.set_progress_handler(lambda: int(stop.is_set()),10000)
+            try:
+                con.execute(f"""INSERT INTO forecast_codes SELECT cis,status,status_ex FROM codes
+                            WHERE {where} AND (IFNULL(pg,''),IFNULL(gtin,'')) IN (SELECT pg,gtin FROM picks)""",
+                        dict(t=day.isoformat(),until=forecast_dates(day,index)[2]))
+            except Exception:
+                if stop is None or not stop.is_set():
+                    raise
+                return dict(stopped=True,checked=expected,processed=0,changed=0,not_ours=0,not_found=0)
+            finally:
+                con.set_progress_handler(None,0)
+            total=con.execute("SELECT COUNT(*) FROM forecast_codes").fetchone()[0]
+            if total!=expected or not total:
+                raise ChzError("Остатки изменились. Обновите прогноз.")
+            counts["checked"]=total
+            last=""
             con.commit()
-        total = int(con.execute("SELECT COUNT(*) FROM codes WHERE " + ExpiryStore.ACTIVE_SQL).fetchone()[0])
-        counts["checked"] = total
-        last = ""
-        if resume:
-            row = con.execute(f"SELECT value FROM {state} WHERE key='sync_cursor'").fetchone()
-            last = str(row[0] or "") if row else ""
-        # Сохраняем счётчики вместе с курсором. В старых версиях их ещё не было.
-        if last:
-            saved = con.execute(f"SELECT value FROM {state} WHERE key='sync_counts'").fetchone()
-            if saved:
-                counts.update(json.loads(saved[0]))
-            else:
-                counts["legacy_cursor"] = True
-        con.execute(f"DELETE FROM {state} WHERE key='status_sync'")
-        if not last:
-            con.execute(f"DELETE FROM {state} WHERE key IN ('sync_counts','sync_cursor')")
-        con.commit()
+        else:
+            # Общая и частичная сверки используют разные курсоры. При смене режима
+            # нельзя возобновлять пропущенную часть по старым счётчикам.
+            if table == "codes":
+                if store.scope:
+                    con.execute("DELETE FROM main.meta WHERE key IN ('sync_counts','sync_cursor','status_sync')")
+                else:
+                    for pg in store._groups(dict(con.execute("SELECT key,value FROM main.meta"))):
+                        con.execute(f"DROP TABLE IF EXISTS expiry_meta_{pg}")
+                con.commit()
+            total = int(con.execute("SELECT COUNT(*) FROM codes WHERE " + ExpiryStore.ACTIVE_SQL).fetchone()[0])
+            counts["checked"] = total
+            last = ""
+            if resume:
+                row = con.execute(f"SELECT value FROM {state} WHERE key='sync_cursor'").fetchone()
+                last = str(row[0] or "") if row else ""
+            # Сохраняем счётчики вместе с курсором. В старых версиях их ещё не было.
+            if last:
+                saved = con.execute(f"SELECT value FROM {state} WHERE key='sync_counts'").fetchone()
+                if saved:
+                    counts.update(json.loads(saved[0]))
+                else:
+                    counts["legacy_cursor"] = True
+            con.execute(f"DELETE FROM {state} WHERE key='status_sync'")
+            if not last:
+                con.execute(f"DELETE FROM {state} WHERE key IN ('sync_counts','sync_cursor')")
+            con.commit()
         counts["resumed"] = bool(last)
         if report:
             report.resumed = bool(last)
@@ -25564,7 +25685,7 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
         initial_done = done
         meter = _ExpiryProgress("Статусы", done)
         with closing(_expiry_stream(client, con, stop, None if adapt else workers, None if adapt else rps,
-                                    last=last, fixed=not adapt, counts=counts, report=report, say=say)) as stream:
+                                    last=last, fixed=not adapt, counts=counts, report=report, say=say,partial=selection is not None)) as stream:
             for rows, got, batch, window_size, diagnostics in stream:
                 before_missing = counts["not_found"]
                 last = rows[-1][0]
@@ -25593,10 +25714,11 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
                     con.executemany(f"DELETE FROM main.{table} WHERE cis=?", deletes)
                 counts["attempted"] += len(rows)
                 counts["changed"] += len(updates)
-                snapshot = {k: counts[k] for k in ("attempted", "not_found", "retired", "disaggregated",
-                                                   "not_ours", "legacy_cursor")}
-                con.execute(f"INSERT OR REPLACE INTO {state} VALUES ('sync_counts', ?)", (json.dumps(snapshot),))
-                con.execute(f"INSERT OR REPLACE INTO {state}(key, value) VALUES ('sync_cursor', ?)", (last,))
+                if selection is None:
+                    snapshot = {k: counts[k] for k in ("attempted", "not_found", "retired", "disaggregated",
+                                                       "not_ours", "legacy_cursor")}
+                    con.execute(f"INSERT OR REPLACE INTO {state} VALUES ('sync_counts', ?)", (json.dumps(snapshot),))
+                    con.execute(f"INSERT OR REPLACE INTO {state}(key, value) VALUES ('sync_cursor', ?)", (last,))
                 con.commit()
                 del got
                 done += len(rows)
@@ -25610,7 +25732,7 @@ def expiry_sync_statuses(client: "ChzClient", store: ExpiryStore,
                     elif stop.wait(pause):
                         break
         stopped = stop is not None and stop.is_set()
-        if not stopped and "low_memory" not in counts:
+        if selection is None and not stopped and "low_memory" not in counts:
             say(-1.0, "Завершаю сверку и сохраняю результат…")
             if not counts["not_found"] and not counts["legacy_cursor"]:
                 stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -26235,6 +26357,138 @@ class ExpiryTab(ttk.Frame):
         self.menu.add_command(label="В «Статусы ЧЗ»", command=self.to_gis)
         self.menu.add_command(label="Вывести из оборота…", command=self.to_withdraw)
         self._period_changed(refill=False)
+        self._forecast_key=None
+        self._forecast_rows=[]
+        self._forecast_running=False
+        tab=ttk.Frame(nb)
+        nb.add(tab,text="Прогноз")
+        self.forecast_note=ttk.Label(tab,text="Сначала откройте сохранённую группу.",padding=5)
+        self.forecast_note.pack(anchor="w")
+        autowrap(self.forecast_note)
+        bar=ttk.Frame(tab)
+        bar.pack(fill="x",pady=4)
+        ttk.Label(bar,text="Проверить в ЧЗ").pack(side="left")
+        self.forecast_period=ttk.Combobox(bar,state="readonly",values=FORECAST_PERIODS,width=21)
+        self.forecast_period.current(1)
+        self.forecast_period.pack(side="left",padx=5)
+        self.forecast_buttons=[]
+        for label,action in (("Выбранные позиции",lambda:self._forecast_check(True)),
+                             ("Все позиции",lambda:self._forecast_check(False)),
+                             ("Excel…",lambda:self._forecast_export(False)),("PDF…",lambda:self._forecast_export(True))):
+            button=ttk.Button(bar,text=label,command=action,state="disabled")
+            button.pack(side="left",padx=3)
+            self.forecast_buttons.append(button)
+        ttk.Button(bar,text="Обновить",command=self._forecast_reset).pack(side="left",padx=4)
+        ttk.Label(tab,text="Периоды включают сегодня и перекрываются. Истёкшие показаны отдельно. Двойной щелчок по числу открывает коды.",
+                  style="Muted.TLabel").pack(anchor="w",pady=3)
+        cols=[(f"fc{i}",name,width,"w" if i<3 else "e") for i,(name,width) in
+              enumerate(zip(FORECAST_LABELS,(215,133,138,88,84,78,78,78,78,78)))]
+        frame,self.forecast_tree=_make_tree(tab,self.app,cols,stretch_key="fc0")
+        frame.pack(fill="both",expand=True)
+        self.forecast_tree.bind("<Double-1>",self._forecast_open)
+        def switch_tab(event):
+            if nb.index("current")==2:
+                bf.pack_forget()
+                self._forecast_load()
+            elif not bf.winfo_manager():
+                bf.pack(side="bottom",fill="x",before=nb)
+        nb.bind("<<NotebookTabChanged>>",switch_tab,add="+")
+
+    def _forecast_reset(self):
+        self._forecast_key=None
+        self._forecast_load()
+
+    def _forecast_load(self):
+        if self.codes_nb.index("current")!=2 or self.busy or not self.meta or self._forecast_running:
+            return
+        store=self.store
+        day=datetime.now().date()
+        hide=bool(self.ship_var.get())
+        key=(store,day,hide,self._gen)
+        if key==self._forecast_key:
+            return
+        self._forecast_running=True
+        self._forecast_rows=[]
+        self.forecast_tree.delete(*self.forecast_tree.get_children())
+        self.forecast_note.configure(text="Считаю прогноз по сохранённому списку…")
+        for button in self.forecast_buttons:
+            button.configure(state="disabled")
+        def done(rows):
+            self._forecast_running=False
+            if key!=(self.store,datetime.now().date(),bool(self.ship_var.get()),self._gen) or self.busy:
+                self._forecast_load()
+                return
+            self._forecast_key=key
+            self._forecast_rows=rows
+            self._forecast_caption=(f"Прогноз на {day:%d.%m.%Y} · список от {self._when(self.meta.get('refreshed',''))} · "
+                                    +("без отгрузки" if hide else "с отгрузкой")+" · весь список, шт. · периоды накопительные")
+            totals=[sum(r[i] for r in rows) for i in range(3,10)]
+            self.forecast_note.configure(text=self._forecast_caption+"\n"+ "   ·   ".join(
+                f"{name} {n:,}".replace(","," ") for name,n in zip(FORECAST_LABELS[3:],totals)))
+            for i,row in enumerate(forecast_values(rows)):
+                self.forecast_tree.insert("","end",iid=str(i),values=(*row[:3],*(f"{n:,}".replace(","," ") for n in row[3:])))
+            for button in self.forecast_buttons:
+                button.configure(state="normal" if rows else "disabled")
+        def failed(exc):
+            self._forecast_running=False
+            self.forecast_note.configure(text="Не удалось рассчитать прогноз. "+_short(str(exc),160))
+        BackgroundTask(self,lambda progress:store.forecast(day,hide),done,failed)
+
+    def _forecast_ready(self):
+        if self.busy or self._forecast_running:
+            return False
+        if self._forecast_key!=(self.store,datetime.now().date(),bool(self.ship_var.get()),self._gen):
+            self._forecast_load()
+            return False
+        return bool(self._forecast_rows)
+
+    def _forecast_open(self,event):
+        if not self._forecast_ready():
+            return
+        iid=self.forecast_tree.identify_row(event.y)
+        col=self.forecast_tree.identify_column(event.x)
+        if not iid or not col:
+            return
+        index=max(0,int(col[1:])-4)
+        row=self._forecast_rows[int(iid)]
+        if not row[index+3]:
+            self.status.configure(text="Нет кодов за этот период.")
+            return
+        kind,start,end=forecast_dates(self._forecast_key[1],index)
+        self.period_var.set(dict(EXPIRY_PERIODS)["all"])
+        self._period_changed(False)
+        self.find_var.set(f"gtin:{row[0]}:{row[1]}")
+        self.unit_var.set(dict(EXPIRY_KINDS)["U"])
+        self.show_var.set(dict(EXPIRY_SHOW)["expired" if index==1 else "all"])
+        self.exp_var.set(f"{_ru_date(start)}-{_ru_date(end)}" if kind else "")
+        self.codes_nb.select(0)
+        self.refill()
+
+    def _forecast_check(self,selected):
+        if not self._forecast_ready():
+            return
+        rows=[self._forecast_rows[int(i)] for i in self.forecast_tree.selection()] if selected else self._forecast_rows
+        index=self.forecast_period.current()
+        total=sum(r[3+index] for r in rows)
+        if not rows or not total:
+            self.status.configure(text="Выберите товары в прогнозе." if not rows else "За этот период нет кодов.")
+            return
+        snapshot=self._forecast_key
+        if messagebox.askyesno("Выборочная сверка",f"{FORECAST_PERIODS[index]} · позиций {len(rows)} · кодов {total}.\n"
+                                "Обновить статусы этих штук в ЧЗ? Полная сверка останется отдельной.",parent=self.root):
+            if snapshot==self._forecast_key and self._forecast_ready():
+                self.check_statuses((snapshot[1],snapshot[2],index,[r[:2] for r in rows],total))
+
+    def _forecast_export(self,pdf):
+        if not self._forecast_ready():
+            return
+        rows,caption=self._forecast_rows,self._forecast_caption
+        suffix=".pdf" if pdf else ".xlsx"
+        path=filedialog.asksaveasfilename(parent=self.root,defaultextension=suffix,
+             initialfile=f"Прогноз_{self._forecast_key[1]}{suffix}",filetypes=[("PDF" if pdf else "Excel","*"+suffix)])
+        if path:
+            BackgroundTask(self,lambda progress:write_forecast(path,rows,caption,pdf),
+                           lambda _:self.status.configure(text="Прогноз сохранён → "+path))
 
     # ── настройки отбора ──
     def _months(self) -> Tuple[int, int]:
@@ -26761,7 +27015,7 @@ class ExpiryTab(ttk.Frame):
         if not started:
             self._set_busy(False)
 
-    def check_statuses(self):
+    def check_statuses(self,selection=None):
         """Статусы уже загруженного списка — из Честного знака, без новой выгрузки склада."""
         if self.busy:
             return
@@ -26770,15 +27024,21 @@ class ExpiryTab(ttk.Frame):
             return
         self.stop_flag.clear()
 
-        report = _ExpiryReport("Проверка статусов")
+        report = _ExpiryReport("Выборочная сверка" if selection else "Проверка статусов")
 
         def work(progress):
-            return expiry_sync_statuses(self.app.chz.client, self.store, progress, self.stop_flag, adapt=True)
+            return expiry_sync_statuses(self.app.chz.client, self.store, progress, self.stop_flag, adapt=True,selection=selection)
 
         def done(sync: Dict[str, Any]):
             self._set_busy(False)
             self.meta = self.store.meta() or self.meta
             self.refill()
+            if selection:
+                prefix = "Остановлено. " if sync.get("stopped") or "low_memory" in sync else ""
+                self.status.configure(text=prefix+f"Выборочно проверено {sync['processed']} из {sync['checked']}. "
+                                      f"Изменено {sync['changed']}, чужих {sync['not_ours']}, без ответа {sync['not_found']}.")
+                self._report_summary(report)
+                return
             if "low_memory" in sync:
                 tail = (f"Остановил проверку: свободно {sync['low_memory']} МБ. Уже проверенное сохранено. "
                         "Закройте лишнее и нажмите «Проверить статусы» ещё раз — продолжит с этого места.")
@@ -26794,6 +27054,8 @@ class ExpiryTab(ttk.Frame):
 
         def failed(exc):
             self._set_busy(False)
+            if selection:
+                self.refill()
             self.status.configure(text=f"Статусы не проверены: {_short(str(exc), 400)}")
             show_error(APP_TITLE, str(exc), parent=self.root)
 
@@ -26977,6 +27239,7 @@ class ExpiryTab(ttk.Frame):
 
         cursor = self._next_cursor if page == self._page + 1 and f == self._page_filters else None
         self._loading_page = True
+        self._forecast_load()
         self.update_fresh()
         self._page_controls()
 
@@ -33851,6 +34114,42 @@ def run_selftest(args: List[str]) -> int:
         return "первый день, пропущенные дни, повторная загрузка, ИНН, отгрузка и выборочная отметка"
 
     step("сроки годности: новая просрочка",new_expiry_check)
+
+    def forecast_check():
+        store=ExpiryStore(Path(tmp)/"forecast.db")
+        day=datetime.now().date()
+        with store.writer(draft=True) as db:
+            rows=[(f"test{i}","beer","U","00001","Товар & <А>","MOVING_BY_UD" if i==12 else "","",
+                   (day+timedelta(days=n)).isoformat() if n is not None else "","","","",0,0,
+                   "RETIRED" if i==13 else "INTRODUCED")
+                  for i,n in enumerate((-1,0,6,7,13,14,29,30,59,60,89,90,0,1,None))]
+            rows.append(("other","water","U","00001","Вода","","",day.isoformat(),"","","",0,0,"INTRODUCED"))
+            rows.append(("box","beer","G","00001","Короб","","",day.isoformat(),"","","",0,5,"INTRODUCED"))
+            store.stage_add(db,rows)
+            store.finalize(db,dict(inn="demo",pgs='["beer","water"]',refreshed="2026-12-28 10:00",status_sync="old"))
+        result=store.forecast(day,True)
+        assert result[0][3:]==(13,1,2,4,6,8,10),result
+        assert store.forecast(day,False)[0][5]==3
+        assert store.forecast(day+timedelta(days=1),True)[0][4]==2
+        for index in range(7):
+            q=store.query(expiry_bounds(day),"expired" if index==1 else "all",needle="gtin:beer:00001",
+                          unit="U",hide_ship=True,exp_filter=forecast_dates(day,index))
+            assert q["matched"]==result[0][index+3]
+        class Client:
+            inn="demo"
+            def info_chunk(self,codes,**kwargs):
+                assert set(codes)=={"test1","test2"}
+                return {c:dict(cis=c,status="RETIRED") for c in codes}
+        stats=expiry_sync_statuses(Client(),store,selection=(day,True,2,[("beer","00001")],2),pause=0)
+        assert stats["changed"]==2 and store.forecast(day,True)[0][5]==0
+        assert store.meta()["status_sync"]=="old"
+        for pdf in (True,False):
+            path=Path(tmp)/("forecast.pdf" if pdf else "forecast.xlsx")
+            write_forecast(str(path),result,"Прогноз",pdf)
+            assert path.stat().st_size>100
+        return "даты, отгрузка, группы, точный отбор, частичная сверка, PDF и Excel"
+
+    step("прогноз",forecast_check)
 
     def reopen_expiry_check():
         from unittest.mock import patch
